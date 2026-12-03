@@ -21,8 +21,10 @@
 """Ascend layernorm kernels."""
 
 import torch
-from tokenspeed_kernel_npu.ops.layernorm import qk_rmsnorm as _npu_qk_rmsnorm
-from tokenspeed_kernel_npu.ops.layernorm import rmsnorm
+from tokenspeed_kernel.thirdparty.uni_ops.normalization import (
+    qk_rmsnorm as _npu_qk_rmsnorm,
+)
+from uni_ops import rms_norm as rmsnorm
 
 __all__ = ["qk_rmsnorm", "rmsnorm"]
 
