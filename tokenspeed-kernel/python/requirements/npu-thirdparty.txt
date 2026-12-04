@@ -1,2 +1,2 @@
 # Ascend operators are supplied through the uni-ops provider.
-mt-uni-ops
+mt-uni-ops>=0.1.1
