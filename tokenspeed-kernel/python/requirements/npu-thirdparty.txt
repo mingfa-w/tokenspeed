@@ -1,1 +1,2 @@
-# Ascend native operators are supplied by tokenspeed-kernel-npu and flash_ops.
+# Ascend operators are supplied through the uni-ops provider.
+mt-uni-ops
