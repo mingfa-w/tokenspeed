@@ -717,6 +717,10 @@ def zero_byte_ranges(backing: torch.Tensor, ranges: list[tuple[int, int]]) -> No
         backing: Contiguous uint8 cache allocation.
         ranges: ``(byte_offset, byte_count)`` rows within ``backing``.
     """
+    if backing.device.type == "npu":
+        from uni_ops.ops.ds_v41.cache_transfer import zero_byte_ranges as execute_npu
+
+        return execute_npu(backing, ranges)
     if not ranges:
         return
     if backing.dtype != torch.uint8 or not backing.is_contiguous():
@@ -803,6 +807,10 @@ def zero_page_fields(
             ``(byte offset of page 0, page stride bytes, payload bytes)``.
         max_field_bytes: The largest payload in ``fields``; sizes the grid.
     """
+    if backing.device.type == "npu":
+        from uni_ops.ops.ds_v41.cache_transfer import zero_page_fields as execute_npu
+
+        return execute_npu(backing, pages, fields, max_field_bytes=max_field_bytes)
     if backing.dtype != torch.uint8 or not backing.is_contiguous():
         raise ValueError("backing must be a contiguous uint8 tensor")
     if pages.dim() != 1 or pages.dtype not in (torch.int32, torch.int64):
@@ -900,6 +908,10 @@ def copy_page_fields(
             ``(byte offset of page 0, page stride bytes, payload bytes)``.
         max_field_bytes: The largest payload in ``fields``; sizes the grid.
     """
+    if backing.device.type == "npu":
+        from uni_ops.ops.ds_v41.cache_transfer import copy_page_fields as execute_npu
+
+        return execute_npu(backing, pairs, fields, max_field_bytes=max_field_bytes)
     if backing.dtype != torch.uint8 or not backing.is_contiguous():
         raise ValueError("backing must be a contiguous uint8 tensor")
     if (
