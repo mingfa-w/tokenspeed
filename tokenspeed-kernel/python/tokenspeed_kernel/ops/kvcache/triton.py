@@ -616,6 +616,26 @@ def stage_cache_blocks(
         grid_cap: Max Triton programs, or None to use
             ``TOKENSPEED_NPU_HOST_CACHE_GRID_CAP``.
     """
+    if staging_buffer.device.type == "npu":
+        from uni_ops.ops.ds_v41.cache_transfer import stage_cache_blocks as stage_npu
+
+        return stage_npu(
+            device_address_table,
+            geometry_table,
+            block_pairs,
+            staging_buffer,
+            direction,
+            geometry_offset=geometry_offset,
+            num_geometry_rows=num_geometry_rows,
+            target_group=target_group,
+            chunk_start=chunk_start,
+            chunk_blocks=chunk_blocks,
+            span_base=span_base,
+            staged_block_bytes=staged_block_bytes,
+            work_items=work_items,
+            use_words=use_words,
+            grid_cap=grid_cap,
+        )
     if direction not in (0, 1):
         raise ValueError("direction must be 0 (D2H gather) or 1 (H2D scatter)")
     if chunk_blocks <= 0 or num_geometry_rows <= 0 or work_items <= 0:
