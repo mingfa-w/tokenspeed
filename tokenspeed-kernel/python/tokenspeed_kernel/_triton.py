@@ -34,7 +34,7 @@ import torch
 _IS_NPU = hasattr(torch, "npu") and torch.npu.is_available()
 
 if _IS_NPU:
-    from tokenspeed_kernel.thirdparty.uni_ops._triton import (
+    from tokenspeed_kernel.thirdparty.triton_ascend._triton import (
         libdevice,
         proton,
         tl,

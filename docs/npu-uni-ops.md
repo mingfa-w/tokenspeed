@@ -10,7 +10,7 @@ remain owned by the model plugin; retired generic Ascend registrations are
 not installed into its registry. Other Ascend models and `ascend_full` sampling
 are outside this branch's validated scope. GPU registrations are unchanged.
 
-The NPU Triton import shim is under `thirdparty/uni_ops` so common metadata
+The NPU Triton import shim is under `thirdparty/triton_ascend` so common metadata
 kernels do not import the retired NPU kernel distribution. The shim concerns
 Triton-Ascend compatibility, not model arithmetic.
 
@@ -22,3 +22,9 @@ not establish trainer alignment or bitwise equivalence for other envelopes.
 This commit isolates the operator changes against the target main branch.
 Deployment validation used host revision `d4e5a123`; it does not validate the
 older target host as a whole. Revalidate serving on the chosen host revision.
+
+NZ preparation, INT8 input quantization/matmul and per-head Q/K normalization
+are implemented and tested in uni-ops. TokenSpeed's third-party adapter only
+owns prepared module buffers and forwards arguments. The Triton-Ascend shim
+remains a TokenSpeed compatibility boundary; importing uni-ops does not apply
+its global Triton patches.

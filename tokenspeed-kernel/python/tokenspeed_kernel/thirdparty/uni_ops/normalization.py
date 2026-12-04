@@ -18,15 +18,9 @@
 # OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 # SOFTWARE.
 
-"""Head-wise normalization through uni-ops."""
+"""Normalization interface names consumed by TokenSpeed."""
 
-import uni_ops
+from uni_ops import qk_rms_norm as qk_rmsnorm
+from uni_ops import rms_norm as rmsnorm
 
-
-def qk_rmsnorm(q, k, q_weight, k_weight, eps):
-    width = q_weight.numel()
-    if k_weight.numel() != width or q.shape[-1] % width or k.shape[-1] % width:
-        raise ValueError("Q/K widths must be divisible by the common head dimension")
-    q_out = uni_ops.rms_norm(q.reshape(-1, width), q_weight, eps).reshape_as(q)
-    k_out = uni_ops.rms_norm(k.reshape(-1, width), k_weight, eps).reshape_as(k)
-    return q_out, k_out
+__all__ = ["qk_rmsnorm", "rmsnorm"]
