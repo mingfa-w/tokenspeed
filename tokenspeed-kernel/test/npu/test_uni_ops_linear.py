@@ -54,3 +54,20 @@ def test_nz_transpose_preserves_values():
     prepared = prepare_weight_nz(logical.npu(), transpose=True)
     restored = torch_npu.npu_format_cast(prepared, 2)
     torch.testing.assert_close(restored.cpu(), logical.T.contiguous(), rtol=0, atol=0)
+
+
+@pytest.mark.parametrize("offset", [0.0, 1.0])
+def test_qk_adapter_preserves_weight_offset(offset):
+    from tokenspeed_kernel.ops.layernorm.ascend import qk_rmsnorm
+
+    q = torch.ones((2, 32), device="npu", dtype=torch.bfloat16)
+    k = torch.ones((2, 48), device="npu", dtype=torch.bfloat16)
+    weight = torch.ones(16, device="npu", dtype=torch.bfloat16)
+    result = qk_rmsnorm(q, k, weight, weight, 1e-6, weight_offset=offset)
+    for actual, source in zip(result, (q, k)):
+        torch.testing.assert_close(
+            actual.cpu(),
+            torch.full(source.shape, 1 + offset, dtype=source.dtype),
+            rtol=0,
+            atol=0,
+        )
