@@ -20,6 +20,21 @@ identity even if its transport IP and port are reused. The sender refreshes
 cached remote memory keys on address reuse without changing the public address
 used by EPD.
 
+### Adjacent KV fields
+
+Endpoint cache contracts advertise the actual registered address ranges.
+The planner joins adjacent field payloads in the same page grid only when
+both source and destination are contiguous, their page strides match, and
+all selected pages fit one registration on each endpoint. It never includes
+padding, unselected layerwise fields, or bytes across registration boundaries.
+The transferred bytes and completion/retirement fences remain unchanged.
+This is CPU descriptor planning and introduces no device allocation.
+
+Install matching Python runtime and rebuilt engine components on both roles.
+Logical bootstrap contracts omit these endpoint bounds. Older endpoint
+contracts without bounds remain usable with individual field descriptors;
+coalescing requires bounds from both endpoints.
+
 ## Decode receive capacity
 
 On a decode node, `--disaggregation-decode-extra-slots` adds shared resident
@@ -192,6 +207,15 @@ The `deferred` policy has the following known limits:
   notice, the Decode server fails the request at its waiting timeout. Pages
   it had already allocated go back only when the prefill ranks acknowledge
   the cancellation, which a dead prefill process never does, as under `early`.
+
+## Native write batching
+
+The `ascend_direct` transport submits one descriptor per native WRITE batch to
+avoid large-list submission waits. This trades additional native calls for
+bounded submissions; adjacent field coalescing reduces those calls when safe. RDMA and TCP retain the 4096-descriptor batch
+limit. Both page grids and explicit spans use the same transport budget; every
+payload is transferred before the existing completion acknowledgement. This
+does not change cancellation or remote-write fencing.
 
 ## Failed decode receive retirement
 

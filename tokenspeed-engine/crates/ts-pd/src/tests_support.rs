@@ -52,12 +52,13 @@ impl NativeLibrary {
         let source = directory.join("native.c");
         let path = directory.join("libnative.so");
         let native = format!(
-            "#define WRITE_BLOCK_PATH {}\n#define WRITE_ENTERED_PATH {}\n#define WRITE_OWNER_PATH {}\n#define UNREGISTER_FAIL_PATH {}\n#define WRITE_FAIL_SESSION_PATH {}\n{NATIVE}",
+            "#define WRITE_BLOCK_PATH {}\n#define WRITE_ENTERED_PATH {}\n#define WRITE_OWNER_PATH {}\n#define UNREGISTER_FAIL_PATH {}\n#define WRITE_FAIL_SESSION_PATH {}\n#define DESCRIPTOR_LIMIT_PATH {}\n{NATIVE}",
             c_path(&directory.join("write-blocked")),
             c_path(&directory.join("write-entered")),
             c_path(&directory.join("owner-alive")),
             c_path(&directory.join("unregister-fails")),
             c_path(&directory.join("write-fail-session")),
+            c_path(&directory.join("descriptor-limit")),
         );
         std::fs::write(&source, native).expect("write native test library");
         let output = Command::new(std::env::var_os("CC").unwrap_or_else(|| "cc".into()))
@@ -77,6 +78,13 @@ impl NativeLibrary {
 
     pub(crate) fn path(&self) -> &Path {
         &self.path
+    }
+
+    /// Simulate a native transport's per-submission descriptor budget.
+    #[allow(dead_code)]
+    pub(crate) fn limit_write_descriptors(&self, count: usize) {
+        std::fs::write(self.directory.join("descriptor-limit"), count.to_string())
+            .expect("set native descriptor budget");
     }
 
     #[allow(dead_code)]
@@ -320,9 +328,19 @@ static int copy(Engine *sender, Engine *receiver,
     return 0;
 }
 
+static int descriptor_count_allowed(size_t count) {
+    FILE *file = fopen(DESCRIPTOR_LIMIT_PATH, "r");
+    if (!file) return 1;
+    size_t limit = 0;
+    int parsed = fscanf(file, "%zu", &limit);
+    fclose(file);
+    return parsed == 1 && count <= limit;
+}
+
 int ts_mooncake_write(void *raw, const char *session, const uint64_t *sources,
                       const uint64_t *destinations, const uint64_t *lengths, size_t count) {
     Engine *sender = raw;
+    if (!descriptor_count_allowed(count)) return -6;
     if (!wait_for_write_release()) return -4;
     if (fail_write_to(session)) return -5;
     pthread_mutex_lock(&mutex);
@@ -338,6 +356,7 @@ int ts_mooncake_write_pages(void *raw, const char *session, const int64_t *sourc
                             const int64_t *destinations, size_t count, const int64_t *fields,
                             size_t field_count, size_t max_batch) {
     Engine *sender = raw;
+    if (!descriptor_count_allowed(max_batch)) return -6;
     if (!wait_for_write_release()) return -4;
     pthread_mutex_lock(&mutex);
     Engine *receiver = target(sender, session);

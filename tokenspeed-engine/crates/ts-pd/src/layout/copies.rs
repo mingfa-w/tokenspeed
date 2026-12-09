@@ -327,14 +327,32 @@ impl<'a> Transfer<'a> {
         }
         let mut copies: Vec<Copy> = span_rows
             .into_iter()
-            .map(|(group, fields)| {
-                Copy::Pages(PageGrid {
+            .map(|(group, mut fields)| {
+                if let (Some(source), Some(destination)) = (
+                    &self.layout.registration_regions,
+                    &self.destination_layout.registration_regions,
+                ) {
+                    let original_fields = fields.len();
+                    fields = coalesce_field_rows(
+                        fields,
+                        (&groups[group].1, source),
+                        (&groups[group].2, destination),
+                    )?;
+                    tracing::debug!(
+                        group = groups[group].0,
+                        pages = groups[group].1.len(),
+                        fields_before = original_fields,
+                        fields_after = fields.len(),
+                        "ts_pd_page_copy_plan"
+                    );
+                }
+                Ok(Copy::Pages(PageGrid {
                     src_pages: groups[group].1.clone(),
                     dst_pages: groups[group].2.clone(),
                     fields,
-                })
+                }))
             })
-            .collect();
+            .collect::<Result<_, LayoutError>>()?;
         let mut spans = Spans::default();
         for (group, row, fragment) in strided {
             let [src_base, src_page_stride, dst_base, dst_page_stride, _] = row;
@@ -354,6 +372,77 @@ impl<'a> Transfer<'a> {
         }
         Ok(copies)
     }
+}
+
+/// Join adjacent payloads within a page, never padding or another registration.
+/// The entire grid must fit the same registration on each endpoint, including
+/// sparse page IDs. Bases retain their unsigned address bits in the C ABI.
+fn coalesce_field_rows(
+    mut rows: Vec<[i64; 5]>,
+    (source_pages, source_regions): (&[i64], &[(u64, u64)]),
+    (destination_pages, destination_regions): (&[i64], &[(u64, u64)]),
+) -> Result<Vec<[i64; 5]>, LayoutError> {
+    fn region(
+        base: u64,
+        stride: i64,
+        length: i64,
+        pages: &[i64],
+        regions: &[(u64, u64)],
+    ) -> Result<Option<usize>, LayoutError> {
+        if stride <= 0 || length <= 0 || pages.iter().any(|&page| page < 0) {
+            return Err(LayoutError::new("invalid cache field copy geometry"));
+        }
+        let first = pages.iter().min().copied().unwrap_or(0) as u128;
+        let last = pages.iter().max().copied().unwrap_or(0) as u128;
+        let begin = u128::from(base) + first * stride as u128;
+        let end = u128::from(base) + last * stride as u128 + length as u128;
+        if let Some(index) = regions.iter().position(|&(address, size)| {
+            begin >= u128::from(address) && end <= u128::from(address) + u128::from(size)
+        }) {
+            return Ok(Some(index));
+        }
+        // A valid sparse grid can visit several registrations. Keep its fields
+        // separate rather than rejecting it or joining across those boundaries.
+        for &page in pages {
+            let begin = u128::from(base) + page as u128 * stride as u128;
+            let end = begin + length as u128;
+            if !regions.iter().any(|&(address, size)| {
+                begin >= u128::from(address) && end <= u128::from(address) + u128::from(size)
+            }) {
+                return Err(LayoutError::new("cache copy exceeds its registered region"));
+            }
+        }
+        Ok(None)
+    }
+
+    rows.sort_unstable_by_key(|row| (row[1], row[3], row[0] as u64, row[2] as u64));
+    let mut merged: Vec<[i64; 5]> = Vec::with_capacity(rows.len());
+    let mut last_regions = None;
+    for row in rows {
+        let registrations = match (
+            region(row[0] as u64, row[1], row[4], source_pages, source_regions)?,
+            region(row[2] as u64, row[3], row[4], destination_pages, destination_regions)?,
+        ) {
+            (Some(source), Some(destination)) => Some((source, destination)),
+            _ => None,
+        };
+        if let Some(last) = merged.last_mut() {
+            if registrations.is_some() && last_regions == registrations
+                && last[1] == row[1]
+                && last[3] == row[3]
+                && (last[0] as u64).checked_add(last[4] as u64) == Some(row[0] as u64)
+                && (last[2] as u64).checked_add(last[4] as u64) == Some(row[2] as u64)
+            {
+                last[4] = last[4].checked_add(row[4]).ok_or_else(|| {
+                    LayoutError::new("a merged cache payload overflows int64")
+                })?;
+                continue;
+            }
+        }
+        merged.push(row);
+        last_regions = registrations;
+    }
+    Ok(merged)
 }
 
 /// Spans being collected, adjacent ones merged (`coalesce_transfer_blocks`).
@@ -432,8 +521,70 @@ fn strided_page_spans(
 
 #[cfg(test)]
 mod tests {
-    use super::{signed, strided_page_spans, Spans};
+    use super::{coalesce_field_rows, signed, strided_page_spans, Spans};
     use crate::layout::route::Fragment;
+
+    #[test]
+    fn merged_fields_copy_identical_bytes_and_leave_padding_untouched() {
+        let rows = vec![[104, 16, 404, 24, 3], [100, 16, 400, 24, 4], [109, 16, 409, 24, 2]];
+        let source_pages = [3, 0, 2];
+        let destination_pages = [1, 4, 0];
+        let merged = coalesce_field_rows(rows.clone(), (&source_pages, &[(100, 80)]),
+            (&destination_pages, &[(400, 120)])).unwrap();
+        assert_eq!(merged, vec![[100, 16, 400, 24, 7], [109, 16, 409, 24, 2]]);
+        let source: Vec<u8> = (0..80).map(|i| (i * 7) as u8).collect();
+        let copy = |fields: &[[i64; 5]]| {
+            let mut output = vec![0xa5; 120];
+            for &[s, ss, d, ds, n] in fields {
+                for (&sp, &dp) in source_pages.iter().zip(&destination_pages) {
+                    let si = (s - 100 + sp * ss) as usize;
+                    let di = (d - 400 + dp * ds) as usize;
+                    output[di..di+n as usize].copy_from_slice(&source[si..si+n as usize]);
+                }
+            }
+            output
+        };
+        assert_eq!(copy(&rows), copy(&merged));
+        assert_eq!(copy(&merged)[7..9], [0xa5; 2]);
+        assert_eq!(copy(&merged)[11..24], [0xa5; 13]);
+        // A layerwise step selecting only the first and last field keeps the gap.
+        let selected = coalesce_field_rows(vec![rows[1], rows[2]],
+            (&source_pages, &[(100, 80)]), (&destination_pages, &[(400, 120)])).unwrap();
+        assert_eq!(selected.len(), 2);
+    }
+
+    #[test]
+    fn adjacent_registrations_and_nonadjacent_destinations_do_not_merge() {
+        let rows = vec![[100, 16, 400, 16, 4], [104, 16, 404, 16, 4]];
+        assert_eq!(coalesce_field_rows(rows.clone(), (&[0], &[(100, 4), (104, 4)]),
+            (&[0], &[(400, 8)])).unwrap().len(), 2);
+        assert_eq!(coalesce_field_rows(rows.clone(), (&[0], &[(100, 8)]),
+            (&[0], &[(400, 4), (404, 4)])).unwrap().len(), 2);
+        let mut reversed = rows;
+        reversed[0][2] = 404;
+        reversed[1][2] = 400;
+        assert_eq!(coalesce_field_rows(reversed, (&[0], &[(100, 8)]),
+            (&[0], &[(400, 8)])).unwrap().len(), 2);
+        // Individual pages fit, but the grid spans distinct registrations.
+        let rows = vec![[100, 16, 400, 16, 4], [104, 16, 404, 16, 4]];
+        assert_eq!(coalesce_field_rows(rows, (&[0, 2], &[(100, 8), (132, 8)]),
+            (&[1, 0], &[(400, 32)])).unwrap().len(), 2);
+    }
+
+    #[test]
+    fn merged_fields_preserve_high_address_bits_and_check_all_pages() {
+        let high = (1u64 << 63) + 4096;
+        let rows = vec![[high as i64, 16, 400, 16, 4], [(high+4) as i64, 16, 404, 16, 4]];
+        assert_eq!(coalesce_field_rows(rows.clone(), (&[0, 2], &[(high, 40)]),
+            (&[1, 0], &[(400, 40)])).unwrap(), vec![[high as i64, 16, 400, 16, 8]]);
+        assert!(coalesce_field_rows(rows.clone(), (&[0, 3], &[(high, 40)]),
+            (&[1, 0], &[(400, 40)])).is_err());
+        let overflowing = vec![[(u64::MAX - 3) as i64, 16, 400, 16, 8]];
+        assert!(coalesce_field_rows(overflowing, (&[0], &[(u64::MAX-3, 4)]),
+            (&[0], &[(400, 40)])).is_err());
+        assert!(coalesce_field_rows(rows, (&[-1], &[(high, 40)]),
+            (&[0], &[(400, 40)])).is_err());
+    }
 
     #[test]
     fn a_row_address_keeps_its_bits_above_2_pow_63() {

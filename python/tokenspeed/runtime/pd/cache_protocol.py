@@ -53,19 +53,6 @@ class CacheContractError(ValueError):
     """A cache pool or its plan violated the runtime cache contract."""
 
 
-def _dump_wire_json(value: object, *, name: str, maximum: int) -> bytes:
-    try:
-        result = json.dumps(
-            asdict(value),  # type: ignore[arg-type]
-            separators=(",", ":"),
-        ).encode()
-    except (TypeError, ValueError, OverflowError) as exc:
-        raise CacheContractError(f"{name} cannot be encoded") from exc
-    if len(result) > maximum:
-        raise CacheContractError(f"{name} exceeds {maximum} wire bytes")
-    return result
-
-
 @dataclass(frozen=True)
 class CacheTransferContract:
     """Thin PD wire envelope around the cache-owned plan and group specs."""
@@ -75,6 +62,8 @@ class CacheTransferContract:
     transfer_schema: CacheTransferSchema = CacheTransferSchema()
     # Endpoint bindings; absent in the rank-independent bootstrap layout.
     field_addresses: dict[str, int] | None = None
+    # Actual transport registrations, not inferred from adjacent allocations.
+    registration_regions: tuple[tuple[int, int], ...] | None = None
 
     def __post_init__(self) -> None:
         plan_group_ids = {group.group_id for group in self.plan.groups}
@@ -105,13 +94,58 @@ class CacheTransferContract:
                 for p in self.field_addresses.values()
             ):
                 raise CacheContractError("field addresses must be nonzero uint64")
+        if self.registration_regions is not None:
+            if self.field_addresses is None or not self.registration_regions:
+                raise CacheContractError(
+                    "registration regions require endpoint addresses"
+                )
+            for region in self.registration_regions:
+                if (
+                    not isinstance(region, (tuple, list))
+                    or len(region) != 2
+                    or any(type(value) is not int for value in region)
+                ):
+                    raise CacheContractError(
+                        "registration regions require integer spans"
+                    )
+            previous_end = 0
+            for address, length in sorted(self.registration_regions):
+                if (
+                    address <= 0
+                    or length <= 0
+                    or address + length > 2**64
+                    or address < previous_end
+                ):
+                    raise CacheContractError(
+                        "registration regions must be disjoint uint64 spans"
+                    )
+                previous_end = address + length
+            if any(
+                not any(
+                    start <= address < start + size
+                    for start, size in self.registration_regions
+                )
+                for address in self.field_addresses.values()
+            ):
+                raise CacheContractError(
+                    "registration regions must cover field addresses"
+                )
 
     def to_wire_bytes(self) -> bytes:
-        return _dump_wire_json(
-            self,
-            name="cache transfer contract",
-            maximum=MAX_CACHE_CONTRACT_WIRE_BYTES,
-        )
+        # Preserve the logical bootstrap and older endpoint wire format when
+        # registration bounds are absent.
+        payload = asdict(self)
+        if self.registration_regions is None:
+            del payload["registration_regions"]
+        try:
+            result = json.dumps(payload, separators=(",", ":")).encode()
+        except (TypeError, ValueError, OverflowError) as exc:
+            raise CacheContractError(
+                "cache transfer contract cannot be encoded"
+            ) from exc
+        if len(result) > MAX_CACHE_CONTRACT_WIRE_BYTES:
+            raise CacheContractError("cache transfer contract exceeds wire byte limit")
+        return result
 
 
 def build_arena_cache_transfer_contract(
@@ -130,6 +164,7 @@ def build_arena_cache_transfer_contract(
             field_addresses={
                 f.field_id: arena.field_address(f.field_id) for f in arena.plan.fields
             },
+            registration_regions=tuple(arena.registration_regions()),
         ),
         arena.registration_regions()[0][0],
     )

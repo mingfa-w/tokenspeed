@@ -25,12 +25,16 @@ use super::*;
 use crate::tests_support::NativeLibrary;
 
 fn transport(library: &NativeLibrary, region: &[u8]) -> Arc<Transport> {
+    transport_for_protocol(library, region, "rdma")
+}
+
+fn transport_for_protocol(library: &NativeLibrary, region: &[u8], protocol: &str) -> Arc<Transport> {
     let (incoming, _messages) = std::sync::mpsc::channel();
     Transport::start(
         &PeerConfig {
             library: library.path().to_owned(),
             local_ip: "127.0.0.1".to_owned(),
-            protocol: "rdma".to_owned(),
+            protocol: protocol.to_owned(),
             ib_device: String::new(),
             regions: vec![(region.as_ptr() as usize, region.len())],
             engine_rank: 0,
@@ -39,6 +43,47 @@ fn transport(library: &NativeLibrary, region: &[u8]) -> Arc<Transport> {
         incoming,
     )
     .unwrap()
+}
+
+#[test]
+fn descriptor_budget_preserves_all_page_and_span_payloads() {
+    for (protocol, budget) in [("ascend_direct", 1), ("rdma", 4096)] {
+        let library = NativeLibrary::new();
+        library.limit_write_descriptors(budget);
+        let source: Vec<u8> = (0..4099).map(|i| (i % 251) as u8).collect();
+        let mut destination = vec![0u8; source.len()];
+        let expected: Vec<u8> = source.iter().rev().copied().collect();
+        let sender = transport_for_protocol(&library, &source, protocol);
+        let receiver = transport_for_protocol(&library, &destination, protocol);
+        let session = receiver.session_id();
+        let pages = [Copy::Pages(PageGrid {
+            src_pages: (0..source.len() as i64).rev().collect(),
+            dst_pages: (0..source.len() as i64).collect(),
+            fields: vec![[
+                source.as_ptr() as i64,
+                1,
+                destination.as_ptr() as i64,
+                1,
+                1,
+            ]],
+        })];
+        sender.write_cache(&session, "cache", &pages).unwrap();
+        assert_eq!(destination, expected);
+
+        destination.fill(0);
+        let spans = [Copy::Spans {
+            sources: (0..source.len())
+                .rev()
+                .map(|i| source.as_ptr() as u64 + i as u64)
+                .collect(),
+            destinations: (0..source.len())
+                .map(|i| destination.as_ptr() as u64 + i as u64)
+                .collect(),
+            lengths: vec![1; source.len()],
+        }];
+        sender.write(&session, &spans).unwrap();
+        assert_eq!(destination, expected);
+    }
 }
 
 fn spans(source: &[u8], destination: &[u8]) -> [Copy; 1] {

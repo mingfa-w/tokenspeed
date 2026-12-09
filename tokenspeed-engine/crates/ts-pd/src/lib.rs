@@ -413,7 +413,7 @@ impl Transport {
     /// Run one transfer's copies to `session`.
     fn write(&self, session: &str, copies: &[Copy]) -> Result<(), ts_mooncake::Error> {
         let engine = self.engine();
-        Self::write_on_engine(&engine, session, copies)
+        Self::write_on_engine(&engine, session, copies, self.descriptor_batch())
     }
 
     /// Address one cache incarnation without retaining the native keys of
@@ -452,24 +452,35 @@ impl Transport {
                 .insert(session.to_owned(), cache_id.to_owned());
             sender.engine.clone()
         };
-        Self::write_on_engine(&engine, session, copies)
+        Self::write_on_engine(&engine, session, copies, self.descriptor_batch())
+    }
+
+    /// Bound HIXL submissions to avoid long waits on large descriptor lists.
+    /// Other transports retain their existing batching and completion rules.
+    fn descriptor_batch(&self) -> usize {
+        if self.protocol == "ascend_direct" {
+            1
+        } else {
+            DESCRIPTOR_BATCH
+        }
     }
 
     fn write_on_engine(
         engine: &Engine,
         session: &str,
         copies: &[Copy],
+        descriptor_batch: usize,
     ) -> Result<(), ts_mooncake::Error> {
         for copy in copies {
             match copy {
-                Copy::Pages(grid) => engine.write_pages(session, grid, DESCRIPTOR_BATCH)?,
+                Copy::Pages(grid) => engine.write_pages(session, grid, descriptor_batch)?,
                 Copy::Spans {
                     sources,
                     destinations,
                     lengths,
                 } => {
-                    for start in (0..sources.len()).step_by(DESCRIPTOR_BATCH) {
-                        let end = (start + DESCRIPTOR_BATCH).min(sources.len());
+                    for start in (0..sources.len()).step_by(descriptor_batch) {
+                        let end = (start + descriptor_batch).min(sources.len());
                         engine.write(
                             session,
                             &sources[start..end],
