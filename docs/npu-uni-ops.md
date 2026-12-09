@@ -31,7 +31,7 @@ remains a TokenSpeed compatibility boundary; importing uni-ops does not apply
 its global Triton patches.
 
 NPU request positions and fused decode input preparation dispatch to
-`uni_ops.ops.ds_v41.execution_metadata`. The host retains buffer allocation and
+`uni_ops.ds_v41.execution_metadata`. The host retains buffer allocation and
 calling conventions; device arithmetic and Triton launches belong to uni-ops.
 This applies to eager execution and captured NPU graphs.
 
@@ -60,3 +60,8 @@ as with the other retired registrations above. The model plugin owns its
 attention and metadata registrations; this integration does not enable generic
 legacy kernels for other Ascend models. The upstream batch-invariant portable
 MHA implementation is retained for supported GPU platforms.
+
+The provider now exposes `uni_ops.ds_v41` and `uni_ops.deepseek_v41` as
+canonical packages. Install matching runtime, kernel and model-plugin wheels
+together; the previous nested package names are not aliases. Native library
+loading, prepared weights and the P/D transfer protocol retain their contracts.

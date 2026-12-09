@@ -92,7 +92,7 @@ def compute_position_triton(
     out: torch.Tensor | None = None,
 ):
     if extend_seq_lens.device.type == "npu":
-        from uni_ops.ops.ds_v41.execution_metadata import (
+        from uni_ops.ds_v41.execution_metadata import (
             compute_position_triton as npu_compute_position,
         )
 

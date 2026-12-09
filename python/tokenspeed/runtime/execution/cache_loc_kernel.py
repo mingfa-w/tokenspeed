@@ -186,7 +186,7 @@ def fused_decode_input_prep(
     per-iter indexSelect + add are gone too.
     """
     if req_pool_indices.device.type == "npu":
-        from uni_ops.ops.ds_v41.execution_metadata import (
+        from uni_ops.ds_v41.execution_metadata import (
             fused_decode_input_prep as npu_decode_input_prep,
         )
 
