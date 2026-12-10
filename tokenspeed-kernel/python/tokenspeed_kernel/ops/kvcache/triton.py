@@ -628,7 +628,9 @@ def stage_cache_blocks(
             ``TOKENSPEED_NPU_HOST_CACHE_GRID_CAP``.
     """
     if staging_buffer.device.type == "npu":
-        from uni_ops.ops.ds_v41.cache_transfer import stage_cache_blocks as stage_npu
+        from uni_ops.ops.cache.cache_transfer.triton.cache_transfer import (
+            stage_cache_blocks as stage_npu,
+        )
 
         return stage_npu(
             device_address_table,
@@ -729,7 +731,9 @@ def zero_byte_ranges(backing: torch.Tensor, ranges: list[tuple[int, int]]) -> No
         ranges: ``(byte_offset, byte_count)`` rows within ``backing``.
     """
     if backing.device.type == "npu":
-        from uni_ops.ops.ds_v41.cache_transfer import zero_byte_ranges as execute_npu
+        from uni_ops.ops.cache.cache_transfer.triton.cache_transfer import (
+            zero_byte_ranges as execute_npu,
+        )
 
         return execute_npu(backing, ranges)
     if not ranges:
@@ -820,7 +824,9 @@ def zero_page_fields(
         max_field_bytes: The largest payload in ``fields``; sizes the grid.
     """
     if backing.device.type == "npu":
-        from uni_ops.ops.ds_v41.cache_transfer import zero_page_fields as execute_npu
+        from uni_ops.ops.cache.cache_transfer.triton.cache_transfer import (
+            zero_page_fields as execute_npu,
+        )
 
         return execute_npu(backing, pages, fields, max_field_bytes=max_field_bytes)
     if backing.dtype != torch.uint8 or not backing.is_contiguous():
@@ -929,7 +935,9 @@ def copy_page_fields(
         max_field_bytes: The largest payload in ``fields``; sizes the grid.
     """
     if backing.device.type == "npu":
-        from uni_ops.ops.ds_v41.cache_transfer import copy_page_fields as execute_npu
+        from uni_ops.ops.cache.cache_transfer.triton.cache_transfer import (
+            copy_page_fields as execute_npu,
+        )
 
         return execute_npu(backing, pairs, fields, max_field_bytes=max_field_bytes)
     if backing.dtype != torch.uint8 or not backing.is_contiguous():

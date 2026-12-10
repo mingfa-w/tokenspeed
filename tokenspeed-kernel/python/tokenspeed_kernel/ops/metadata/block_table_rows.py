@@ -96,6 +96,12 @@ def expand_block_table_rows(
     Returns:
         None; ``out`` is written in place, every entry exactly once.
     """
+    if out.device.type == "npu":
+        from uni_ops.ops.ds_v41.native_attention.ascendc.block_table_rows import (
+            ascend_910b_expand_block_table_rows,
+        )
+
+        return ascend_910b_expand_block_table_rows(rows, values, out)
     if (
         rows.dtype != torch.int32
         or rows.ndim != 2
