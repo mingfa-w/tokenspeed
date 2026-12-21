@@ -150,6 +150,11 @@ def index_key_norm_rope(values, weight, positions, cos_sin_cache, eps):
     use row zero. Returns fresh contiguous BF16 [T,128] rows, preserving the
     inputs and the intermediate BF16 normalization rounding before RoPE.
     """
+    if values.device.type == "npu":
+        import uni_ops
+
+        key = uni_ops.ds_v41_reference_norm(values, weight, eps, None)
+        return uni_ops.ds_v41_rope_inplace(key, positions, cos_sin_cache)
     return _kernel("index_key_norm_rope", values)(
         values, weight, positions, cos_sin_cache, eps
     )
@@ -164,6 +169,12 @@ def global_rope_scatter(values, positions, cos_sin_cache, cache, slots):
     runtime null pages must already map to -1. Returns None, preserves values,
     and retains the intermediate BF16 rounding before global E2M1/E4M3 packing.
     """
+    if values.device.type == "npu":
+        import uni_ops
+
+        rotated = uni_ops.ds_v41_rope_inplace(values.clone(), positions, cos_sin_cache)
+        uni_ops.ds_v41_cache_scatter(rotated, cache, slots, "global")
+        return
     _kernel("global_rope_scatter", values)(
         values, positions, cos_sin_cache, cache, slots
     )
@@ -233,6 +244,12 @@ def index_query_rope_weights(
     query rotated in place. Head weights are preserved; negative positions
     use table row zero.
     """
+    if query.device.type == "npu":
+        import uni_ops
+
+        uni_ops.ds_v41_rope_inplace(query, positions, cos_sin_cache)
+        scaled = (head_weights.float() * weight_scale).to(torch.bfloat16)
+        return query, scaled
     return _kernel("index_query_rope_weights", query)(
         query, head_weights, positions, cos_sin_cache, weight_scale
     )
@@ -2576,6 +2593,8 @@ def prepare_index_query(
         rotates query.values in place and returns (rotated_query, scaled_weights)
         with BF16 weights.
     """
+    if query.values.device.type == "npu":
+        return query, weights
     args = (
         query.values,
         weights,

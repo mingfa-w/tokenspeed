@@ -42,6 +42,7 @@ from the replay start, and never write the global/index rows the hit already
 holds (``V41Metadata.global_write_floor``).
 """
 
+import functools
 import logging
 import weakref
 from collections.abc import Mapping
@@ -50,6 +51,28 @@ from dataclasses import dataclass
 from typing import NamedTuple
 
 import torch
+
+
+@functools.cache
+def _dsv41_input_types():
+    from tokenspeed_kernel.ops.attention import dsv41
+
+    key_types = [dsv41.IndexKeyInput]
+    query_types = [dsv41.IndexQueryInput]
+    prepared_types = [dsv41.PreparedIndexQuery]
+    try:
+        from uni_ops.ops.ds_v41.baseline.attention import (
+            IndexKeyInput as UniIndexKeyInput,
+            IndexQueryInput as UniIndexQueryInput,
+            PreparedIndexQuery as UniPreparedIndexQuery,
+        )
+
+        key_types.append(UniIndexKeyInput)
+        query_types.append(UniIndexQueryInput)
+        prepared_types.append(UniPreparedIndexQuery)
+    except ImportError:
+        pass
+    return tuple(key_types), tuple(query_types), tuple(prepared_types)
 from tokenspeed_kernel.ops.attention.mla._triton.dcp import normalize_dcp_partials
 from tokenspeed_kernel.workspace import retain_for_capture
 
@@ -1645,13 +1668,12 @@ class DeepseekV41AttentionBackend(AttentionBackend):
         """
         from tokenspeed_kernel.ops.attention import dsv41
 
+        key_types, _, _ = _dsv41_input_types()
         gid = self._owner_group(owner)
         ratio = self.spec.compress_ratios[owner]
         # New global rows make any history held by the prefill workspace stale.
         self._prefill_kv_batch = None
-        index_values = (
-            index_k.values if isinstance(index_k, dsv41.IndexKeyInput) else index_k
-        )
+        index_values = index_k.values if isinstance(index_k, key_types) else index_k
         if main_kv.shape != (positions.numel(), 512) or index_values.shape != (
             positions.numel(),
             128,
@@ -1701,7 +1723,8 @@ class DeepseekV41AttentionBackend(AttentionBackend):
                 self.cache_pool.global_kv(owner),
                 slots,
             )
-        if isinstance(index_k, dsv41.IndexKeyInput):
+        key_types, _, _ = _dsv41_input_types()
+        if isinstance(index_k, key_types):
             if self.index_format == "index":
                 dsv41.index_key_norm_rope_scatter(
                     index_k.values,
@@ -1946,16 +1969,12 @@ class DeepseekV41AttentionBackend(AttentionBackend):
         expected_rows = (
             projected_partition.local_rows if projected_partition is not None else n
         )
-        if isinstance(index_q, dsv41.PreparedIndexQuery):
+        _, query_types, prepared_types = _dsv41_input_types()
+        if isinstance(index_q, prepared_types):
             index_values = index_q.data
         else:
             index_values = (
-                index_q.values
-                if (
-                    isinstance(index_q, dsv41.IndexQueryInput)
-                    or hasattr(index_q, "values")
-                )
-                else index_q
+                index_q.values if isinstance(index_q, query_types) else index_q
             )
         if index_values is not None and (
             index_values.shape[0] != expected_rows
@@ -3542,10 +3561,8 @@ class DeepseekV41AttentionBackend(AttentionBackend):
         """Prepare a deferred index query for the scorer bound to the current cache."""
         from tokenspeed_kernel.ops.attention import dsv41
 
-        if not (
-            isinstance(query, dsv41.IndexQueryInput)
-            or (hasattr(query, "values") and hasattr(query, "cos_sin_cache"))
-        ):
+        _, query_types, _ = _dsv41_input_types()
+        if not isinstance(query, query_types):
             return query, weights
         owner = self.spec.kv_owners[layer_id]
         stage = self.prefill_stage
