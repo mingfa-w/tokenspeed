@@ -323,8 +323,24 @@ def cache_gather(
     None to allocate BF16. Returns that destination, never the full history.
     """
     if cache.device.type == "npu":
+        import os
         import uni_ops
 
+        if os.environ.get("TS_DSV41_PIPELINES", "a2") == "a2":
+            from uni_ops.ops.ds_v41._shared.audit import observed
+            from uni_ops.runtime.binding import BoundOperator
+
+            global _A2_CACHE_GATHER
+            try:
+                fn = _A2_CACHE_GATHER
+            except NameError:
+                fn = _A2_CACHE_GATHER = BoundOperator(
+                    "dsv41_cache_gather",
+                    "ascendc_page_planar_gather_a2",
+                    checked_by_leaf=True,
+                    observer=observed("dsv41_cache_gather"),
+                )
+            return fn(cache, slots, cache_format, out)
         return uni_ops.ds_v41_cache_gather(cache, slots, cache_format, out)
     return _kernel("cache_gather", cache)(cache, slots, cache_format, out)
 
@@ -1117,6 +1133,7 @@ def index_topk(
     that fits topk whole, as the mask's equal scores did.
     """
     if index_cache.device.type == "npu":
+        import os
         import uni_ops
         from uni_ops.ops.ds_v41.baseline.attention import (
             IndexQueryInput as UniIndexQueryInput,
@@ -1147,6 +1164,40 @@ def index_topk(
                 topk,
                 page_table,
                 extra_types=(UniSelectionSlots,),
+            )
+        if os.environ.get("TS_DSV41_PIPELINES", "a2") == "a2":
+            from uni_ops.ops.ds_v41._shared.audit import observed
+            from uni_ops.runtime.binding import BoundOperator
+
+            global _A2_INDEX_TOPK
+            try:
+                fn = _A2_INDEX_TOPK
+            except NameError:
+                fn = _A2_INDEX_TOPK = BoundOperator(
+                    "dsv41_index_topk",
+                    "ascendc_paged_indexer_a2",
+                    checked_by_leaf=True,
+                    observer=observed("dsv41_index_topk"),
+                )
+            return fn(
+                index_q,
+                weights,
+                index_cache,
+                page_table,
+                visible_lens,
+                candidate_blocks,
+                topk,
+                candidate_topk,
+                candidate_block_size,
+                query_chunk_size,
+                score_chunk_size,
+                process_group,
+                out,
+                index_metadata,
+                slots=slots,
+                assume_normalized_candidates=(
+                    candidate_blocks is not None and index_metadata is not None
+                ),
             )
         return uni_ops.ds_v41_index_topk(
             index_q,
