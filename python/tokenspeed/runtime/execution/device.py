@@ -701,6 +701,7 @@ class DeviceHandle:
         }
         fence = execution_plan.state_commit_fence
         peer = self._kv_transfer
+        remote_decode = execution_plan.remote_decode
         remote_prefill = execution_plan.remote_prefill
         if (
             cache_ops
@@ -709,7 +710,9 @@ class DeviceHandle:
             or folds
             or fence is not None
             or retirement_slots
+            or remote_decode is not None
             or remote_prefill is not None
+            or (planned is not None and self._role is DeviceRole.PD_PREFILL)
         ):
             # The round's tasks besides its forward run behind a pending
             # draft round.
@@ -787,6 +790,9 @@ class DeviceHandle:
                 fence = executor.device_module.Event()
                 fence.record(stream)
                 landing_fences.append(fence)
+
+        if remote_decode is not None and peer is not None and hasattr(peer, "execute"):
+            peer.execute(remote_decode)
 
         # A peer prefill needs destination slots even on a DP-idle round.
         if remote_prefill is not None:

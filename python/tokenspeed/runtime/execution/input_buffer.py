@@ -462,10 +462,14 @@ class InputBuffers:
         decode_input_ids = forward_op.decode_input_ids
         if decode_input_ids is not None and all(x == -1 for x in decode_input_ids):
             decode_input_ids = None
-        execution_slots = forward_op.execution_slots
-        fresh_execution_slots = list(
-            compress(execution_slots, forward_op.execution_slot_fresh)
-        )
+        execution_slots = getattr(forward_op, "execution_slots", None)
+        if execution_slots is None:
+            execution_slots = list(req_pool_indices)
+            fresh_execution_slots = []
+        else:
+            fresh_execution_slots = list(
+                compress(execution_slots, forward_op.execution_slot_fresh)
+            )
         row_slots_cpu, input_lengths_cpu = self._bulk_pinned(
             (3 * self.max_bs, torch.int64),
             (len(input_lengths), torch.int32),

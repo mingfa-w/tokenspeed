@@ -262,6 +262,12 @@ class HostPrefillPeer(_HostPeer):
         layerwise streaming."""
         return self._layerwise_interval
 
+    def execute(self, op: Any) -> None:
+        """Publish staged remote_decode streams when running on a legacy 0-arg Outbox."""
+        del op
+        if getattr(self._outbox.remote_stream_ready, "__text_signature__", "") == "($self)":
+            self._outbox.remote_stream_ready()
+
 
 class HostDecodePeer(_HostPeer):
     """A Decode rank's peer: its settings and forward-thread receive hand-off."""
