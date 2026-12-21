@@ -148,6 +148,19 @@ class CacheTransferContract:
         return result
 
 
+def _host_supports_wire_registration_regions() -> bool:
+    try:
+        from pathlib import Path
+        from tokenspeed_engine import _host
+
+        host_so = getattr(_host, "__file__", None)
+        if host_so and Path(host_so).is_file():
+            return b"registration_regions" in Path(host_so).read_bytes()
+    except Exception:
+        pass
+    return True
+
+
 def build_arena_cache_transfer_contract(
     arena: object,
     *,
@@ -156,6 +169,11 @@ def build_arena_cache_transfer_contract(
     """Build the PD wire envelope from the cache arena it transfers."""
     if not arena.supports_disaggregation:
         raise RuntimeError("cache arena has no transfer policy in its runtime contract")
+    regions = (
+        tuple(arena.registration_regions())
+        if _host_supports_wire_registration_regions()
+        else None
+    )
     return (
         CacheTransferContract(
             plan=arena.plan,
@@ -164,7 +182,7 @@ def build_arena_cache_transfer_contract(
             field_addresses={
                 f.field_id: arena.field_address(f.field_id) for f in arena.plan.fields
             },
-            registration_regions=tuple(arena.registration_regions()),
+            registration_regions=regions,
         ),
         arena.registration_regions()[0][0],
     )

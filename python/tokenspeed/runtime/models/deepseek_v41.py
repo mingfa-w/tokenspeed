@@ -560,6 +560,12 @@ def _column(input_size, output_size, dtype, quant_config, prefix, mapping):
 
 def _norm(x: torch.Tensor, norm: RMSNorm) -> torch.Tensor:
     """RMSNorm in the reference cast order: FP32 scale, FP32 weight, one round."""
+    if x.device.type == "npu":
+        import uni_ops
+
+        return uni_ops.ds_v41_reference_norm(
+            x, norm.weight, norm.variance_epsilon, None
+        )
     if x.is_cuda:
         from tokenspeed_kernel.ops.layernorm import reference_rmsnorm
 
@@ -1230,13 +1236,18 @@ class DeepseekV41Compressor(nn.Module):
         elif self.ratio == 1:
             projected, _ = self.wkv(x, block_scale=None, output_dtype=None)
         else:
-            projected = (
-                dsv4_linear_fp32(
+            if x.device.type == "npu":
+                import uni_ops
+
+                projected = uni_ops.ds_v41_bf16_linear_fp32(
+                    x.contiguous(), self.wkv_wgate.weight
+                )
+            elif x.is_cuda:
+                projected = dsv4_linear_fp32(
                     x.contiguous(), self.wkv_wgate.weight, override=None, solution=None
                 )
-                if x.is_cuda
-                else F.linear(x.float(), self.wkv_wgate.weight.float())
-            )
+            else:
+                projected = F.linear(x.float(), self.wkv_wgate.weight.float())
         if key_rows is not None:
             projected = key_rows.plan.to_span_order(
                 token_all_gather_rows(

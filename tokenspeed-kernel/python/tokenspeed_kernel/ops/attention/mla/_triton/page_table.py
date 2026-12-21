@@ -112,6 +112,18 @@ def bounded_group_slots(
         raise ValueError("positions and requests require equal 1-D/2-D shapes")
     if rows_per_page <= 0 or entry_stride <= 0:
         raise ValueError("group row geometry must be positive")
+    if positions.device.type == "npu":
+        import uni_ops
+
+        return uni_ops.ds_v41_bounded_group_slots(
+            positions,
+            requests,
+            table,
+            rows_per_page,
+            entry_stride,
+            first_page,
+            page_count,
+        )
     if not positions.is_cuda:
         logical = positions.to(torch.int64) // entry_stride
         col = logical // rows_per_page
@@ -206,6 +218,11 @@ def copy_page_table(source: torch.Tensor, out: torch.Tensor, live_rows: int) -> 
         or source.shape[1] > out.shape[1]
     ):
         raise ValueError("page table copy exceeds capacity")
+    if out.device.type == "npu":
+        import uni_ops
+
+        uni_ops.ds_v41_copy_page_table(source, out, live_rows)
+        return
     if not out.is_cuda:
         out.zero_()
         out[:live_rows, : source.shape[1]].copy_(source[:live_rows])

@@ -156,14 +156,13 @@ def advance_accepted_frontier(
     if batch_size == 0:
         return
     if req_pool_indices.device.type == "npu":
-        _advance_accepted_frontier_ascend_kernel[
-            (min(batch_size, _ASCEND_MAX_PROGRAMS),)
-        ](
+        import uni_ops
+
+        uni_ops.ds_v41_advance_accepted_frontier(
             req_pool_indices,
             input_lengths,
             accept_lengths,
             valid_cache_lengths,
-            batch_size,
             num_extends,
             padding_index,
         )

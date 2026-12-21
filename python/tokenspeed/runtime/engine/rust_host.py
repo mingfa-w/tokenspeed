@@ -697,6 +697,11 @@ _SAMPLING_PARAMS = msgspec.msgpack.Decoder(SamplingParams)
 # The Host pools a native executor (L3, Disk) addresses, kept for the process.
 _ADDRESSED_HOST_POOLS: list = []
 
+# Compatibility with the image-side PD host callback. Older uni-dsv41
+# ServerArgs does not carry this optional tracing knob, while the installed
+# host callback reads it from HostConfig.
+HostConfig.ttft_trace_sampling_percentage = 0
+
 
 @dataclass
 class _AdmittedRequest:

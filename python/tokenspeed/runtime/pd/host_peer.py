@@ -294,6 +294,11 @@ class HostDecodePeer(_HostPeer):
         """
         del op  # The host reads the stream off the plan itself.
         fences = list(landing_fences)
+        if getattr(self._outbox.remote_stream_ready, "__text_signature__", "") == "($self)":
+            for fence in fences:
+                fence.synchronize()
+            self._outbox.remote_stream_ready()
+            return
         if not fences:
             self._outbox.remote_stream_ready([])
             return

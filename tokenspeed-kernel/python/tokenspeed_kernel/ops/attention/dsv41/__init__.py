@@ -180,6 +180,13 @@ def index_key_norm_rope_scatter(
     valid slots must be unique and runtime null pages must map to -1. Returns
     None, preserves inputs and retains BF16 rounding after norm and RoPE.
     """
+    if values.device.type == "npu":
+        import uni_ops
+
+        uni_ops.ds_v41_index_key_norm_rope_scatter(
+            values, weight, positions, cos_sin_cache, eps, cache, slots
+        )
+        return
     _kernel("index_key_norm_rope_scatter", values)(
         values, weight, positions, cos_sin_cache, eps, cache, slots
     )
@@ -241,6 +248,10 @@ def cache_pack(
     None to allocate. Returns that destination. Finite inputs in the encoding's
     scale range are required; this is activation, not checkpoint quantization.
     """
+    if rows.device.type == "npu":
+        import uni_ops
+
+        return uni_ops.ds_v41_cache_pack(rows, cache_format, out)
     return _kernel("cache_pack", rows)(rows, cache_format, out)
 
 
@@ -253,6 +264,10 @@ def cache_unpack(
     the destination, with dequantized values rounded to its dtype. Packed input
     may be strided; scale bytes retain their format-specific interpretation.
     """
+    if packed.device.type == "npu":
+        import uni_ops
+
+        return uni_ops.ds_v41_cache_unpack(packed, cache_format, out)
     return _kernel("cache_unpack", packed)(packed, cache_format, out)
 
 
@@ -269,6 +284,10 @@ def cache_scatter(
     the module layout. Mutates cache only, returns None. Input rows and slots
     may be strided. No page-table mapping or model preprocessing is performed.
     """
+    if rows.device.type == "npu":
+        import uni_ops
+
+        return uni_ops.ds_v41_cache_scatter(rows, cache, slots, cache_format)
     return _kernel("cache_scatter", rows)(rows, cache, slots, cache_format)
 
 
@@ -285,6 +304,10 @@ def cache_gather(
     the module layout. ``out`` is contiguous BF16/FP32 [*slots.shape, D], or
     None to allocate BF16. Returns that destination, never the full history.
     """
+    if cache.device.type == "npu":
+        import uni_ops
+
+        return uni_ops.ds_v41_cache_gather(cache, slots, cache_format, out)
     return _kernel("cache_gather", cache)(cache, slots, cache_format, out)
 
 
@@ -312,6 +335,21 @@ def swa_rope_scatter(
     For a padded prefill graph, prefill_counts holds [prefill_rows, live_rows]
     on device. The decode suffix writes only to cache and padding writes nothing.
     """
+    if values.device.type == "npu":
+        import uni_ops
+
+        uni_ops.ds_v41_swa_rope_scatter(
+            values,
+            positions,
+            cos_sin_cache,
+            cache,
+            slots,
+            cache_format,
+            out,
+            norm_weight,
+            norm_eps,
+        )
+        return out
     _kernel("swa_rope_scatter", values)(
         values,
         positions,
@@ -365,6 +403,12 @@ def compressor_pool(
     The caller validates dependencies
     and publishes tail writes only after all pooled reads are enqueued.
     """
+    if content.device.type == "npu":
+        import uni_ops
+
+        return uni_ops.ds_v41_compressor_pool(
+            content, scores, previous, tail, tail_slots, active, out, norm_weight, norm_eps
+        )
     return _kernel("compressor_pool", content)(
         content, scores, previous, tail, tail_slots, active, out, norm_weight, norm_eps
     )
@@ -386,6 +430,10 @@ def compressor_tail_scatter(
     Mutates tail and returns None. Read prior pairs BEFORE this write, since
     scheduler-reused pages may still hold inputs needed by the current chunk.
     """
+    if content.device.type == "npu":
+        import uni_ops
+
+        return uni_ops.ds_v41_scatter_compressor_tail(content, scores, tail, slots)
     return _kernel("compressor_tail_scatter", content)(content, scores, tail, slots)
 
 
@@ -1018,6 +1066,56 @@ def index_topk(
     Native sparse Reindex skips the candidate mask; that kernel takes a pool
     that fits topk whole, as the mask's equal scores did.
     """
+    if index_cache.device.type == "npu":
+        import uni_ops
+        from uni_ops.ops.ds_v41.baseline.attention import (
+            IndexQueryInput as UniIndexQueryInput,
+            PreparedIndexQuery as UniPreparedIndexQuery,
+            SelectionSlots as UniSelectionSlots,
+        )
+        from uni_ops.ops.ds_v41.baseline.metadata import (
+            IndexMetadata as UniIndexMetadata,
+        )
+
+        if index_metadata is not None:
+            from tokenspeed_kernel.ops.attention.dsv41._metadata import IndexMetadata
+
+            if not isinstance(index_metadata, (IndexMetadata, UniIndexMetadata)):
+                raise TypeError("index_metadata must come from new_index_metadata")
+            index_metadata.validate(page_table, visible_lens)
+        if isinstance(index_q, (PreparedIndexQuery, UniPreparedIndexQuery)):
+            raise ValueError("910B index_topk does not consume pre-packed MXFP4 queries")
+        query_values = (
+            index_q.values
+            if isinstance(index_q, (IndexQueryInput, UniIndexQueryInput))
+            else index_q
+        )
+        if slots is not None:
+            _validate_selection_slots(
+                slots,
+                query_values.shape[0],
+                topk,
+                page_table,
+                extra_types=(UniSelectionSlots,),
+            )
+        return uni_ops.ds_v41_index_topk(
+            index_q,
+            weights,
+            index_cache,
+            page_table,
+            visible_lens,
+            candidate_blocks,
+            topk,
+            candidate_topk,
+            candidate_block_size,
+            query_chunk_size,
+            score_chunk_size,
+            process_group,
+            out,
+            index_metadata,
+            slots,
+        )
+
     if index_metadata is not None:
         from tokenspeed_kernel.ops.attention.dsv41._metadata import IndexMetadata
 
@@ -1099,8 +1197,8 @@ def index_topk(
     return result
 
 
-def _validate_selection_slots(slots, tokens, topk, page_table):
-    if not isinstance(slots, SelectionSlots):
+def _validate_selection_slots(slots, tokens, topk, page_table, *, extra_types=()):
+    if not isinstance(slots, (SelectionSlots, *extra_types)):
         raise TypeError("slots must be a SelectionSlots")
     out = slots.out
     if (
@@ -1213,6 +1311,8 @@ def prepare_index_topk(
         when the scorer has no prepare step. Either way the call then builds
         whatever it does not find.
     """
+    if page_table.device.type == "npu":
+        return False
     from tokenspeed_kernel.ops.attention.dsv41._metadata import IndexMetadata
 
     if not isinstance(index_metadata, IndexMetadata):
@@ -1317,6 +1417,10 @@ def rope_inplace(
         The same values tensor. NoPE channels remain unchanged; FP32 products
         are separately rounded before the final low-precision store.
     """
+    if values.device.type == "npu":
+        import uni_ops
+
+        return uni_ops.ds_v41_rope_inplace(values, positions, cos_sin_cache)
     _validate_rope(values, positions, cos_sin_cache)
     _validate_writable_rope(values)
     kernel = select_kernel(
@@ -1356,6 +1460,10 @@ def rope_weights_inplace(
         The same values and weights tensors, updated in place. Call only on
         fresh projection outputs: neither input may have other live consumers.
     """
+    if values.device.type == "npu":
+        import uni_ops
+
+        return uni_ops.ds_v41_rope_inplace(values, positions, cos_sin_cache)
     _validate_rope(values, positions, cos_sin_cache)
     _validate_writable_rope(values)
     if (
@@ -1406,6 +1514,10 @@ def rope_pad_query(
         input storage is unchanged. This is forward/graph-owned scratch, never
         persistent KV or a request-indexed state buffer.
     """
+    if values.device.type == "npu":
+        import uni_ops
+
+        return uni_ops.ds_v41_rope_inplace(values, positions, cos_sin_cache)
     _validate_rope(values, positions, cos_sin_cache)
     if values.ndim != 3 or values.shape[-1] != 512 or not 1 <= values.shape[1] <= 128:
         raise ValueError("Padded V4.1 queries require [tokens,1..128 heads,512]")
@@ -1451,6 +1563,10 @@ def rope_pad_query_swa_scatter(
     Returns:
         :func:`rope_pad_query`'s padded queries.
     """
+    if values.device.type == "npu":
+        import uni_ops
+
+        return uni_ops.ds_v41_rope_inplace(values, positions, cos_sin_cache)
     _validate_rope(values, positions, cos_sin_cache)
     if values.ndim != 3 or values.shape[-1] != 512 or not 1 <= values.shape[1] <= 128:
         raise ValueError("Padded V4.1 queries require [tokens,1..128 heads,512]")
@@ -1797,6 +1913,22 @@ def decode_rows(
         raise ValueError("decode row vectors must be contiguous")
     if any(tensor.device != positions.device for tensor in tensors):
         raise ValueError("decode row vectors must share a device")
+    if positions.device.type == "npu":
+        import uni_ops
+
+        uni_ops.ds_v41_decode_rows(
+            seq_lens,
+            request_pool_indices,
+            positions,
+            requests,
+            lengths,
+            pool_rows,
+            actual_bs,
+            num_extends,
+            width,
+            query_start_loc=query_start_loc,
+        )
+        return
     if not positions.is_cuda:
         lengths.zero_()
         lengths[:actual_bs].copy_(seq_lens[:actual_bs].clamp_min(width))
@@ -1863,6 +1995,19 @@ def decode_window(
     history is resident is the scheduler's retention contract, not checked
     here. Returns None.
     """
+    if positions.device.type == "npu":
+        import uni_ops
+
+        uni_ops.ds_v41_decode_window(
+            positions,
+            requests,
+            write_slots,
+            read_slots,
+            read_lens,
+            swa_table,
+            swa_pages,
+        )
+        return
     if not positions.is_cuda:
         from tokenspeed_kernel.ops.attention.mla._triton.page_table import (
             bounded_group_slots,
@@ -1896,6 +2041,12 @@ def global_slots(rows, positions, requests, table, ratio, pages):
     Query coordinates [N] determine causality, ratio is raw tokens per global
     row, and pages bounds the LCM field. Invalid/null addresses resolve to -1.
     """
+    if positions.device.type == "npu":
+        import uni_ops
+
+        return uni_ops.ds_v41_global_slots(
+            rows, positions, requests, table, ratio, pages
+        )
     if not positions.is_cuda:
         from tokenspeed_kernel.ops.attention.mla._triton.page_table import (
             bounded_group_slots,
@@ -1949,6 +2100,12 @@ def prefill_indices(swa_indices, logical_rows, global_slots, rows, history_base)
         x if x.stride(-1) == 1 else x.contiguous()
         for x in (swa_indices, logical_rows, global_slots)
     )
+    if swa_indices.device.type == "npu":
+        import uni_ops
+
+        return uni_ops.ds_v41_prefill_workspace_indices(
+            swa_indices, logical_rows, global_slots, rows, history_base
+        )
     if not swa_indices.is_cuda:
         selected, slots = logical_rows[rows], global_slots[rows]
         history = torch.where(
@@ -1968,6 +2125,10 @@ def selection_table(positions, requests, table, ratio):
     Returns int32 table[N,table_width] with null/invalid request entries -1,
     and int32 visible lengths[N]. ratio is raw tokens per global cache row.
     """
+    if positions.device.type == "npu":
+        import uni_ops
+
+        return uni_ops.ds_v41_selection_table(positions, requests, table, ratio)
     if not positions.is_cuda:
         out = torch.full((positions.numel(), table.shape[1]), -1, dtype=torch.int32)
         if table.numel():
@@ -2010,6 +2171,22 @@ def compressor_metadata(
     in place, including padding, so callers can reuse storage under CUDA graphs.
     Returns None. Inputs and destinations must not alias.
     """
+    if positions.device.type == "npu":
+        import uni_ops
+
+        uni_ops.ds_v41_compressor_metadata(
+            positions,
+            requests,
+            table,
+            pages,
+            active,
+            pair_positions,
+            pair_requests,
+            previous,
+            read_slots,
+            write_slots,
+        )
+        return
     if not positions.is_cuda:
         active.copy_((positions >= 0) & (positions % 2 == 1))
         pair_positions.copy_((positions - 1).masked_fill(~active, -1))
@@ -2163,6 +2340,12 @@ def index_select_all(page_table, visible_lens, pages, candidate_block_size, out)
             raise ValueError(
                 "All-history outputs must be contiguous int32 destinations"
             )
+    if page_table.device.type == "npu":
+        import uni_ops
+
+        return uni_ops.ds_v41_index_select_all(
+            page_table, visible_lens, pages, candidate_block_size, out
+        )
     if page_table.is_cuda:
         return _kernel("index_select_all", page_table)(
             page_table, visible_lens, pages, candidate_block_size, out
@@ -2218,6 +2401,14 @@ def new_index_metadata(
     paged page table (decode and verify). request_indices only groups paged
     scoring; dense scoring ignores it.
     """
+    if page_table.device.type == "npu":
+        from uni_ops.ops.ds_v41.baseline.metadata import (
+            new_index_metadata as uni_new_index_metadata,
+        )
+
+        return uni_new_index_metadata(
+            page_table, visible_lens, request_indices, history_rows=history_rows
+        )
     from tokenspeed_kernel.ops.attention.dsv41._metadata import IndexMetadata
 
     if history_rows is not None and (
@@ -2243,6 +2434,10 @@ def compact_slots(slots: torch.Tensor, lengths: torch.Tensor):
         or slots.device != lengths.device
     ):
         raise ValueError("Expected integer slots [N,K] and lengths [N] on one device")
+    if slots.device.type == "npu":
+        import uni_ops
+
+        return uni_ops.ds_v41_compact_slots(slots, lengths)
     if not slots.is_cuda:
         columns = torch.arange(slots.shape[1], device=slots.device)
         valid = (slots >= 0) & (columns[None, :] < lengths[:, None])

@@ -1951,7 +1951,10 @@ class DeepseekV41AttentionBackend(AttentionBackend):
         else:
             index_values = (
                 index_q.values
-                if isinstance(index_q, dsv41.IndexQueryInput)
+                if (
+                    isinstance(index_q, dsv41.IndexQueryInput)
+                    or hasattr(index_q, "values")
+                )
                 else index_q
             )
         if index_values is not None and (
@@ -2054,7 +2057,15 @@ class DeepseekV41AttentionBackend(AttentionBackend):
             and partition is None
             and windows == [(0, n, None)]
         ):
-            slot_request = dsv41.SelectionSlots(
+            if positions.device.type == "npu":
+                from uni_ops.ops.ds_v41.baseline.attention import (
+                    SelectionSlots as UniSelectionSlots,
+                )
+
+                slot_cls = UniSelectionSlots
+            else:
+                slot_cls = dsv41.SelectionSlots
+            slot_request = slot_cls(
                 torch.empty(
                     (n, self.spec.index_topk), dtype=torch.int32, device=self.device
                 ),
@@ -3531,7 +3542,10 @@ class DeepseekV41AttentionBackend(AttentionBackend):
         """Prepare a deferred index query for the scorer bound to the current cache."""
         from tokenspeed_kernel.ops.attention import dsv41
 
-        if not isinstance(query, dsv41.IndexQueryInput):
+        if not (
+            isinstance(query, dsv41.IndexQueryInput)
+            or (hasattr(query, "values") and hasattr(query, "cos_sin_cache"))
+        ):
             return query, weights
         owner = self.spec.kv_owners[layer_id]
         stage = self.prefill_stage
