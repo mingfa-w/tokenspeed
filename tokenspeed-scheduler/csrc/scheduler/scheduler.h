@@ -129,6 +129,7 @@ public:
     static constexpr std::int64_t kNoProgressAbortPlans{4096};
 
     void SubmitRequests(const std::vector<RequestSpec>& request_specs);
+    void SubmitLocalProbe(const RequestSpec& spec, LocalProbePlan plan);
     // Install before submission. The scheduler keeps the sink alive through
     // destruction of every request and in-flight slot owner.
     void SetCacheEventSink(std::shared_ptr<CacheEventSink> sink);
@@ -214,7 +215,7 @@ public:
     // Explicit recovery. Old I/O blocks remain unavailable; new namespace
     // operations can use the remaining Host space and global I/O credits.
     bool CanClearCacheRetainingStorage() const;
-    bool StorageNonStorageClearable() const { return CanPrepareStorageClear(); }
+    bool StorageNonStorageClearable() const;
     bool ClearCacheRetainingStorage();
     bool StorageHasRetainedOperations() const {
         return storage_transfers_ && storage_transfers_->HasRetainedOperations();
@@ -227,7 +228,7 @@ public:
     }
     bool StorageCurrentPending() const {
         return (storage_transfers_ && storage_transfers_->HasCurrentPending()) ||
-               (disk_transfers_ && disk_transfers_->HasPending()) || peerHostLandingsPending();
+               (disk_transfers_ && disk_transfers_->HasCurrentPending()) || peerHostLandingsPending();
     }
     bool StorageProgressPending() const {
         return (storage_transfers_ && storage_transfers_->HasProgressPending()) ||
@@ -244,6 +245,9 @@ public:
     // The Disk tier's observations (docs/rfcs/0006-disk-tier.md); all zero
     // without one.
     DiskStats GetDiskStats() const;
+    void DisableDisk();
+    void QuarantineDiskOperation(std::uint64_t op_id);
+    bool DiskHasQuarantined() const { return disk_transfers_ && disk_transfers_->HasQuarantined(); }
     bool SharedPrefixStorageEnabled() const;
     struct SharedPrefixPublication {
         std::string status;
@@ -423,6 +427,7 @@ private:
     friend struct SchedulerTestAccess;
     bool clearCache(bool include_host);
     bool cacheIsClearable(bool include_host) const;
+    bool canPrepareStorageClear(bool allow_quarantined_disk) const;
     struct AdmissionMatch {
         PrefixProbe probe;
         bool waits_for_eviction_store{false};
@@ -506,6 +511,10 @@ private:
                                                              Request* request, std::int32_t remaining,
                                                              std::int32_t reserve_num_tokens_in_next_schedule_event,
                                                              std::int64_t kv_token_limit, std::int32_t yield_tokens);
+    void submitRequests(const std::vector<RequestSpec>& request_specs, std::optional<LocalProbePlan> local_probe_plan);
+    std::optional<DecodeOperation> scheduleLocalDecodeProbe(ExecutionPlan& plan, AdmissionFeedback& feedback,
+                                                            Request& request);
+
     std::optional<fsm::ScheduleDecodeEvent> scheduleDecode(ExecutionPlan& plan, AdmissionFeedback& feedback,
                                                            Request* request);
 
@@ -959,6 +968,7 @@ private:
     bool prefillRunCappedBelowThreshold() const;
     bool belowPrefillWatermark() const;
     bool prefillAllowed(const Request& request, const PlanBuild& build) const;
+    void ageWaitingPrefills(const PlanBuild& build, std::span<Request* const> candidates, bool new_prompts_sealed);
     void schedulePrefillWork(AdmissionFeedback& feedback, PlanBuild& build, std::span<Request* const> candidates,
                              bool new_prompts_sealed);
     void scheduleLocalPrefillWork(AdmissionFeedback& feedback, PlanBuild& build, std::span<Request* const> candidates,

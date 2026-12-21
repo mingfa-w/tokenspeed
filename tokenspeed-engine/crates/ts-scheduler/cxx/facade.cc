@@ -132,27 +132,47 @@ void install_cache_event_observer(tokenspeed::Scheduler& scheduler, rust::Box<Ca
     scheduler.SetCacheEventSink(std::make_shared<RustCacheEventSink>(std::move(observer)));
 }
 
+namespace {
+
+tokenspeed::RequestSpec request_spec(const RequestSpec& spec) {
+    return tokenspeed::RequestSpec{
+        .request_id = std::string(spec.request_id),
+        .admission_id = spec.admission_id,
+        .session_id = std::string(spec.session_id),
+        .cache_group_id = std::string(spec.cache_group_id),
+        .shared_prefix_tokens = to_std({spec.shared_prefix_tokens.data(), spec.shared_prefix_tokens.size()}),
+        .peer_holder = std::string(spec.peer_holder),
+        .tokens = to_std({spec.tokens.data(), spec.tokens.size()}),
+        .max_new_tokens = spec.max_new_tokens,
+        .max_cached_prefix_tokens = spec.max_cached_prefix_tokens,
+    };
+}
+
+}  // namespace
+
 void submit_requests(tokenspeed::Scheduler& scheduler, rust::Slice<const RequestSpec> specs) {
     std::vector<tokenspeed::RequestSpec> converted;
     {
-        // Each prompt is copied across the bridge.
         tokenspeed::ProfileSpan profile_span{"copyRequestSpecs"};
         converted.reserve(specs.size());
-        for (const RequestSpec& spec : specs) {
-            converted.push_back(tokenspeed::RequestSpec{
-                .request_id = std::string(spec.request_id),
-                .admission_id = spec.admission_id,
-                .session_id = std::string(spec.session_id),
-                .cache_group_id = std::string(spec.cache_group_id),
-                .shared_prefix_tokens = to_std({spec.shared_prefix_tokens.data(), spec.shared_prefix_tokens.size()}),
-                .peer_holder = std::string(spec.peer_holder),
-                .tokens = to_std({spec.tokens.data(), spec.tokens.size()}),
-                .max_new_tokens = spec.max_new_tokens,
-                .max_cached_prefix_tokens = spec.max_cached_prefix_tokens,
-            });
-        }
+        for (const RequestSpec& spec : specs) converted.push_back(request_spec(spec));
     }
     scheduler.SubmitRequests(converted);
+}
+
+void submit_local_probe(tokenspeed::Scheduler& scheduler, const RequestSpec& spec, LocalProbePlan plan) {
+    tokenspeed::LocalProbePlan local_plan;
+    switch (plan) {
+        case LocalProbePlan::Prefill:
+            local_plan = tokenspeed::LocalProbePlan::kPrefill;
+            break;
+        case LocalProbePlan::Decode:
+            local_plan = tokenspeed::LocalProbePlan::kDecode;
+            break;
+        default:
+            throw std::invalid_argument("invalid local probe plan");
+    }
+    scheduler.SubmitLocalProbe(request_spec(spec), local_plan);
 }
 
 namespace {
@@ -441,7 +461,10 @@ void advance(tokenspeed::Scheduler& scheduler, rust::Slice<const ForwardEvent> e
 void advance_head(tokenspeed::Scheduler& scheduler, rust::Slice<const StorageTickView> ticks,
                   rust::Slice<const StorageCancellationView> cancellations,
                   rust::Slice<const StorageDoneView> done, rust::Slice<const DiskDoneView> disk_done,
+                  bool disk_degraded, rust::Slice<const std::uint64_t> disk_quarantined,
                   rust::Slice<const CacheEvent> cache_events) {
+    if (disk_degraded) scheduler.DisableDisk();
+    for (auto op_id : disk_quarantined) scheduler.QuarantineDiskOperation(op_id);
     // One batch, in the order the Python hooks built it: the storage clock,
     // the cancellations, the storage and Disk completions, then the Host
     // copies' ACKs.
@@ -477,7 +500,11 @@ void advance_head(tokenspeed::Scheduler& scheduler, rust::Slice<const StorageTic
         });
     }
     for (const DiskDoneView& completion : disk_done) {
-        execution_event.With(tokenspeed::cache::DiskDone{.op_id = completion.op_id, .success = completion.success});
+        execution_event.With(tokenspeed::cache::DiskDone{
+            .op_id = completion.op_id,
+            .success = completion.success,
+            .failed_rows = std::vector<std::size_t>(completion.failed_rows.begin(), completion.failed_rows.end()),
+        });
     }
     for (const CacheEvent& event : cache_events) {
         switch (event.kind) {
@@ -668,6 +695,7 @@ bool can_abort_before_admission(const tokenspeed::Scheduler& scheduler, rust::St
 
 bool defers_decode_state(const tokenspeed::Scheduler& scheduler) { return scheduler.DefersDecodeState(); }
 
+bool disk_has_quarantined(const tokenspeed::Scheduler& scheduler) { return scheduler.DiskHasQuarantined(); }
 bool storage_pending(const tokenspeed::Scheduler& scheduler) { return scheduler.StoragePending(); }
 bool storage_current_pending(const tokenspeed::Scheduler& scheduler) { return scheduler.StorageCurrentPending(); }
 bool storage_progress_pending(const tokenspeed::Scheduler& scheduler) { return scheduler.StorageProgressPending(); }
@@ -960,6 +988,12 @@ rust::Vec<ForwardBatchView> optional_batch(const std::optional<tokenspeed::Forwa
 }
 
 }  // namespace
+
+rust::Vec<std::int32_t> plan_local_decode_initializations(const tokenspeed::ExecutionPlan& plan) {
+    rust::Vec<std::int32_t> out;
+    for (const auto slot : plan.local_decode_initializations) out.push_back(slot);
+    return out;
+}
 
 rust::Vec<ForwardBatchView> plan_forward_batches(const tokenspeed::ExecutionPlan& plan) {
     rust::Vec<ForwardBatchView> out;

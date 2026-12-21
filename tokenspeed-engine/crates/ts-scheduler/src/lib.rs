@@ -46,6 +46,8 @@ use pyo3::{ffi as pyffi, prelude::*};
 
 use crate::profile::record_scheduler_span;
 
+// The generated advance_head wrapper mirrors the scheduler's C++ boundary.
+#[allow(clippy::too_many_arguments)]
 #[cxx::bridge(namespace = "ts_scheduler")]
 mod ffi {
     /// Native scheduler observations, separate from scheduler feedback events.
@@ -115,6 +117,15 @@ mod ffi {
         /// Most prompt tokens a prefix-cache hit may cover; `i32::MAX` is
         /// no bound.
         max_cached_prefix_tokens: i32,
+    }
+
+    /// Preparation for an internal request that executes locally on a PD worker.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    enum LocalProbePlan {
+        /// Run the ordinary prefill path and retire locally.
+        Prefill,
+        /// Admit empty history and consume one seed in ordinary decode/verify.
+        Decode,
     }
 
     /// The kind of a [`ForwardEvent`].
@@ -441,12 +452,14 @@ mod ffi {
     }
 
     /// A Disk operation every cache owner finished (`cache::DiskDone`).
-    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    #[derive(Debug, Clone, PartialEq, Eq)]
     struct DiskDoneView {
         /// The operation.
         op_id: u64,
         /// Every owner moved every row.
         success: bool,
+        /// Operation row indices with a confirmed failure from any owner.
+        failed_rows: Vec<usize>,
     }
 
     /// The scheduler's Disk tier observations (`DiskStats`).
@@ -1039,6 +1052,11 @@ mod ffi {
         ) -> Result<()>;
 
         fn submit_requests(scheduler: Pin<&mut Scheduler>, specs: &[RequestSpec]) -> Result<()>;
+        fn submit_local_probe(
+            scheduler: Pin<&mut Scheduler>,
+            spec: &RequestSpec,
+            plan: LocalProbePlan,
+        ) -> Result<()>;
         fn next_execution_plan(
             scheduler: Pin<&mut Scheduler>,
             allow_prefill: bool,
@@ -1051,6 +1069,8 @@ mod ffi {
             cancellations: &[StorageCancellationView],
             done: &[StorageDoneView],
             disk_done: &[DiskDoneView],
+            disk_degraded: bool,
+            disk_quarantined: &[u64],
             cache_events: &[CacheEvent],
         ) -> Result<()>;
         fn advance_peer(
@@ -1146,6 +1166,7 @@ mod ffi {
         fn request_token_size(scheduler: &Scheduler, request_id: &str) -> i32;
         fn can_abort_before_admission(scheduler: &Scheduler, request_id: &str) -> bool;
         fn defers_decode_state(scheduler: &Scheduler) -> bool;
+        fn disk_has_quarantined(scheduler: &Scheduler) -> bool;
         fn storage_pending(scheduler: &Scheduler) -> bool;
         fn storage_current_pending(scheduler: &Scheduler) -> bool;
         fn storage_progress_pending(scheduler: &Scheduler) -> bool;
@@ -1174,6 +1195,7 @@ mod ffi {
         ) -> Result<Vec<SharedL2ProxyBlockView>>;
 
         fn plan_forward_batches(plan: &ExecutionPlan) -> Vec<ForwardBatchView>;
+        fn plan_local_decode_initializations(plan: &ExecutionPlan) -> Vec<i32>;
         fn plan_completed_prompts(plan: &ExecutionPlan) -> Vec<String>;
         fn plan_needs_device(plan: &ExecutionPlan) -> bool;
         fn plan_has_pages_to_copy(plan: &ExecutionPlan) -> bool;
@@ -1243,11 +1265,11 @@ pub use ffi::{
     BlockTableView, CacheEvent, CacheEventKind, CacheGroupPages, CacheObservation,
     CacheObservationKind, CacheOpKind, CacheOpView, CacheReleaseView, DiskDoneView, DiskOpKind,
     DiskOpView, DiskStatsView, ForwardBatchView, ForwardEvent, ForwardEventKind, GdsStatsView,
-    KvEventView, PeerAnswerKind, PeerAnswerView, PeerEventKind, PeerEventView, PeerFetchView,
-    PeerLeaseView, PeerLookupView, PeerPageView, PeerStatsView, PeerTier, PinSampleView,
-    PrefillGateProbe, PrefixHitView, RequestSpec, SchedulerAbortView, SchedulerSizes,
-    SharedL2AnswerView, SharedL2CheckpointView, SharedL2LookupView, SharedL2OpKind, SharedL2OpView,
-    SharedL2PoolStatsView, SharedL2ProxyBlockView, SharedL2ReservationView,
+    KvEventView, LocalProbePlan, PeerAnswerKind, PeerAnswerView, PeerEventKind, PeerEventView,
+    PeerFetchView, PeerLeaseView, PeerLookupView, PeerPageView, PeerStatsView, PeerTier,
+    PinSampleView, PrefillGateProbe, PrefixHitView, RequestSpec, SchedulerAbortView,
+    SchedulerSizes, SharedL2AnswerView, SharedL2CheckpointView, SharedL2LookupView, SharedL2OpKind,
+    SharedL2OpView, SharedL2PoolStatsView, SharedL2ProxyBlockView, SharedL2ReservationView,
     StorageCancellationView, StorageDoneView, StorageKeyView, StorageOpKind, StorageOpView,
     StorageStatsView, StorageTickView, TransferBatchView,
 };
@@ -1278,6 +1300,10 @@ pub struct StorageRound {
     pub done: Vec<StorageDoneView>,
     /// Disk operations every owner finished, by op id.
     pub disk_done: Vec<DiskDoneView>,
+    /// Any owner stopped accepting Disk I/O.
+    pub disk_degraded: bool,
+    /// Disk tickets whose buffers must stay held after backend breakdown.
+    pub disk_quarantined: Vec<u64>,
 }
 
 extern "C" {
@@ -1417,6 +1443,16 @@ impl Scheduler {
         ffi::submit_requests(self.pinned(), specs)
     }
 
+    /// Submit a local PD probe through its dedicated preparation entry.
+    /// Ordinary request specs cannot select this origin.
+    pub fn submit_local_probe(
+        &mut self,
+        spec: &RequestSpec,
+        plan: LocalProbePlan,
+    ) -> Result<(), cxx::Exception> {
+        ffi::submit_local_probe(self.pinned(), spec, plan)
+    }
+
     /// Plan the next round. `allow_prefill` gates the fused role's prefill
     /// work; `apply_prefill_watermark` checks pressure before new admissions
     /// when delay is enabled. Resident chunks ignore pressure, and PD roles
@@ -1456,6 +1492,8 @@ impl Scheduler {
             &storage.cancellations,
             &storage.done,
             &storage.disk_done,
+            storage.disk_degraded,
+            &storage.disk_quarantined,
             cache_events,
         )
     }
@@ -1697,6 +1735,11 @@ impl Scheduler {
     /// Retained and terminal-unknown tickets keep their resources but do not count.
     pub fn storage_progress_pending(&self) -> bool {
         ffi::storage_progress_pending(self.get())
+    }
+
+    /// Whether unretired Disk I/O permanently holds cache buffers.
+    pub fn disk_has_quarantined(&self) -> bool {
+        ffi::disk_has_quarantined(self.get())
     }
 
     /// Current-generation quarantined tickets blocking new storage work.
@@ -2024,6 +2067,11 @@ pub struct ExecutionPlan(cxx::UniquePtr<ffi::ExecutionPlan>);
 unsafe impl Send for ExecutionPlan {}
 
 impl ExecutionPlan {
+    /// Fresh local D slots to initialize after cache zero/copy, before forward.
+    pub fn local_decode_initializations(&self) -> Vec<i32> {
+        ffi::plan_local_decode_initializations(&self.0)
+    }
+
     /// The model batches, in plan order.
     pub fn forward_batches(&self) -> Vec<ForwardBatchView> {
         let _span = profile::span("ExecutionPlan::forward_batches");

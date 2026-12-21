@@ -175,7 +175,24 @@ def get_available_gpu_memory(
 
 
 def is_pin_memory_available() -> bool:
+    if hasattr(torch, "accelerator"):
+        return torch.accelerator.is_available()
     return torch.cuda.is_available()
+
+
+def copy_to_cpu_non_blocking(tensor: torch.Tensor) -> torch.Tensor:
+    """Copy a device tensor to host asynchronously, staging pinned memory on NPU.
+
+    On Ascend NPU, ``tensor.to("cpu", non_blocking=True)`` into pageable host
+    memory can fall back to a synchronous copy outside the recorded event stream.
+    """
+    if tensor.device.type == "npu" and is_pin_memory_available():
+        dst = torch.empty(
+            tensor.shape, dtype=tensor.dtype, device="cpu", pin_memory=True
+        )
+        dst.copy_(tensor, non_blocking=True)
+        return dst
+    return tensor.to("cpu", non_blocking=True)
 
 
 class LayerFn(Protocol):
@@ -394,10 +411,12 @@ def set_prometheus_multiproc_dir():
 
 def add_prometheus_middleware(app):
     # We need to import prometheus_client after setting the env variable `PROMETHEUS_MULTIPROC_DIR`
-    from prometheus_client import CollectorRegistry, make_asgi_app, multiprocess
+    from prometheus_client import CollectorRegistry, make_asgi_app
+
+    from tokenspeed.runtime.metrics.multiprocess import MultiProcessCollector
 
     registry = CollectorRegistry()
-    multiprocess.MultiProcessCollector(registry)
+    MultiProcessCollector(registry, path=os.environ["PROMETHEUS_MULTIPROC_DIR"])
     metrics_route = Mount("/metrics", make_asgi_app(registry=registry))
 
     # Workaround for 307 Redirect for /metrics

@@ -20,7 +20,6 @@
 
 from __future__ import annotations
 
-import argparse
 import ctypes
 import json
 import logging
@@ -240,12 +239,13 @@ def plan_cpu_affinity(
     all_cpus = [cpu for core in cores for cpu in core.cpus]
     if any(not core.cpus for core in cores) or len(set(all_cpus)) != len(all_cpus):
         raise ValueError("Physical core groups must be nonempty and disjoint")
-    if len({len(core.cpus) for core in cores}) != 1:
-        raise RuntimeError(
-            "The allowed cpuset exposes different SMT widths per physical core. "
-            "Provide a cpuset with the same number of allowed siblings per core "
-            "so workers receive equal CPU counts without sharing physical cores."
-        )
+    widths = {len(core.cpus) for core in cores}
+    if len(widths) > 1:
+        max_width = max(widths)
+        partial_cores = tuple(core for core in cores if len(core.cpus) < max_width)
+        cores = tuple(core for core in cores if len(core.cpus) == max_width)
+    else:
+        partial_cores = ()
     worker_count = len(device_affinities)
     budget = len(cores) * (100 - reserve_percent) // 100
     node_ids = sorted({core.node for core in cores})
@@ -359,11 +359,17 @@ def plan_cpu_affinity(
                 masks,
                 tuple(cores[assignments[r][0]].node for r in range(worker_count)),
                 count,
-                tuple(core for i, core in enumerate(cores) if i not in used),
+                tuple(core for i, core in enumerate(cores) if i not in used)
+                + partial_cores,
             )
+    partial_note = (
+        f" after excluding {len(partial_cores)} partial-SMT core(s)"
+        if partial_cores
+        else ""
+    )
     raise RuntimeError(
         f"Cannot give {worker_count} NPU workers equal nonempty physical-core sets "
-        f"within single NUMA nodes while reserving {reserve_percent}%. "
+        f"within single NUMA nodes while reserving {reserve_percent}%{partial_note}. "
         "Check the container cpuset, NPU-local CPU overlap and local worker count."
     )
 
@@ -422,12 +428,11 @@ def prepare_worker_cpu_affinity(
         probe = subprocess.run(
             [
                 sys.executable,
-                # Running the host-only file avoids tokenspeed_kernel's package
-                # bootstrap, which imports Torch/Triton before the ACL probe.
-                __file__,
-                "--device-ids",
-                json.dumps(device_ids),
-                "--output",
+                "-c",
+                f"import importlib.util, json, sys; from pathlib import Path; "
+                f"spec = importlib.util.spec_from_file_location('_aff', {str(Path(__file__).resolve())!r}); "
+                f"mod = importlib.util.module_from_spec(spec); sys.modules[spec.name] = mod; spec.loader.exec_module(mod); "
+                f"Path(sys.argv[1]).write_text(json.dumps(mod._discover_npu_affinity({device_ids!r})))",
                 str(result_path),
             ],
             capture_output=True,
@@ -453,6 +458,16 @@ def prepare_worker_cpu_affinity(
             f"DCMI does not report CPU locality for NPUs {unsupported}; "
             "using balanced placement across the allowed host NUMA nodes"
         )
+    widths = {len(core.cpus) for core in cores}
+    if len(widths) > 1:
+        max_width = max(widths)
+        partial_count = sum(len(core.cpus) < max_width for core in cores)
+        logger.info(
+            f"Container cpuset exposes mixed SMT widths {sorted(widths)}; "
+            f"reserving {partial_count} partial-SMT physical core(s) outside "
+            f"worker masks and planning over {len(cores) - partial_count} "
+            f"full-width (SMT={max_width}) core(s)"
+        )
     plan = plan_cpu_affinity(cores, device_affinities, reserve_percent)
     for device, node, cpus in zip(
         device_ids, plan.worker_nodes, plan.worker_cpus, strict=True
@@ -468,13 +483,3 @@ def prepare_worker_cpu_affinity(
         return affinity_for_spawn(cpus_by_device[device_id])
 
     return bind_cpu
-
-
-if __name__ == "__main__":
-    parser = argparse.ArgumentParser(description="Probe host CPU locality for NPUs")
-    parser.add_argument("--device-ids", required=True, help="JSON device ordinal list")
-    parser.add_argument("--output", type=Path, required=True)
-    args = parser.parse_args()
-    args.output.write_text(
-        json.dumps(_discover_npu_affinity(tuple(json.loads(args.device_ids))))
-    )

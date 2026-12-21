@@ -370,7 +370,9 @@ def make_config(
         cfg.drop_short_prompt_end_checkpoints = True
     if prefix_cache_evict_policy != "lru":
         cfg.prefix_cache_evict_policy = prefix_cache_evict_policy
-    if evict_host_tail_checkpoints_first:
+    if evict_host_tail_checkpoints_first and hasattr(
+        cfg, "evict_host_tail_checkpoints_first"
+    ):
         cfg.evict_host_tail_checkpoints_first = True
     if prefix_cache_gds_prefill_cost is not None:
         cfg.prefix_cache_gds_prefill_cost = prefix_cache_gds_prefill_cost

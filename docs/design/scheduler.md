@@ -75,6 +75,29 @@ Runtime contract (slot RAII lifetimes and in-flight guards are unchanged):
   victim retracted before its first resumed forward emits no fold, preventing
   stale records from a prior owner overwriting its restored live block.
 
+## Local forward probes on PD workers
+
+Client RequestSpec carries no internal origin. SubmitLocalProbe accepts an
+explicit local preparation plan on the matching P or D role; the resulting
+request shares ordinary scheduling, forward batches and resource ownership.
+
+A P probe prefills through the existing chunk path without bootstrap or a
+remote decode destination. Its final result waits in PrefillAwaitingResult;
+the local output processor returns ExtendResult followed by Finish. It never
+enters remote_decode or holds a PD transfer pin. Cancellation drains in-flight
+forwards before ordinary retirement releases its pages and request row.
+
+A D probe submits one seed token with no computed history. Its first admission
+asks the ordinary cache coordinator for DenseGrowth equal to the configured
+decode input width and a rotating State slot, acquires an ordinary request row
+and decode permit, and enters Decoding. The seed overrides the first ordinary
+decode/verify input. The plan's CPU-only local_decode_initializations lists
+the fresh request rows once, so the runtime initializes empty-history request
+state after page copies and zeroing and before forward. The decode permit
+still selects the separate execution slot. No extra decode is scheduled while
+the first result is in flight; retirement and cancellation keep the usual
+in-flight guards. Probes use ordinary cache publication and release.
+
 <a id="1-admission-is-per-chunk"></a>
 ## 1. Admission is per chunk
 
@@ -513,11 +536,11 @@ carried prompt could make the chunk's own request that victim.
 **New prompts retain submission order by default.**
 `--prefill-scheduling-policy short-prefill-first` opts in to ordering by prompt
 tokens minus currently reusable Device or Host prefixes, plus any tokens
-replayed to regenerate replayable groups; equal work preserves submission
-order. Resident chunks retain priority. The policy applies to P and fused
+replayed to regenerate replayable groups. Resident chunks retain priority. The policy applies to P and fused
 local prefill; D's remote admission and decode ordering are unchanged.
 
-Only the oldest waiting prompt counts successful later first admissions.
+With the default `--short-prefill-aging bypass`, only the oldest waiting prompt
+counts successful later first admissions. Equal-ranked prompts keep submission order.
 After eight, it receives selection priority; once it starts or leaves, the
 next oldest gets its own allowance. Priority is reevaluated after each
 admission, including within one batch. Failed admissions and resident chunks
@@ -540,6 +563,20 @@ counts; a resident chunk granted capacity does not.
 Priority cannot bypass resource or transfer dependencies. In the new-prompt
 phase an inadmissible protected prompt does not block other admissible
 requests; in a fill, its capacity failure ends the fill, as any prompt's does.
+
+With `--short-prefill-aging wait-rounds`, each waiting prompt ages once per
+local prefill scheduling opportunity. The scheduler counts the round before
+admission, even when a resident chunk consumes the budget or all candidates
+are waiting for an eviction write-back. A round that admits several prompts
+still counts once. Decode-only rounds imposed by the prefill gate do not count.
+From the fourth eligible round, the ranking cost is capped at the full configured
+chunk budget. On equal cost, prompts that have reached the threshold come first,
+then the one with more waiting rounds. Ties keep submission order. A steady
+stream of shorter prompts can still delay a long one.
+
+With `--short-prefill-aging none`, waiting prompts are ranked by remaining
+work throughout their wait. Ties keep submission order. A longer prompt can
+wait indefinitely while shorter prompts continue to arrive.
 
 Both policies share the same admission and execution path. Ranking does not
 reserve pages or replace the admission-time cache check. With the option

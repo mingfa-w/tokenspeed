@@ -27,10 +27,10 @@ use std::{ffi::CString, sync::Once};
 use pyo3::{prelude::*, types::PyDict};
 use ts_scheduler::{
     profile, BlockTableView, CacheEvent, CacheEventKind, CacheOpKind, ForwardEvent,
-    ForwardEventKind, RequestSpec, Scheduler, SharedL2AnswerView, SharedL2CheckpointView,
-    SharedL2LookupView, SharedL2OpKind, SharedL2Pool, SharedL2PoolStatsView,
-    StorageCancellationView, StorageDoneView, StorageKeyView, StorageOpKind, StorageRound,
-    StorageTickView, TransferBatchView,
+    ForwardEventKind, LocalProbePlan, RequestSpec, Scheduler, SharedL2AnswerView,
+    SharedL2CheckpointView, SharedL2LookupView, SharedL2OpKind, SharedL2Pool,
+    SharedL2PoolStatsView, StorageCancellationView, StorageDoneView, StorageKeyView, StorageOpKind,
+    StorageRound, StorageTickView, TransferBatchView,
 };
 
 /// Start the interpreter once per test process, with the scheduler module
@@ -293,7 +293,7 @@ fn pending_prefill_tokens_use_the_queued_prompts_observed_cache_hit() {
             spec("hot", (0..128).collect()),
         ])
         .unwrap();
-    assert_eq!(scheduler.sizes().pending_prefill_tokens, 192);
+    assert_eq!(scheduler.sizes().pending_prefill_tokens, 160);
     let plan = scheduler.next_execution_plan(true, false);
     assert_eq!(plan.forward_batches()[0].request_ids, ["cold"]);
     assert_eq!(scheduler.sizes().waiting, 1);
@@ -302,6 +302,93 @@ fn pending_prefill_tokens_use_the_queued_prompts_observed_cache_hit() {
         .advance(&[event(ForwardEventKind::Abort, "hot", Vec::new())])
         .unwrap();
     assert_eq!(scheduler.sizes().pending_prefill_tokens, 0);
+}
+
+#[test]
+fn cached_work_admission_rechecks_residency_after_submission() {
+    interpreter();
+    let mut scheduler =
+        Python::attach(|py| Scheduler::from_python(&run(py, NEW_SCHEDULER)).unwrap());
+    scheduler
+        .submit_requests(&[spec("seed", (0..32).collect())])
+        .unwrap();
+    scheduler.next_execution_plan(true, false);
+    scheduler
+        .advance(&[
+            event(ForwardEventKind::ExtendResult, "seed", vec![42]),
+            event(ForwardEventKind::Finish, "seed", Vec::new()),
+        ])
+        .unwrap();
+    scheduler.next_execution_plan(true, false);
+
+    scheduler
+        .submit_requests(&[spec("hot", (0..128).collect())])
+        .unwrap();
+    assert_eq!(scheduler.sizes().pending_prefill_tokens, 96);
+    assert!(scheduler.clear_cache());
+
+    let plan = scheduler.next_execution_plan(true, false);
+    let batch = &plan.forward_batches()[0];
+    assert_eq!(batch.request_ids, ["hot"]);
+    assert_eq!(batch.extend_prefix_lens, [0]);
+    assert_eq!(batch.input_lengths, [128]);
+}
+
+#[test]
+fn cached_work_l1_estimates_respect_prefix_bounds_while_slots_are_full() {
+    interpreter();
+    for (replay, limit, disabled, expected) in [
+        (1, i32::MAX, false, 96),
+        (112, i32::MAX, false, 112),
+        (1, 17, false, 112),
+        (1, 0, false, 128),
+        (1, i32::MAX, true, 128),
+    ] {
+        let code = NEW_SCHEDULER
+            .replace("max_batch_size = 8", "max_batch_size = 1")
+            .replace("max_resident_requests = 8", "max_resident_requests = 1")
+            .replace(
+                "result = ts.Scheduler(cfg)",
+                &format!(
+                    "cfg.prefix_replay_tokens = {replay}\ncfg.disable_prefix_cache = {}\nresult = ts.Scheduler(cfg)",
+                    if disabled { "True" } else { "False" }
+                ),
+            );
+        let mut scheduler = Python::attach(|py| Scheduler::from_python(&run(py, &code)).unwrap());
+        scheduler
+            .submit_requests(&[spec("seed", (0..32).collect())])
+            .unwrap();
+        scheduler.next_execution_plan(true, false);
+        scheduler
+            .advance(&[
+                event(ForwardEventKind::ExtendResult, "seed", vec![42]),
+                event(ForwardEventKind::Finish, "seed", Vec::new()),
+            ])
+            .unwrap();
+        scheduler.next_execution_plan(true, false);
+        scheduler
+            .submit_requests(&[spec("blocker", (1000..1064).collect())])
+            .unwrap();
+        scheduler.next_execution_plan(true, false);
+        scheduler
+            .advance(&[event(ForwardEventKind::ExtendResult, "blocker", vec![42])])
+            .unwrap();
+
+        let mut hot = spec("hot", (0..128).collect());
+        hot.max_cached_prefix_tokens = limit;
+        scheduler.submit_requests(&[hot]).unwrap();
+        assert_eq!(scheduler.sizes().allocated_request_slots, 1);
+        assert_eq!(scheduler.sizes().waiting, 1);
+        assert_eq!(scheduler.sizes().pending_prefill_tokens, expected);
+
+        scheduler
+            .advance(&[event(ForwardEventKind::Finish, "blocker", Vec::new())])
+            .unwrap();
+        let plan = scheduler.next_execution_plan(true, false);
+        let batch = &plan.forward_batches()[0];
+        assert_eq!(batch.request_ids, ["hot"]);
+        assert_eq!(i64::from(batch.extend_prefix_lens[0]), 128 - expected);
+    }
 }
 
 #[test]
@@ -438,6 +525,7 @@ fn a_recording_sees_the_schedulers_phases_inside_its_calls() {
         "copyRequestSpecs",
         "Scheduler::SubmitRequests",
         "ComputePrefixHashes",
+        "PrefixProber::ProbePromptPrefix",
     ] {
         let phase = named(phase);
         assert_eq!(phase.category, profile::SCHEDULER, "{phase:?}");
@@ -456,7 +544,6 @@ fn a_recording_sees_the_schedulers_phases_inside_its_calls() {
         "Scheduler::scheduleLocalPrefillWork",
         "Scheduler::schedulePrefillFirstChunk",
         "Scheduler::matchPrefixAtAdmission",
-        "PrefixProber::ProbePromptPrefix",
         "CacheCoordinator::Admit",
         "planAdmission",
         "AdmissionPlanner::fitWithEviction",
@@ -468,6 +555,9 @@ fn a_recording_sees_the_schedulers_phases_inside_its_calls() {
         assert_eq!(phase.category, profile::SCHEDULER, "{phase:?}");
         assert!(within(phase, planned), "{phase:?} outside {planned:?}");
     }
+    assert!(spans
+        .iter()
+        .any(|span| { span.name == "PrefixProber::ProbePromptPrefix" && within(span, planned) }));
     let advance = named("Scheduler::advance");
     assert_eq!(advance.category, profile::HOST);
     let advanced = named("Scheduler::Advance");
@@ -1834,6 +1924,7 @@ fn a_pool_prompt_waits_for_its_lookup_and_resumes_behind_the_hit() {
     let proxy_blocks = scheduler
         .apply_shared_l2_answers(&[pool_answer(lookup, 7, 2)])
         .unwrap();
+    assert_eq!(scheduler.sizes().pending_prefill_tokens, 3);
     assert_eq!(
         proxy_blocks
             .iter()
@@ -1876,6 +1967,73 @@ fn a_pool_prompt_waits_for_its_lookup_and_resumes_behind_the_hit() {
     assert_eq!(write.kind, SharedL2OpKind::Write);
     assert_eq!(write.keys.len(), 2);
     assert_eq!(write.keys[0].content_hash, lookup.prefix_hashes[2]);
+}
+
+#[test]
+fn cached_work_pool_lookup_keeps_a_better_device_hit() {
+    interpreter();
+    for prompt_tokens in [5, 7] {
+        let mut scheduler =
+            Python::attach(|py| Scheduler::from_python(&run(py, POOL_SCHEDULER)).unwrap());
+        scheduler
+            .submit_requests(&[spec("seed", (1..=4).collect())])
+            .unwrap();
+        let lookup = scheduler.start_shared_l2_lookups().remove(0);
+        scheduler
+            .apply_shared_l2_answers(&[pool_answer(&lookup, 0, 0)])
+            .unwrap();
+        scheduler.next_execution_plan(true, false);
+        scheduler
+            .advance(&[
+                event(ForwardEventKind::ExtendResult, "seed", vec![42]),
+                event(ForwardEventKind::Finish, "seed", Vec::new()),
+            ])
+            .unwrap();
+        scheduler.next_execution_plan(true, false);
+        scheduler
+            .submit_requests(&[spec("hot", (1..=prompt_tokens).collect())])
+            .unwrap();
+        let lookups = scheduler.start_shared_l2_lookups();
+        assert_eq!(
+            scheduler.sizes().pending_prefill_tokens,
+            i64::from(prompt_tokens - 4)
+        );
+        if prompt_tokens == 5 {
+            assert!(lookups.is_empty());
+        } else {
+            assert_eq!(lookups.len(), 1);
+            scheduler
+                .apply_shared_l2_answers(&[pool_answer(&lookups[0], 7, 1)])
+                .unwrap();
+            assert_eq!(scheduler.sizes().pending_prefill_tokens, 3);
+        }
+        let plan = scheduler.next_execution_plan(true, false);
+        let batch = &plan.forward_batches()[0];
+        assert_eq!(batch.request_ids, ["hot"]);
+        assert_eq!(batch.extend_prefix_lens, [4]);
+    }
+}
+
+#[test]
+fn cached_work_does_not_count_kv_without_a_state_checkpoint() {
+    interpreter();
+    let code = POOL_SCHEDULER.replace(
+        "result = ts.Scheduler(cfg)",
+        "cfg.cache_groups = [*cfg.cache_groups, ts.CacheGroupConfig('state', 0, 32, ts.AttnKind.State, transfer_policy=ts.CacheTransferPolicy.LatestSnapshot)]\ncfg.host_group_packing = [1, 1]\nresult = ts.Scheduler(cfg)",
+    );
+    let mut scheduler = Python::attach(|py| Scheduler::from_python(&run(py, &code)).unwrap());
+    scheduler
+        .submit_requests(&[spec("waiting", (1..=7).collect())])
+        .unwrap();
+    let lookup = scheduler.start_shared_l2_lookups().remove(0);
+    let mut answer = pool_answer(&lookup, 0, 0);
+    answer.kv_tokens = 4;
+    scheduler.apply_shared_l2_answers(&[answer]).unwrap();
+    assert_eq!(scheduler.sizes().pending_prefill_tokens, 7);
+    let plan = scheduler.next_execution_plan(true, false);
+    let batch = &plan.forward_batches()[0];
+    assert_eq!(batch.extend_prefix_lens, [0]);
+    assert_eq!(batch.input_lengths, [4]);
 }
 
 #[test]
@@ -2281,4 +2439,143 @@ fn a_pool_refuses_what_is_not_its_own_as_an_error() {
         .commit(1, reservation.ticket, &[pool_prompt_checkpoint()])
         .unwrap_err();
     assert!(error.what().contains("reserves nothing"), "{error}");
+}
+
+#[test]
+fn local_probe_bridge_keeps_pd_preparation_out_of_client_requests() {
+    interpreter();
+    for (role, plan) in [
+        ("P", LocalProbePlan::Prefill),
+        ("D", LocalProbePlan::Decode),
+    ] {
+        let code = NEW_SCHEDULER.replace(
+            "result = ts.Scheduler(cfg)",
+            &format!(
+                "cfg.role = ts.SchedulerConfig.Role.{role}\n\
+                 cfg.disable_prefix_cache = True\n\
+                 cfg.decode_input_tokens = 4\n\
+                 groups = cfg.cache_groups\n\
+                 groups[0].transfer_policy = ts.CacheTransferPolicy.FullSuffix\n\
+                 cfg.cache_groups = groups\n\
+                 result = ts.Scheduler(cfg)"
+            ),
+        );
+        let mut scheduler = Python::attach(|py| Scheduler::from_python(&run(py, &code)).unwrap());
+        let mut request = spec("local", vec![7]);
+        request.max_new_tokens = 1;
+        scheduler.submit_local_probe(&request, plan).unwrap();
+        assert_eq!(scheduler.sizes().bootstrapping, 0);
+        let execution = scheduler.next_execution_plan(true, false);
+        let batches = execution.forward_batches();
+        assert_eq!(batches.len(), 1);
+        assert_eq!(batches[0].request_ids, ["local"]);
+        assert_eq!(batches[0].num_extends, usize::from(role == "P"));
+        assert!(execution.remote_decode().is_none());
+        assert!(execution.remote_prefill().is_none());
+        let initializations = execution.local_decode_initializations();
+        if role == "D" {
+            assert_eq!(initializations, batches[0].request_pool_indices);
+            assert!(scheduler
+                .next_execution_plan(true, false)
+                .forward_batches()
+                .iter()
+                .all(|batch| batch.request_ids.is_empty()));
+        } else {
+            assert!(initializations.is_empty());
+        }
+        Python::attach(|py| {
+            let object = execution.into_python(py).unwrap();
+            let bound = object.bind(py);
+            assert_eq!(
+                bound
+                    .getattr("local_decode_initializations")
+                    .unwrap()
+                    .extract::<Vec<i32>>()
+                    .unwrap(),
+                initializations,
+            );
+        });
+        scheduler
+            .advance(&[
+                event(ForwardEventKind::ExtendResult, "local", vec![8]),
+                event(ForwardEventKind::Finish, "local", vec![]),
+            ])
+            .unwrap();
+        assert_eq!(scheduler.sizes().running, 0);
+        assert_eq!(scheduler.sizes().active_decode_slots, 0);
+        scheduler
+            .submit_requests(&[spec("client", vec![9])])
+            .unwrap();
+        assert_eq!(scheduler.sizes().bootstrapping, 1);
+    }
+}
+
+#[test]
+fn local_decode_probe_uses_a_decode_permit_separate_from_its_request_row() {
+    interpreter();
+    let code = pd_scheduler("D")
+        .replace("max_batch_size = 8", "max_batch_size = 1")
+        .replace("max_resident_requests = 8", "max_resident_requests = 2");
+    let mut scheduler = Python::attach(|py| Scheduler::from_python(&run(py, &code)).unwrap());
+    scheduler
+        .submit_requests(&[spec("receiving", vec![1, 2])])
+        .unwrap();
+    scheduler
+        .advance(&[event(ForwardEventKind::PdBootstrapped, "receiving", vec![])])
+        .unwrap();
+    let landing = scheduler.next_execution_plan(true, false);
+    assert_eq!(landing.remote_prefill().unwrap().request_pool_indices, [1]);
+    assert_eq!(scheduler.sizes().active_decode_slots, 0);
+
+    let mut request = spec("local", vec![7]);
+    request.max_new_tokens = 1;
+    scheduler
+        .submit_local_probe(&request, LocalProbePlan::Decode)
+        .unwrap();
+    let execution = scheduler.next_execution_plan(true, false);
+    assert_eq!(execution.local_decode_initializations(), [2]);
+    Python::attach(|py| {
+        let object = execution.into_python(py).unwrap();
+        let forward = object
+            .bind(py)
+            .getattr("forward")
+            .unwrap()
+            .get_item(0)
+            .unwrap();
+        assert_eq!(
+            forward
+                .getattr("request_pool_indices")
+                .unwrap()
+                .extract::<Vec<i32>>()
+                .unwrap(),
+            [2]
+        );
+        assert_eq!(
+            forward
+                .getattr("execution_slots")
+                .unwrap()
+                .extract::<Vec<i32>>()
+                .unwrap(),
+            [1]
+        );
+        assert_eq!(
+            forward
+                .getattr("execution_slot_fresh")
+                .unwrap()
+                .extract::<Vec<bool>>()
+                .unwrap(),
+            [true]
+        );
+    });
+    scheduler
+        .advance(&[
+            event(ForwardEventKind::ExtendResult, "local", vec![8]),
+            event(ForwardEventKind::Finish, "local", vec![]),
+            event(ForwardEventKind::Abort, "receiving", vec![]),
+            event(ForwardEventKind::PdTransferStopped, "receiving", vec![]),
+        ])
+        .unwrap();
+    assert_eq!(scheduler.sizes().active_decode_slots, 0);
+    assert_eq!(scheduler.sizes().remote_prefilling, 0);
+    assert_eq!(scheduler.sizes().running, 0);
 }

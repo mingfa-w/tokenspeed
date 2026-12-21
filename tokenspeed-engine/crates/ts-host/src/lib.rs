@@ -30,6 +30,7 @@
 mod cache_events;
 mod data_plane;
 mod encode;
+mod health_config;
 mod host_spans;
 mod logging;
 mod pd;
@@ -44,10 +45,13 @@ use std::{
         Arc, Mutex, OnceLock,
     },
     thread,
-    time::Duration,
+    time::{Duration, Instant},
 };
 
-use pyo3::{prelude::*, types::PyBytes};
+use pyo3::{
+    prelude::*,
+    types::{PyBytes, PyTuple},
+};
 use ts_collective::{Group, Listener, Mesh};
 use ts_control::{
     batch_log::BatchLogConfig,
@@ -55,6 +59,7 @@ use ts_control::{
     eplb::{Algorithm, Controller, EplbConfig, EplbSpecs, COMMIT_DELAY_FORWARDS},
     event_loop::{EventLoop, LoopConfig, LoopError, PrefillDelay, Ranks, Subsystems},
     grammar::{GrammarConfig, Grammars, ReasoningGrammar},
+    health::Health,
     ingress::{IngressLimits, LogprobServability},
     json_framing::{JsonFraming, MessageBoundary},
     kv_events::{KvEventPublisher, KvEventsConfig},
@@ -133,7 +138,8 @@ enum HostError {
 }
 
 /// The data plane's `DiskSettings` (`cache/disk.py`), or None without the
-/// Disk tier.
+/// Disk tier. Storage mismatches raise ValueError. Python inspection
+/// exceptions propagate to the caller.
 fn disk_settings(settings: &Bound<'_, PyAny>) -> PyResult<Option<ts_control::disk::DiskSettings>> {
     if settings.is_none() {
         return Ok(None);
@@ -165,6 +171,70 @@ fn disk_settings(settings: &Bound<'_, PyAny>) -> PyResult<Option<ts_control::dis
             tp_rank: settings.getattr("tp_rank")?.extract()?,
         })
     };
+    let host_buffer: usize = settings.getattr("host_buffer")?.extract()?;
+    let host_buffer_bytes: usize = settings.getattr("host_buffer_bytes")?.extract()?;
+    let host_owner = settings.getattr("host_owner")?;
+    let matches_host_buffer =
+        || -> PyResult<bool> {
+            let torch = settings.py().import("torch")?;
+            if !host_owner.is_instance(&torch.getattr("Tensor")?)?
+                || host_owner
+                    .getattr("device")?
+                    .getattr("type")?
+                    .extract::<String>()?
+                    != "cpu"
+                || !host_owner
+                    .getattr("layout")?
+                    .eq(torch.getattr("strided")?)?
+                || !host_owner
+                    .call_method0("is_contiguous")?
+                    .extract::<bool>()?
+                || host_owner.call_method0("is_neg")?.extract::<bool>()?
+                || host_owner.call_method0("is_conj")?.extract::<bool>()?
+            {
+                return Ok(false);
+            }
+            let address = host_owner.call_method0("data_ptr")?.extract::<usize>()?;
+            let elements = host_owner.call_method0("numel")?.extract::<usize>()?;
+            let element_bytes = host_owner
+                .call_method0("element_size")?
+                .extract::<usize>()?;
+            Ok(address == host_buffer
+                && elements.checked_mul(element_bytes) == Some(host_buffer_bytes))
+        };
+    if !matches_host_buffer()? {
+        return Err(pyo3::exceptions::PyValueError::new_err(
+            "host_owner must be a contiguous CPU tensor matching host_buffer and host_buffer_bytes",
+        ));
+    }
+    // The tensor can be rebound independently of the registered address.
+    let untyped_storage = host_owner.call_method0("untyped_storage")?;
+    let storage_nbytes = untyped_storage.call_method0("nbytes")?.extract::<usize>()?;
+    if storage_nbytes < host_buffer_bytes {
+        return Err(pyo3::exceptions::PyValueError::new_err(
+            "host_owner storage is smaller than host_buffer_bytes",
+        ));
+    }
+    if host_buffer_bytes > 0 {
+        let storage_ptr = untyped_storage
+            .call_method0("data_ptr")?
+            .extract::<usize>()?;
+        let in_storage = host_buffer != 0
+            && storage_ptr != 0
+            && host_buffer >= storage_ptr
+            && host_buffer
+                .checked_add(host_buffer_bytes)
+                .zip(storage_ptr.checked_add(storage_nbytes))
+                .is_some_and(|(buffer_end, storage_end)| buffer_end <= storage_end);
+        if !in_storage {
+            return Err(pyo3::exceptions::PyValueError::new_err(
+                "host_buffer byte range must lie within host_owner storage",
+            ));
+        }
+    }
+    let host_owner = PyTuple::new(settings.py(), [&host_owner, &untyped_storage])?
+        .into_any()
+        .unbind();
     Ok(Some(ts_control::disk::DiskSettings {
         file: std::path::PathBuf::from(settings.getattr("file")?.extract::<String>()?),
         file_bytes: settings.getattr("file_bytes")?.extract()?,
@@ -176,9 +246,10 @@ fn disk_settings(settings: &Bound<'_, PyAny>) -> PyResult<Option<ts_control::dis
             write_bytes_per_second: settings.getattr("write_bytes_per_second")?.extract()?,
         },
         host: ts_l3::HostBuffer {
-            base: settings.getattr("host_buffer")?.extract()?,
-            len: settings.getattr("host_buffer_bytes")?.extract()?,
+            base: host_buffer,
+            len: host_buffer_bytes,
         },
+        host_owner: Arc::new(host_owner),
         host_layout: layout(settings.getattr("num_host_lcm_blocks")?.extract()?)?,
         disk_layout: layout(settings.getattr("num_disk_lcm_blocks")?.extract()?)?,
         max_operations: settings.getattr("max_operations")?.extract()?,
@@ -194,6 +265,7 @@ struct Args {
     control_fd: i32,
     enable_async_logging: bool,
     cache_events: Option<cache_events::Settings>,
+    health_timeout: Duration,
 }
 
 /// The control and forward threads report to the same launcher.
@@ -203,6 +275,19 @@ struct LauncherFailure {
     notification: OnceLock<()>,
     logged: Mutex<HashSet<String>>,
     parent: Option<libc::pid_t>,
+    health: Mutex<Option<Arc<Health>>>,
+}
+
+// Declare after EventLoop: publish a panic before its data-plane destructor
+// can block while joining a forward thread. The outer handler logs the error.
+struct PanicNotice<'a>(&'a LauncherFailure);
+
+impl Drop for PanicNotice<'_> {
+    fn drop(&mut self) {
+        if thread::panicking() {
+            let _ = self.0.notify();
+        }
+    }
 }
 
 impl LauncherFailure {
@@ -214,13 +299,29 @@ impl LauncherFailure {
             notification: OnceLock::new(),
             logged: Mutex::new(HashSet::new()),
             parent: (parent > 0).then_some(parent),
+            health: Mutex::new(None),
         }
+    }
+
+    fn register_health(&self, health: Arc<Health>) {
+        *self
+            .health
+            .lock()
+            .unwrap_or_else(|error| error.into_inner()) = Some(health);
     }
 
     /// Wait for the first signal attempt. Only its caller receives the error,
     /// so it can report it after publishing any failure state.
     #[allow(unsafe_code)]
     fn notify(&self) -> std::io::Result<bool> {
+        if let Some(health) = self
+            .health
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .as_ref()
+        {
+            health.mark_fatal();
+        }
         let mut result = Ok(false);
         self.notification.get_or_init(|| {
             // Keep logging and Python outside this initialization: concurrent
@@ -569,6 +670,7 @@ impl HostConfig {
             in_flight_depth: config.getattr("in_flight_depth")?.extract()?,
             limits: IngressLimits {
                 vocab_size: config.getattr("vocab_size")?.extract()?,
+                probe_prefill_tokens: config.getattr("probe_prefill_tokens")?.extract()?,
                 eos_token_ids: config.getattr("eos_token_ids")?.extract()?,
                 top_k_exclusive_max: config.getattr("top_k_exclusive_max")?.extract()?,
                 max_model_len: config.getattr("max_model_len")?.extract()?,
@@ -852,6 +954,8 @@ fn serve(args: &Args, launcher: &LauncherFailure) -> Result<(), HostError> {
         return result;
     }
 
+    let health = Arc::new(Health::new(args.health_timeout, Instant::now()));
+    launcher.register_health(health.clone());
     let (bootstrap, mut scheduler, config, data_plane, role, peers, peer_sharing, exporter) =
         Python::attach(|py| {
             let built = (|| {
@@ -1152,6 +1256,8 @@ fn serve(args: &Args, launcher: &LauncherFailure) -> Result<(), HostError> {
             peer,
         },
     );
+    event_loop.attach_health(health.clone());
+    let _panic_notice = PanicNotice(launcher);
     // The engine registers only once its own requests ran: no client
     // request can reach it before then.
     let registered = (|| -> Result<bool, HostError> {
@@ -1171,15 +1277,17 @@ fn serve(args: &Args, launcher: &LauncherFailure) -> Result<(), HostError> {
         if speaks {
             let mut ready: EngineCoreReadyResponse = ts_wire::decode_bytes(&config.ready_response)?;
             ready.declare_scheduler();
-            *event_loop.frontend_mut() = Some(EngineTransport::connect(
+            *event_loop.frontend_mut() = Some(EngineTransport::connect_with_health(
                 &config.handshake_address,
                 config.engine_index,
                 ready,
                 HANDSHAKE_TIMEOUT,
+                health.clone(),
             )?);
         }
         call("report_ready")?;
         call("enter_serving")?;
+        health.mark_serving(Instant::now());
         Ok(true)
     })();
     let served = match registered {
@@ -1187,6 +1295,7 @@ fn serve(args: &Args, launcher: &LauncherFailure) -> Result<(), HostError> {
         // Stopped while serving the startup requests.
         Ok(false) => Ok(()),
         Err(error) => {
+            health.mark_fatal();
             // Startup is not generation serving: its failure reaches the
             // final error handler after cleanup.
             drop(event_loop);
@@ -1196,6 +1305,11 @@ fn serve(args: &Args, launcher: &LauncherFailure) -> Result<(), HostError> {
             return Err(error);
         }
     };
+    if served.is_err() {
+        health.mark_fatal();
+    } else {
+        health.begin_maintenance();
+    }
     finish_serving(served, launcher, || {
         // Stops the forward thread and tells the frontend the engine is gone.
         drop(event_loop);
@@ -1229,6 +1343,17 @@ fn run_host(py: Python<'_>, control_fd: i32, enable_async_logging: bool) -> PyRe
     // Reject explicit incompatible settings before any Python model bootstrap.
     let cache_events = cache_events::Settings::from_env(enable_async_logging)
         .map_err(pyo3::exceptions::PyValueError::new_err)?;
+    let timeout_value = match std::env::var("TOKENSPEED_HEALTH_TIMEOUT_MS") {
+        Ok(value) => Some(value),
+        Err(std::env::VarError::NotPresent) => None,
+        Err(error) => {
+            return Err(pyo3::exceptions::PyValueError::new_err(format!(
+                "TOKENSPEED_HEALTH_TIMEOUT_MS: {error}"
+            )))
+        }
+    };
+    let health_timeout = health_config::parse_timeout(timeout_value.as_deref())
+        .map_err(pyo3::exceptions::PyValueError::new_err)?;
     // Triton-Ascend exit handlers may release Python objects even without memory saving.
     let restore_gil_for_exit = std::env::var("TS_HOST_DEVICE").as_deref() == Ok("npu");
     let code = py.detach(|| {
@@ -1236,6 +1361,7 @@ fn run_host(py: Python<'_>, control_fd: i32, enable_async_logging: bool) -> PyRe
             control_fd,
             enable_async_logging,
             cache_events,
+            health_timeout,
         };
         let log_guard = logging::init(args.enable_async_logging);
         let launcher = LAUNCHER_FAILURE.get_or_init(LauncherFailure::for_parent);
@@ -1281,6 +1407,11 @@ fn cache_event_protocol() -> String {
 #[pymodule]
 fn _host(module: &Bound<'_, pyo3::types::PyModule>) -> PyResult<()> {
     module.add("scheduler", ts_scheduler::python_module(module.py())?)?;
+    module.add_class::<data_plane::CompletionStamp>()?;
+    module.add_function(wrap_pyfunction!(
+        data_plane::synchronize_forward_result,
+        module
+    )?)?;
     module.add_function(wrap_pyfunction!(run_host, module)?)?;
     module.add_function(wrap_pyfunction!(
         shared_l2_owner::run_shared_l2_owner,

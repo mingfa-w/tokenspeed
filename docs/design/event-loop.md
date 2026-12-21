@@ -197,6 +197,21 @@ if the engine already received the abort. Stream drop and send cleanup compare
 the original local admission's channel before removing an entry. Fresh request
 ids keep delayed wire output or abort messages from reaching a later request.
 
+`abort_engine(rid)` sends the same abort while preserving the original local
+stream and admission. It returns whether a request was found and the abort
+was sent; it does not confirm engine retirement. The native engine normally
+retires a client abort without publishing a terminal frame. Output already in
+transit remains deliverable, but final usage is not guaranteed. The caller
+must bound this drain and drop the stream at its deadline to release local
+admission. An arriving terminal frame or connection failure can end it earlier.
+Explicit abort calls and stream-drop cleanup share send ownership for the
+original admission, even after it leaves the request map. Stream drop releases
+admission immediately; its asynchronous cleanup waits for any in-progress
+abort instead of sending a second one. A successful send suppresses later
+sends for that admission. Failure or cancellation releases send ownership
+without recording success, so the cleanup can retry. This state never belongs
+to a later admission that happens to reuse the request id.
+
 On disaggregated engines, `bootstrap_room` carries the same one-active-request
 rule across distinct request IDs. Peer state is keyed by room, so every new
 request — including fan-out children and retries — must use a fresh room. At
@@ -898,11 +913,15 @@ and aborts are the last stage's.
 
 KV event publishing has drain semantics: cache mutations accumulate inside
 the C++ scheduler across any number of calls (advance,
-`next_execution_plan`), so a single unconditional `drain_kv_events` after the
-round's last scheduler mutation publishes everything the round produced, in
-order, as one batch. The batch is the round's net change: a block evicted and
-cached again within the round produces no event. Do not add per-mutation
-publish calls. They only fragment batches.
+`next_execution_plan`), so on ranks with KV-event tracking enabled, a single
+`drain_kv_events` after the round's last scheduler mutation publishes
+everything the round produced, in order, as one batch. The batch is the round's
+net change: a block evicted and cached again within the round produces no
+event. Do not add per-mutation publish calls. They only fragment batches. Only
+each replica's leader (attention-TP rank 0 on the first pipeline stage) with a
+publishing backend (`None` or `"zmq"`) enables scheduler KV-event recording and
+draining; non-leader TP/PP ranks and `"null"` mirror the scheduler without
+KV-event tracking.
 
 The control thread drains an independent, contiguous event snapshot. The
 publisher takes ownership of that batch; its thread encodes MessagePack, frees
@@ -1153,6 +1172,8 @@ Zeroed kernel state (split-K and arrival counters from
 each stream's eager buffer and each capture session's arena, which the graph
 replays without zeroing. The executor registers the region before warmup and
 capture; it keeps both their addresses and their zeros across a release.
+Kernel packages' own per-stream caches (the AMD split-K partials and gfx950
+DSA top-k workspaces) join it through `add_state_region_setter`.
 
 The default generator's graph seed and offset join the CPU-backed region when
 registered, before CUDA capture begins. They keep their addresses and values
@@ -1961,6 +1982,96 @@ cache group. A hybrid backend forwards the same snapshot to its children;
 slot-only children still receive their slot indices. After the transfer succeeds,
 the backend receives that slot's readiness hook before its first decode.
 
+## Serving health
+
+Serving health combines lifecycle, control-loop progress, local business
+compute and a replica-local forward check. Each DP owns its own evidence;
+the gateway requires every expected DP to pass. Starting, maintenance and
+Fatal states override all timestamps. A Fatal failure remains unavailable.
+
+TOKENSPEED_HEALTH_TIMEOUT_MS configures one duration for business evidence
+freshness, busy no-progress age, control-loop age and the complete probe
+budget. The default is 10000 milliseconds. At the limit, busy work is
+unhealthy; an idle DP with expired or missing evidence requires a real
+probe, including admission, compute and complete retirement within that
+same duration.
+
+Business with local work must keep completing valid forwards within the
+configured timeout. The idle-to-busy transition starts its first budget;
+new arrivals and health queries never extend it. Work awaiting local
+admission counts, including a forward already removed from the in-flight
+queue while completion blocks. A remote-only PD wait is not local work.
+An admission held only by asynchronous grammar compilation is also not
+local work: once business evidence expires, health still requires a real
+probe. When compilation finishes, local admission starts the ordinary
+busy budget. Scheduler capacity pressure is not exempt from that budget.
+
+Fresh business evidence answers a check without adding work. An idle
+replica without fresh evidence admits a small internal request through its
+ordinary scheduler and data plane. P executes a local prefill without a
+transfer. D allocates local pages and slots, initializes a zero-history
+seed and performs a real decode or verify. A combined engine completes
+both prefill and decode, producing at least two tokens. P uses enough new
+query rows for every query shard and disables prefix reuse for the probe.
+These paths test local model execution, not PD transport.
+
+Business, startup and probe admissions have explicit internal provenance.
+Only valid rows from a current-generation business admission renew business
+time; internal probes never do. Cancellation, already-finished rows,
+numerical corruption, startup and DP padding do not qualify. Middle
+prefill chunks do. A failure followed by an empty queue is not recovery:
+the DP needs new successful compute after that failure, from business or a
+probe. Heartbeats alone cannot remove that requirement.
+
+A maintenance round trip does not clear an observed fault. Rejected and
+no-op management requests preserve the serving generation and busy
+deadline. Queued memory or weight requests enter maintenance only after
+validation admits a real transition; an ongoing cache clear keeps that
+state while it yields. The native synchronization helper calls results.sync
+once and captures a process-local monotonic completion time immediately on
+success, before Python result formatting or native buffer extraction.
+CompletedForward retains that time through the commit queue and scheduling
+lock acquisition. Missing or invalid native stamps fail explicitly; a
+later delivery time never substitutes for completion time. Pipeline peers
+adopt the result with their own local completion time, without transmitting
+monotonic clocks across processes. Same-generation business, recovery and
+busy-progress times only move forward. Retirement reports accompany the
+replica relay only while a probe is active on every replica member.
+Business evidence retains its compute completion time; answering a pending
+check with success also requires its original deadline and current health
+conditions to hold at publication under the health state lock.
+
+The frontend I/O runtime handles check_health and typed CheckHealth
+asynchronously, so a blocked scheduling loop cannot block the deadline or
+business input reception. Concurrent callers share one probe and the first
+caller's original deadline. Timeout answers failure but retains ownership
+of claimed work. Start and cancel commands ride the replica relay; only
+the owner reads its monotonic deadline. Every member participates in the
+normal DP/TP/PP planning sequence. Before an unstarted probe is planned,
+all replica members reach a readiness barrier and the owner authorizes
+that round against its original deadline.
+
+Only a current-generation pending check is shared by new callers. A
+terminal or older-generation claimed check keeps ownership until retirement,
+but cannot mask independent healthy business evidence or a valid current
+busy budget. Without that independent evidence, callers remain unavailable
+until the held work retires; they cannot start a replacement early. Original
+callers retain their check's terminal result.
+
+A probe retires only after every replica member confirms normal request
+release, absence from output and scheduler state, no dispatched rows and a
+completed FIFO release fence. Probe release uses a fence even when the
+model otherwise does not require replay retirement. A late completion
+cannot turn an expired check into success or validate a newer generation.
+Private routing keys remain reserved through retirement; frontend input
+cannot cancel or impersonate internal probe provenance.
+
+Pause, memory release, reload and weight operations invalidate evidence
+before potentially blocking work. Completed restoration starts a new
+serving generation, which needs its own compute evidence. See
+[server configuration](../configuration/server.md#serving-health) for
+budgets and the separate SMG dependency boundary.
+
 ## Startup process ownership
 
 The launcher starts every local rank before waiting for readiness, and
@@ -2060,8 +2171,13 @@ L3 store (the flush would delete its shared namespace) and a shared L2 pool
 
 ## Frontend load reports
 
-After the round's scheduler mutations and releases, the replica's frontend owner
-publishes its current request and cache load. Token outputs carry that snapshot;
+Running and waiting counts are disjoint: running excludes the scheduler's
+waiting queue, so their sum is the output processor's live request count.
+After ingress and shared-L2 lookups, the replica's frontend owner publishes its
+current request and cache load before planning can wait for a forward. This lets
+routing replace full-prompt dispatch estimates with cache-adjusted pending work
+while the device runs. After the round's scheduler mutations and releases,
+token outputs carry the updated snapshot;
 a changed snapshot is also sent in an empty output batch. Client cancellation
 can reap the final request without producing a final token, so reporting only
 nonempty outputs would leave routing and drain checks with a stale running
@@ -2073,9 +2189,13 @@ far inside the three seconds the frontend considers a report fresh.
 Token counts are independent of allocator occupancy. `num_resident_tokens`
 sums prompt plus committed output tokens over the output processor's live
 requests. `num_waiting_uncached_tokens` sums waiting prompts less the cache
-hit observed by their last admission probe, plus unscheduled local prefill
-tokens. Before the first probe a waiting prompt counts in full; reporting
-does not trigger a probe, and admission always rechecks cache residency.
+hit observed by cache lookup or admission, plus unscheduled local prefill
+tokens. Without shared L2, a local-prefill request's submission probes its
+local cache prefix once and retains the lookup keys for admission. With shared
+L2, the existing Device probe and the pool's answer update the estimate before
+admission; only a usable checkpoint hit counts, never KV coverage without its
+state. Reporting does not trigger a probe or claim cache pages, and admission
+always rechecks cache residency.
 Both optional wire fields are declared in the handshake and retain `None`
 when decoding reports from older engines. New engines report zero when idle.
 

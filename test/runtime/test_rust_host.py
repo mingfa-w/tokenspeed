@@ -33,7 +33,9 @@ import stat
 import sys
 import textwrap
 import threading
+import time
 from contextlib import nullcontext
+from pathlib import Path
 
 import msgspec
 import pytest
@@ -51,6 +53,7 @@ from tokenspeed_engine.scheduler import (  # noqa: E402
     AttnKind,
     Cache,
     CacheGroupConfig,
+    CacheTransferPolicy,
     ExecutionEvent,
     ForwardEvent,
     RequestSpec,
@@ -69,8 +72,10 @@ from tokenspeed.runtime.engine.rust_host import (  # noqa: E402
     HostBootstrap,
     HostDataPlane,
     host_in_flight_depth,
+    resolve_rank_kv_events,
     rust_host_refusals,
     start_rust_host,
+    validate_kv_events_cache_groups,
 )
 from tokenspeed.runtime.engine.scheduler_utils import (  # noqa: E402
     resolve_in_flight_depth,
@@ -147,6 +152,505 @@ def test_unsupported_subsystems_are_named():
         kv_events_config='{"enable_kv_cache_events": true, "publisher": "custom"}',
     )
     assert rust_host_refusals(custom) == ["the KV event publisher 'custom'"]
+
+
+@pytest.mark.parametrize(
+    "config_cli, attn_tp_rank, has_pp, pp_rank, expected_enabled",
+    [
+        (None, 0, False, 0, False),
+        ("", 0, False, 0, False),
+        ('{"enable_kv_cache_events": false, "publisher": "zmq"}', 0, False, 0, False),
+        ('{"enable_kv_cache_events": true}', 0, False, 0, True),
+        ('{"enable_kv_cache_events": true}', 1, False, 0, False),
+        ('{"enable_kv_cache_events": true, "publisher": "zmq"}', 0, False, 0, True),
+        ('{"enable_kv_cache_events": true, "publisher": "zmq"}', 3, False, 0, False),
+        ('{"enable_kv_cache_events": true, "publisher": "zmq"}', 0, True, 0, True),
+        ('{"enable_kv_cache_events": true, "publisher": "zmq"}', 1, True, 0, False),
+        ('{"enable_kv_cache_events": true, "publisher": "zmq"}', 0, True, 1, False),
+        ('{"enable_kv_cache_events": true, "publisher": "zmq"}', 1, True, 1, False),
+        ('{"enable_kv_cache_events": true, "publisher": "null"}', 0, False, 0, False),
+    ],
+)
+def test_resolve_rank_kv_events_enables_only_publishing_replica_leader(
+    config_cli, attn_tp_rank, has_pp, pp_rank, expected_enabled
+):
+    enabled, publisher = resolve_rank_kv_events(
+        config_cli,
+        attn_tp_rank=attn_tp_rank,
+        has_pp=has_pp,
+        pp_rank=pp_rank,
+    )
+    assert enabled is expected_enabled
+    if expected_enabled:
+        assert publisher is not None
+        assert publisher.enable_kv_cache_events is True
+    else:
+        assert publisher is None
+
+
+def test_resolve_rank_kv_events_tracks_dp_and_pp_mappings():
+    cfg = '{"enable_kv_cache_events": true, "publisher": "zmq", "endpoint": "tcp://*:5557"}'
+
+    dp_tp_leaders = []
+    for rank in range(4):
+        dp_tp = ServerArgs(
+            model="x",
+            attn_tp_size=2,
+            data_parallel_size=2,
+            dist_init_addr="127.0.0.1:4000",
+            kv_events_config=cfg,
+        )
+        dp_tp.mapping.rank = rank
+        enabled, publisher = resolve_rank_kv_events(
+            dp_tp.kv_events_config,
+            attn_tp_rank=dp_tp.mapping.attn.tp_rank,
+            has_pp=dp_tp.mapping.has_pp,
+            pp_rank=dp_tp.mapping.pp_rank,
+        )
+        assert enabled is (publisher is not None)
+        if enabled:
+            dp_tp_leaders.append((rank, dp_tp.mapping.attn.dp_rank))
+    assert dp_tp_leaders == [(0, 0), (2, 1)]
+
+    pp_tp_leaders = []
+    for rank in range(4):
+        pp_tp = ServerArgs(
+            model="x",
+            attn_tp_size=2,
+            pipeline_parallel_size=2,
+            disaggregation_mode="prefill",
+            kv_events_config=cfg,
+        )
+        pp_tp.mapping.rank = rank
+        enabled, publisher = resolve_rank_kv_events(
+            pp_tp.kv_events_config,
+            attn_tp_rank=pp_tp.mapping.attn.tp_rank,
+            has_pp=pp_tp.mapping.has_pp,
+            pp_rank=pp_tp.mapping.pp_rank,
+        )
+        assert enabled is (publisher is not None)
+        if enabled:
+            pp_tp_leaders.append(rank)
+    assert pp_tp_leaders == [0]
+
+
+@pytest.mark.parametrize(
+    "bad_cli",
+    [
+        "{not-valid-json",
+        "   ",
+        '{"enable_kv_cache_events": true, "publisher": "custom"}',
+        '{"enable_kv_cache_events": true, "buffer_steps": -1}',
+        '{"enable_kv_cache_events": true, "max_queue_size": -1}',
+        '{"enable_kv_cache_events": true, "publisher": "zmq", "buffer_steps": -1}',
+        '{"enable_kv_cache_events": true, "publisher": "zmq", "max_queue_size": -1}',
+    ],
+)
+def test_resolve_rank_kv_events_still_validates_malformed_json_on_followers(bad_cli):
+    with pytest.raises(ValueError):
+        resolve_rank_kv_events(
+            bad_cli,
+            attn_tp_rank=1,
+            has_pp=True,
+            pp_rank=1,
+        )
+
+
+@pytest.mark.parametrize(
+    "config_cli, expected_leader_enabled",
+    [
+        (
+            '{"enable_kv_cache_events": true, "publisher": "null", "max_queue_size": -1, "buffer_steps": -1, "hwm": -1}',
+            False,
+        ),
+        (
+            '{"enable_kv_cache_events": false, "publisher": "zmq", "max_queue_size": -1, "buffer_steps": -1, "hwm": -1}',
+            False,
+        ),
+        (
+            '{"enable_kv_cache_events": true, "publisher": "zmq", "hwm": -1}',
+            True,
+        ),
+        (
+            '{"enable_kv_cache_events": true, "hwm": -1}',
+            True,
+        ),
+    ],
+)
+def test_kv_events_config_allows_legacy_unused_fields(
+    config_cli, expected_leader_enabled
+):
+    assert rust_host_refusals(ServerArgs(model="x", kv_events_config=config_cli)) == []
+    enabled, publisher = resolve_rank_kv_events(
+        config_cli, attn_tp_rank=0, has_pp=False, pp_rank=0
+    )
+    assert enabled is expected_leader_enabled
+    assert (publisher is not None) is expected_leader_enabled
+    follower_enabled, follower_publisher = resolve_rank_kv_events(
+        config_cli, attn_tp_rank=1, has_pp=False, pp_rank=0
+    )
+    assert follower_enabled is False
+    assert follower_publisher is None
+
+
+def test_kv_events_refusals_preserves_unknown_publisher_with_unused_fields():
+    custom = ServerArgs(
+        model="x",
+        kv_events_config='{"enable_kv_cache_events": true, "publisher": "custom", "max_queue_size": -1, "buffer_steps": -1, "hwm": -1}',
+    )
+    assert rust_host_refusals(custom) == ["the KV event publisher 'custom'"]
+
+
+def _patch_bootstrap(monkeypatch, *, cache_groups, scheduler_cls=None):
+    from types import SimpleNamespace
+
+    class _FakeModelConfig:
+        context_len = 256
+        vocab_size = 1024
+        hidden_size = 64
+        dtype = torch.bfloat16
+        is_multimodal_active = False
+        requires_request_token_history = False
+        hf_eos_token_id = (2,)
+        hf_config = SimpleNamespace(
+            model_type="llama", architectures=["LlamaForCausalLM"]
+        )
+        hf_text_config = SimpleNamespace()
+        model_profile = None
+
+        def __init__(self):
+            self.tokenizer_kwargs = {}
+
+    class _FakeGeometry:
+        prefix_granularity = 16
+        num_device_pages = 33
+        num_usable_pages = 32
+        token_capacity = 512
+
+    fake_specs = SimpleNamespace(
+        cache_geometry=_FakeGeometry(),
+        cache_groups=tuple(cache_groups),
+        num_host_pages=0,
+        num_snapshot_pages=1,
+        host_group_packing=(),
+        max_retracted_requests=0,
+        multimodal_encoder_dtype=None,
+        cache_storage={},
+        supports_prompt_logprobs=False,
+        probe_prefill_tokens=1,
+        expert_rebalance=None,
+        draft_expert_rebalance=None,
+        requires_forward_coordination=False,
+        spec_num_steps=0,
+        cache_state_group_ids=(),
+        uses_eager_grammar=False,
+        host_cache_block_bytes=0,
+        cache_observation_capacity=0,
+    )
+    fake_device = SimpleNamespace(
+        specs=fake_specs,
+        handle=SimpleNamespace(),
+        transfer=None,
+        host_cache=None,
+        peer_geometry=None,
+        peer_deployment_id=None,
+        shared_l2_client_config=None,
+        encoder_model_facts=None,
+    )
+
+    monkeypatch.setattr(
+        "tokenspeed.runtime.engine.rust_host.configure_logger", lambda *a, **k: None
+    )
+    monkeypatch.setattr(
+        "tokenspeed.runtime.engine.rust_host.install_jit_compile_check", lambda: None
+    )
+    monkeypatch.setattr(
+        "tokenspeed.runtime.engine.rust_host.maybe_warm_cupti_for_graph_capture",
+        lambda: None,
+    )
+    monkeypatch.setattr(
+        "tokenspeed.runtime.engine.rust_host.load_model_config",
+        lambda *a, **k: _FakeModelConfig(),
+    )
+    monkeypatch.setattr(
+        "tokenspeed.runtime.engine.rust_host.get_tokenizer",
+        lambda *a, **k: SimpleNamespace(eos_token_id=2),
+    )
+    monkeypatch.setattr(
+        "tokenspeed.runtime.engine.rust_host.init_distributed", lambda *a, **k: 1.0
+    )
+    monkeypatch.setattr(
+        "tokenspeed.runtime.engine.rust_host.build_device_side",
+        lambda *a, **k: fake_device,
+    )
+    if scheduler_cls is not None:
+        monkeypatch.setattr(
+            "tokenspeed.runtime.engine.rust_host.l3_settings", lambda *a, **k: None
+        )
+        monkeypatch.setattr(
+            "tokenspeed.runtime.engine.rust_host.memory_regions", lambda *a, **k: []
+        )
+        monkeypatch.setattr(
+            "tokenspeed.runtime.engine.rust_host.build_epd_receive",
+            lambda *a, **k: None,
+        )
+        monkeypatch.setattr(
+            "tokenspeed.runtime.engine.rust_host.HostDataPlane",
+            lambda *a, **k: SimpleNamespace(),
+        )
+        monkeypatch.setattr(
+            "tokenspeed.runtime.engine.rust_host.Scheduler", scheduler_cls
+        )
+        monkeypatch.setattr(
+            "tokenspeed.runtime.engine.rust_host.pg_manager",
+            SimpleNamespace(get_process_group=lambda *a, **k: None),
+        )
+
+
+@pytest.mark.parametrize(
+    "server_kwargs, rank, expected_enabled",
+    [
+        (
+            {
+                "attn_tp_size": 2,
+                "kv_events_config": '{"enable_kv_cache_events": true, "publisher": "zmq"}',
+            },
+            0,
+            True,
+        ),
+        (
+            {
+                "attn_tp_size": 2,
+                "kv_events_config": '{"enable_kv_cache_events": true, "publisher": "zmq"}',
+            },
+            1,
+            False,
+        ),
+        (
+            {
+                "attn_tp_size": 2,
+                "pipeline_parallel_size": 2,
+                "disaggregation_mode": "prefill",
+                "kv_events_config": '{"enable_kv_cache_events": true, "publisher": "zmq"}',
+            },
+            0,
+            True,
+        ),
+        (
+            {
+                "attn_tp_size": 2,
+                "pipeline_parallel_size": 2,
+                "disaggregation_mode": "prefill",
+                "kv_events_config": '{"enable_kv_cache_events": true, "publisher": "zmq"}',
+            },
+            1,
+            False,
+        ),
+        (
+            {
+                "attn_tp_size": 2,
+                "pipeline_parallel_size": 2,
+                "disaggregation_mode": "prefill",
+                "kv_events_config": '{"enable_kv_cache_events": true, "publisher": "zmq"}',
+            },
+            2,
+            False,
+        ),
+        (
+            {
+                "attn_tp_size": 2,
+                "pipeline_parallel_size": 2,
+                "disaggregation_mode": "prefill",
+                "kv_events_config": '{"enable_kv_cache_events": true, "publisher": "zmq"}',
+            },
+            3,
+            False,
+        ),
+        (
+            {
+                "attn_tp_size": 2,
+                "data_parallel_size": 2,
+                "dist_init_addr": "127.0.0.1:4000",
+                "kv_events_config": '{"enable_kv_cache_events": true, "publisher": "zmq"}',
+            },
+            2,
+            True,
+        ),
+        (
+            {
+                "attn_tp_size": 2,
+                "data_parallel_size": 2,
+                "dist_init_addr": "127.0.0.1:4000",
+                "kv_events_config": '{"enable_kv_cache_events": true, "publisher": "zmq"}',
+            },
+            3,
+            False,
+        ),
+        (
+            {
+                "attn_tp_size": 2,
+                "kv_events_config": '{"enable_kv_cache_events": true, "publisher": "null"}',
+            },
+            0,
+            False,
+        ),
+    ],
+)
+def test_bootstrap_wires_kv_events_only_on_publishing_replica_leader(
+    monkeypatch, server_kwargs, rank, expected_enabled
+):
+    args = ServerArgs(model="fake", enable_memory_saver=False, **server_kwargs)
+    args.mapping.rank = rank
+    port_args = PortArgs.init_new(args)
+
+    captured: dict[str, object] = {}
+
+    class _FakeScheduler:
+        def __init__(self, cfg):
+            captured["scheduler_cfg"] = cfg
+
+        def max_single_request_tokens(self):
+            return 256
+
+    _patch_bootstrap(
+        monkeypatch,
+        cache_groups=(
+            CacheGroupConfig(
+                group_id="full_attention",
+                block_granularity=16,
+                total_pages=33,
+                attn_kind=AttnKind.Full,
+            ),
+        ),
+        scheduler_cls=_FakeScheduler,
+    )
+
+    host = HostBootstrap(
+        args,
+        port_args,
+        None,
+        None,
+        None,
+        None,
+        peer_outbox=None,
+        shared_l2_handle=None,
+        replica_memory_transitions=False,
+    )
+    assert captured["scheduler_cfg"].enable_kv_cache_events is expected_enabled
+    assert host.config.kv_events is expected_enabled
+    assert (host.config.kv_events_publisher is not None) is expected_enabled
+
+
+def test_validate_kv_events_cache_groups_rejects_non_full_layouts():
+    full = CacheGroupConfig(
+        group_id="full_attention",
+        block_granularity=16,
+        total_pages=33,
+        attn_kind=AttnKind.Full,
+    )
+    state = CacheGroupConfig(
+        group_id="state",
+        block_granularity=0,
+        total_pages=33,
+        attn_kind=AttnKind.State,
+    )
+    swa = CacheGroupConfig(
+        group_id="swa",
+        block_granularity=16,
+        total_pages=33,
+        attn_kind=AttnKind.SlidingWindow,
+        sliding_window_tokens=16,
+    )
+    zmq_cfg = '{"enable_kv_cache_events": true, "publisher": "zmq"}'
+    default_pub_cfg = '{"enable_kv_cache_events": true}'
+    null_cfg = '{"enable_kv_cache_events": true, "publisher": "null"}'
+    custom_cfg = '{"enable_kv_cache_events": true, "publisher": "custom"}'
+    off_cfg = '{"enable_kv_cache_events": false, "publisher": "zmq"}'
+
+    for bad_groups in ([state], [swa], [state, swa]):
+        for cfg in (zmq_cfg, default_pub_cfg):
+            with pytest.raises(ValueError, match="continuous Full/history cache group"):
+                validate_kv_events_cache_groups(cfg, bad_groups)
+        # Non-publishing configs do not enable C++ KV events on any rank.
+        validate_kv_events_cache_groups(null_cfg, bad_groups)
+        validate_kv_events_cache_groups(off_cfg, bad_groups)
+        validate_kv_events_cache_groups(None, bad_groups)
+        with pytest.raises(ValueError, match="Unsupported KV event publisher"):
+            validate_kv_events_cache_groups(custom_cfg, bad_groups)
+
+    # Empty cache_groups is deferred to C++ capacity validation on every rank.
+    validate_kv_events_cache_groups(zmq_cfg, [])
+    # Layouts with at least one Full group remain valid.
+    validate_kv_events_cache_groups(zmq_cfg, [full])
+    validate_kv_events_cache_groups(zmq_cfg, [full, state, swa])
+
+
+@pytest.mark.parametrize(
+    "server_kwargs, rank",
+    [
+        (
+            {
+                "attn_tp_size": 2,
+                "kv_events_config": '{"enable_kv_cache_events": true, "publisher": "zmq"}',
+            },
+            0,
+        ),
+        (
+            {
+                "attn_tp_size": 2,
+                "kv_events_config": '{"enable_kv_cache_events": true, "publisher": "zmq"}',
+            },
+            1,
+        ),
+        (
+            {
+                "attn_tp_size": 2,
+                "pipeline_parallel_size": 2,
+                "disaggregation_mode": "prefill",
+                "kv_events_config": '{"enable_kv_cache_events": true, "publisher": "zmq"}',
+            },
+            2,
+        ),
+    ],
+)
+def test_bootstrap_rejects_non_full_cache_groups_symmetrically_on_followers(
+    monkeypatch, server_kwargs, rank
+):
+    args = ServerArgs(
+        model="fake",
+        enable_memory_saver=False,
+        enable_kvstore=False,
+        **server_kwargs,
+    )
+    args.mapping.rank = rank
+    port_args = PortArgs.init_new(args)
+
+    state_kwargs = {
+        "group_id": "state",
+        "block_granularity": 0,
+        "total_pages": 33,
+        "attn_kind": AttnKind.State,
+    }
+    if server_kwargs.get("disaggregation_mode") == "prefill":
+        state_kwargs["transfer_policy"] = CacheTransferPolicy.LatestSnapshot
+
+    _patch_bootstrap(
+        monkeypatch,
+        cache_groups=(CacheGroupConfig(**state_kwargs),),
+    )
+
+    with pytest.raises(ValueError, match="continuous Full/history cache group"):
+        HostBootstrap(
+            args,
+            port_args,
+            None,
+            None,
+            None,
+            None,
+            peer_outbox=None,
+            shared_l2_handle=None,
+            replica_memory_transitions=False,
+        )
 
 
 def test_the_subsystems_ported_to_the_host_are_served():
@@ -358,6 +862,94 @@ def test_a_host_that_dies_before_ready_fails_the_launch(tmp_path):
         receive_ready_messages([reader], [proc])
     proc.join(timeout=10)
     assert proc.exitcode == 3
+
+
+@pytest.mark.parametrize("completion", ["join", "exitcode"])
+def test_confirmed_host_exit_retires_live_gauges_and_keeps_counters(
+    tmp_path, monkeypatch, completion
+):
+    metrics = tmp_path / "metrics"
+    metrics.mkdir()
+    monkeypatch.setenv("PROMETHEUS_MULTIPROC_DIR", str(metrics))
+    binary = _fake_host(
+        tmp_path,
+        """
+        import os
+        from pathlib import Path
+        connection.recv()
+        leaf = Path(os.environ['PROMETHEUS_MULTIPROC_DIR']) / 'rust' / f'{os.getpid()}-0'
+        leaf.mkdir(parents=True)
+        os.environ['PROMETHEUS_MULTIPROC_DIR'] = str(leaf)
+        from prometheus_client import Counter, Gauge
+        Counter('host_lifetime_probe', 'Lifetime counter').inc(4)
+        Gauge('host_live_probe', 'Live gauge', multiprocess_mode='livemax').set(7)
+        connection.send({'status': 'ready', 'leaf': str(leaf)})
+        connection.recv()
+        """,
+    )
+    proc, reader = start_rust_host(binary, *_rank_args(0), nullcontext(), None, False)
+    try:
+        ready = reader.recv()
+        leaf = Path(ready["leaf"])
+        gauge = leaf / f"gauge_livemax_{proc.pid}.db"
+        counter = leaf / f"counter_{proc.pid}.db"
+        assert gauge.exists() and counter.exists()
+        proc.join(timeout=0)
+        assert proc.is_alive() and gauge.exists()
+        # Cleanup belongs to the captured child directory, not a later parent
+        # environment change or the moment terminate/kill sends a signal.
+        other = tmp_path / "another-launch"
+        other.mkdir()
+        monkeypatch.setenv("PROMETHEUS_MULTIPROC_DIR", str(other))
+        if completion == "join":
+            reader.send("exit")
+            proc.join(timeout=10)
+            assert proc.exitcode == 0
+        else:
+            proc.kill()
+            deadline = time.monotonic() + 10
+            while proc.is_alive():
+                assert time.monotonic() < deadline
+                time.sleep(0.01)
+            # is_alive is also called from a signal handler; it must not do I/O.
+            assert gauge.exists()
+            assert proc.exitcode == -signal.SIGKILL
+        assert not gauge.exists()
+        assert counter.exists()
+        proc.join(timeout=0)
+        assert counter.exists()
+    finally:
+        reader.close()
+        proc.kill()
+        proc.join(timeout=10)
+
+
+def test_a_failed_host_spawn_reaps_and_cleans_its_live_gauges(tmp_path, monkeypatch):
+    metrics = tmp_path / "metrics"
+    metrics.mkdir()
+    monkeypatch.setenv("PROMETHEUS_MULTIPROC_DIR", str(metrics))
+    binary = _fake_host(
+        tmp_path,
+        """
+        import os
+        from pathlib import Path
+        leaf = Path(os.environ['PROMETHEUS_MULTIPROC_DIR']) / 'rust' / f'{os.getpid()}-0'
+        leaf.mkdir(parents=True)
+        os.environ['PROMETHEUS_MULTIPROC_DIR'] = str(leaf)
+        from prometheus_client import Counter, Gauge
+        Counter('early_host_lifetime', 'Lifetime counter').inc(2)
+        Gauge('early_host_live', 'Live gauge', multiprocess_mode='livemax').set(3)
+        connection.close()
+        """,
+    )
+    args, ports = _rank_args(0)
+    # Exceed the pipe buffer so a host closing it before reading cannot look
+    # like a completed bootstrap send. All process and metric I/O is real.
+    args.model = "x" * (4 << 20)
+    with pytest.raises((BrokenPipeError, ConnectionResetError)):
+        start_rust_host(binary, args, ports, nullcontext(), None, False)
+    assert list((metrics / "rust").glob("*/counter_*.db"))
+    assert not list((metrics / "rust").glob("*/gauge_livemax_*.db"))
 
 
 def test_request_length_limits_reserve_the_first_decode_window():
@@ -576,6 +1168,25 @@ class _CpuExecutor:
         pass
 
 
+class _GpuFenceExecutor:
+    """Real queued device work without model weights or recurrent slots."""
+
+    def __init__(self, output: torch.Tensor) -> None:
+        self.device = "cuda"
+        self.device_module = torch.cuda
+        self.execution_stream = torch.cuda.Stream()
+        self.default_stream = torch.cuda.current_stream()
+        self.output = output
+        self.pending_draft = True
+
+    def complete_pending_drafting(self) -> None:
+        if self.pending_draft:
+            with torch.cuda.stream(self.execution_stream):
+                torch.cuda._sleep(200_000_000)
+                self.output.add_(1)
+            self.pending_draft = False
+
+
 def _scheduler(*, max_batch_size: int) -> Scheduler:
     config = SchedulerConfig()
     config.prefix_granularity = 16
@@ -661,7 +1272,7 @@ def test_the_data_plane_runs_a_plan_with_the_admitted_requests(
     )
 
     assert pending is not None
-    completed = plane.complete(pending)
+    _, completed = plane.complete(pending)
     assert completed[2].tolist() == [-0.5]
     # The stand-in executor reports no request ends.
     assert completed[:2] + completed[3:] == (
@@ -787,7 +1398,8 @@ def test_the_data_plane_hands_the_logprob_plan_to_the_forward(cumulative_probs):
         _plan_with_one_request("r1"), None, None, None, (([0], [2], [0], 2), 1), None
     )
 
-    *_, logprobs, returned_cumulative_probs, request_ends = plane.complete(pending)
+    _, completed = plane.complete(pending)
+    *_, logprobs, returned_cumulative_probs, request_ends = completed
     assert request_ends is None
     if cumulative_probs is None:
         assert returned_cumulative_probs is None
@@ -828,7 +1440,8 @@ def test_a_data_parallel_forward_carries_every_ranks_batch(executor):
         None,
     )
 
-    assert plane.complete(pending)[0] == [100]
+    _, completed = plane.complete(pending)
+    assert completed[0] == [100]
     (metadata,) = executor.dp_metadata
     assert metadata.global_num_tokens == [3, 0]
     assert metadata.global_forward_mode == [
@@ -931,6 +1544,49 @@ def test_a_released_request_is_forgotten(executor):
         plane.release(["r1"])
 
 
+@pytest.mark.skipif(
+    not torch.cuda.is_available() or torch.version.hip is not None,
+    reason="requires CUDA stream work and the NVIDIA delay kernel",
+)
+@pytest.mark.parametrize("release", [True, False], ids=["release", "plan"])
+def test_empty_slot_retirement_waits_for_forward_and_pending_draft(release):
+    """An explicit fence proves device completion even without recurrent state."""
+    from test.runtime.test_device_handle import _plan
+
+    output = torch.zeros(1, device="cuda", dtype=torch.int32)
+    # First-use CUDA module loading must finish before the nonblocking trial.
+    output.add_(0)
+    torch.cuda._sleep(1)
+    torch.cuda.synchronize()
+    executor = _GpuFenceExecutor(output)
+    executor.execution_stream.wait_stream(torch.cuda.current_stream())
+    handle = DeviceHandle(executor, fence_l2_transfers_before_forward=False)
+    plane = _data_plane(handle)
+    plane.admit(
+        [("probe", 1, msgspec.msgpack.encode(_resolved("probe")), [], 10, None)]
+    )
+    # Admission settles earlier drafting. Arm the draft this fence must cover
+    # after that admission, before queuing the delayed forward's write.
+    executor.pending_draft = True
+    with torch.cuda.stream(executor.execution_stream):
+        torch.cuda._sleep(200_000_000)
+        output.fill_(7)
+    previous_debug = torch.cuda.get_sync_debug_mode()
+    torch.cuda.set_sync_debug_mode("error")
+    try:
+        if release:
+            plane.release(["probe"], retirement_id=1)
+        else:
+            handle.execute(_plan(), None, cache_ops=(), retirement_id=1)
+        # A query must return while the delayed forward and draft are unfinished.
+        assert plane.poll_replay_retirement() == 0
+    finally:
+        torch.cuda.set_sync_debug_mode(previous_debug)
+    executor.execution_stream.synchronize()
+    assert plane.poll_replay_retirement() == 1
+    assert output.item() == 8, "the fence must include the pending draft's write"
+
+
 def test_a_forward_lands_once_and_counts_toward_a_profile_at_its_note(executor):
     """The commit waits on the copy event exactly once; the profiler counts
     the forward only when the forward thread runs its committed note."""
@@ -942,7 +1598,8 @@ def test_a_forward_lands_once_and_counts_toward_a_profile_at_its_note(executor):
         _plan_with_one_request("r1"), None, None, None, (None, 0), None
     )
 
-    assert profiled.complete(launched)[0] == [100]
+    _, completed = profiled.complete(launched)
+    assert completed[0] == [100]
     assert launched.results.copy_event.waits == 1
     with pytest.raises(RuntimeError, match="exactly once"):
         profiled.complete(launched)
@@ -955,6 +1612,23 @@ def test_a_result_without_a_copy_event_cannot_land():
     results = ModelExecutionResult(output_tokens=torch.tensor([7], dtype=torch.int32))
     with pytest.raises(RuntimeError, match="copy_event is required"):
         results.sync()
+
+
+def test_a_failed_output_copy_cannot_return_completed_results(executor):
+    class FailedCopy:
+        def synchronize(self):
+            raise RuntimeError("the output copy failed")
+
+    plane = _data_plane(DeviceHandle(executor, fence_l2_transfers_before_forward=False))
+    plane.admit([("r1", 1, msgspec.msgpack.encode(_resolved("r1")), [], 11, None)])
+    pending = plane.execute(
+        _plan_with_one_request("r1"), None, None, None, (None, 0), None
+    )
+    pending.results.copy_event = FailedCopy()
+
+    with pytest.raises(RuntimeError, match="the output copy failed"):
+        plane.complete(pending)
+    assert not pending.results._synced
 
 
 def test_the_forward_thread_is_named_for_its_role(executor):

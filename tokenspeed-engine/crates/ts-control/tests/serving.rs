@@ -27,17 +27,19 @@
 //! connected by a real collective mesh.
 
 use std::{
+    borrow::Cow,
     collections::{HashMap, HashSet, VecDeque},
     ffi::CString,
     path::{Path, PathBuf},
     sync::{
-        atomic::{AtomicBool, AtomicUsize, Ordering},
+        atomic::{AtomicBool, AtomicU16, AtomicU64, AtomicUsize, Ordering},
         Arc, Mutex, Once, PoisonError,
     },
     thread,
     time::{Duration, Instant},
 };
 
+use bytes::Bytes;
 use pyo3::{prelude::*, types::PyDict};
 use ts_client::{
     ClientConfig, ClientListener, EngineClient, LoadBalance, OutputChunk, RequestStream, Routing,
@@ -48,11 +50,13 @@ use ts_control::{
     control::ControlConfig,
     eplb::{Algorithm, Controller, EplbConfig, EplbSpecs, SlotMoves},
     event_loop::{
-        DataPlane, DataPlaneError, Dispatch, DpRound, EventLoop, Frontend, Load, LoopConfig,
-        LoopError, PrefillDelay, Ranks, Subsystems,
+        CompletedForward, DataPlane, DataPlaneError, Dispatch, DpRound, EventLoop, Frontend, Load,
+        LoopConfig, LoopError, PrefillDelay, Ranks, Subsystems,
     },
-    grammar::{GrammarConfig, GrammarKey, Grammars, ReasoningGrammar},
+    grammar::{GrammarCompiler, GrammarConfig, GrammarKey, Grammars, ReasoningGrammar},
+    health::{Health, HealthLifecycle},
     ingress::{Admission, IngressLimits, LogprobServability},
+    kv_events::{KvEventProgress, KvEventPublisher, KvEventsConfig},
     output::{FinishLog, ForwardResult, LogprobPlan, OutputProcessor, Role, StreamedOutput},
     shared_l2::{PoolClient, PoolError},
     startup,
@@ -68,9 +72,10 @@ use ts_pd::{
     Received, RemotePrefill, TransferPeer, TransferPoll,
 };
 use ts_scheduler::{
-    profile, CacheEvent, CacheEventKind, CacheOpKind, CacheOpView, ExecutionPlan, Scheduler,
-    SharedL2AnswerView, SharedL2LookupView, SharedL2OpKind, SharedL2OpView, SharedL2ProxyBlockView,
-    StorageKeyView,
+    profile, CacheEvent, CacheEventKind, CacheOpKind, CacheOpView, ExecutionPlan, ForwardEvent,
+    ForwardEventKind, RequestSpec, Scheduler, SharedL2AnswerView, SharedL2LookupView,
+    SharedL2OpKind, SharedL2OpView, SharedL2ProxyBlockView, StorageKeyView, StorageRound,
+    StorageTickView,
 };
 use ts_wire::{
     codec::{Dict, StrOrList},
@@ -86,6 +91,7 @@ use ts_wire::{
     ControlOutput, ControlRequest, EngineCoreReadyResponse, EngineRequest, SamplingParams,
     TokenizedGenerateReqInput, Value,
 };
+use zeromq::{DealerSocket, Socket, SocketRecv, SocketSend, ZmqMessage};
 
 // The EPD tests' CPU stand-in for the transfer engine, shared so the serving
 // binary compiles it once.
@@ -132,6 +138,10 @@ enum Tiers {
     HostL2,
     /// A Host L2 tier that what the Device evicts is written back to.
     HostL2WriteBack,
+    DiskQuarantined,
+    /// A Disk tier disabled with a still-pending issued write that never
+    /// retires (not marked quarantined), exercising clear drain timeout.
+    DiskStalledDisabled,
     /// `HostL2WriteBack` beside `ForcedRetraction`'s snapshot pool and
     /// retractions, on 64 usable Full blocks, few enough that restores evict
     /// cache.
@@ -150,6 +160,7 @@ enum Tiers {
 /// counts the tests' numbers rely on.
 fn new_scheduler(tiers: Tiers, role: Role, kv_shard_count: usize, setup: &Setup) -> Scheduler {
     interpreter();
+    let max_scheduled_tokens = setup.max_scheduled_tokens.unwrap_or(MAX_SCHEDULED_TOKENS);
     let device_pages = setup.device_pages.unwrap_or(513);
     let resident_requests = setup.resident_requests.unwrap_or(8);
     let host_blocks = setup.l3_host_blocks.unwrap_or(1024);
@@ -181,6 +192,16 @@ fn new_scheduler(tiers: Tiers, role: Role, kv_shard_count: usize, setup: &Setup)
              cfg.num_host_pages = 1025\n\
              cfg.host_write_policy = ts.SchedulerConfig.HostWritePolicy.WriteBack"
         }
+        Tiers::DiskQuarantined | Tiers::DiskStalledDisabled => {
+            "cfg.disable_l2_cache = False\n\
+             cfg.num_host_pages = 65\n\
+             cfg.host_write_policy = ts.SchedulerConfig.HostWritePolicy.WriteBack\n\
+             cfg.num_disk_pages = 33\n\
+             cfg.disk_config = ts.DiskConfig(max_operations=4, max_blocks_per_operation=64,\n\
+                 max_host_blocks=64, max_write_host_blocks=64, max_queued_cleanings=64,\n\
+                 min_prefetch_tokens=1, wait_timeout_us=1000, ready_timeout_us=1000,\n\
+                 min_clean_tokens=0, require_reuse_for_cleaning=False)"
+        }
         Tiers::HostL2WriteBackForcedRetraction => {
             "cfg.num_device_pages = 64 // cfg.cache_groups[0].shard_count + 1\n\
              cfg.disable_l2_cache = False\n\
@@ -211,16 +232,22 @@ fn new_scheduler(tiers: Tiers, role: Role, kv_shard_count: usize, setup: &Setup)
     } else {
         "False"
     };
+    let kv_events = if setup.enable_kv_cache_events {
+        "True"
+    } else {
+        "False"
+    };
     let code = format!(
         r#"
 import tokenspeed_scheduler as ts
 cfg = ts.SchedulerConfig()
 cfg.prefix_granularity = 16
-cfg.max_scheduled_tokens = {MAX_SCHEDULED_TOKENS}
+cfg.max_scheduled_tokens = {max_scheduled_tokens}
 cfg.max_batch_size = 8
 cfg.max_resident_requests = {resident_requests}
 cfg.num_device_pages = ({device_pages} - 1) // {kv_shard_count} + 1
 cfg.num_snapshot_pages = 1
+cfg.enable_kv_cache_events = {kv_events}
 forced_interval = {forced_interval}
 cfg.cache_groups = [ts.CacheGroupConfig(group_id="full_attention", block_granularity=16,
                                         total_pages={device_pages}, attn_kind=ts.AttnKind.Full,
@@ -329,6 +356,11 @@ type PrefillRow = (usize, String, i32);
 /// `ack_polls` polls later, and never while `ack_gate` is closed.
 #[derive(Default)]
 struct FakeDevice {
+    completion_gate: Option<Arc<Gate>>,
+    /// Hold result delivery after the device completion time was captured.
+    completion_return_gate: Option<Arc<Gate>>,
+    /// Holds the ordinary release after a valid business commit.
+    release_gate: Option<Arc<Gate>>,
     /// Metadata replies must precede the next device dispatch.
     required_demote_ack: Option<Arc<Mutex<Vec<ControlOutput>>>>,
     /// Exported gauges checked against the actual dispatch.
@@ -341,8 +373,10 @@ struct FakeDevice {
     released: Arc<Mutex<Vec<(String, i32)>>>,
     /// Every plan run, in order.
     plans: Arc<Mutex<Vec<ExecutedPlan>>>,
+    complete_gate: Arc<Gate>,
     /// Every prefill row's request ID and matching prefix length.
     prefill_prefixes: Arc<Mutex<Vec<(String, i32)>>>,
+    prefill_lengths: Arc<Mutex<Vec<(String, i32)>>>,
     /// Cache ops run and not acknowledged yet, in the order they ran, each
     /// with the polls it still waits.
     unacknowledged: Vec<(usize, CacheOpView)>,
@@ -353,6 +387,10 @@ struct FakeDevice {
     replay_ack_polls: Option<usize>,
     replay_pending: VecDeque<(u64, usize)>,
     replay_completed: u64,
+    replay_retirement_gate: Option<Arc<Gate>>,
+    forward_gate: Option<Arc<Gate>>,
+    probe_admission_gate: Option<Arc<Gate>>,
+    probe_admission_reached: Arc<AtomicBool>,
     /// Cache-event polls so far.
     polls: usize,
     /// While closed, a poll acknowledges nothing.
@@ -397,6 +435,8 @@ struct FakeDevice {
     weight_load_checks: Arc<AtomicUsize>,
     /// EPLB: this rank's EP rank, which skews the load it counts.
     ep_rank: usize,
+    /// Inject a failed device update when the real EPLB window changes.
+    fail_expert_recording: bool,
     /// EPLB: the placement the experts sit in, as the routing tables say.
     placement: Arc<Mutex<Vec<Vec<i32>>>>,
     /// The forwards committed so far.
@@ -449,16 +489,46 @@ enum EpdCall {
 /// The grammar `Setup::grammar_timeouts` times out.
 const TIMED_OUT_GRAMMAR: &str = "a(b|x)";
 
-fn toy_grammars() -> Grammars {
-    Grammars::new(GrammarConfig {
+fn toy_grammar_config() -> GrammarConfig {
+    GrammarConfig {
         tokenizer_info: include_str!("../../ts-grammar/tests/fixtures/toy_tokenizer_info.json")
             .to_owned(),
         any_whitespace: true,
         compile_timeout: Duration::from_secs(30),
         max_retries: 2,
         json_framing: None,
-    })
-    .unwrap()
+    }
+}
+
+fn toy_grammars() -> Grammars {
+    Grammars::new(toy_grammar_config()).unwrap()
+}
+
+/// Hold compilation off the scheduling loop, then compile the real grammar.
+struct HeldGrammarCompiler {
+    compiler: ts_grammar::Compiler,
+    gate: Arc<Gate>,
+}
+
+impl HeldGrammarCompiler {
+    fn new(gate: Arc<Gate>) -> Self {
+        let info =
+            ts_grammar::TokenizerInfo::from_json(&toy_grammar_config().tokenizer_info).unwrap();
+        Self {
+            compiler: ts_grammar::Compiler::new(&info, 1).unwrap(),
+            gate,
+        }
+    }
+}
+
+impl GrammarCompiler for HeldGrammarCompiler {
+    fn compile(&self, key: &GrammarKey) -> Result<ts_grammar::CompiledGrammar, String> {
+        self.gate.pass();
+        assert_eq!(key.kind, "regex");
+        self.compiler
+            .compile(ts_grammar::GrammarKind::Regex, &key.source, true)
+            .map_err(|error| error.to_string())
+    }
 }
 
 /// The lowest token the matcher behind `handle` allows next; a finished
@@ -953,6 +1023,12 @@ impl DataPlane for FakeDevice {
             assert_eq!(request.spec.admission_id, request.state.admission);
             self.last_admission = request.state.admission;
             self.generated.insert(request.rid.clone(), 0);
+            if request.state.origin.is_probe() {
+                if let Some(gate) = &self.probe_admission_gate {
+                    self.probe_admission_reached.store(true, Ordering::Release);
+                    gate.pass();
+                }
+            }
             if let Some(bootstrap) = &request.bootstrap {
                 self.rooms.insert(request.rid.clone(), bootstrap.room);
             }
@@ -976,7 +1052,7 @@ impl DataPlane for FakeDevice {
         }
         if let Some(id) = dispatch.retirement_id {
             self.replay_pending
-                .push_back((id, self.replay_ack_polls.unwrap()));
+                .push_back((id, self.replay_ack_polls.unwrap_or(0)));
         }
         let forward = dispatch.forward;
         if let Some(directory) = &self.metrics_dir {
@@ -1052,11 +1128,20 @@ impl DataPlane for FakeDevice {
         let Some(batch) = forward else {
             return Ok(None);
         };
+        if let Some(gate) = &self.forward_gate {
+            gate.pass();
+        }
         self.prefill_prefixes.lock().unwrap().extend(
             batch.request_ids[..batch.num_extends]
                 .iter()
                 .cloned()
                 .zip(batch.extend_prefix_lens.iter().copied()),
+        );
+        self.prefill_lengths.lock().unwrap().extend(
+            batch.request_ids[..batch.num_extends]
+                .iter()
+                .cloned()
+                .zip(batch.input_lengths.iter().copied()),
         );
         thread::sleep(FORWARD_TIME);
         let plan_index = self.plans.lock().unwrap().len() - 1;
@@ -1107,9 +1192,20 @@ impl DataPlane for FakeDevice {
         Ok(Some(result))
     }
 
-    fn complete(&mut self, pending: ForwardResult) -> Result<ForwardResult, DataPlaneError> {
+    fn complete(&mut self, pending: ForwardResult) -> Result<CompletedForward, DataPlaneError> {
+        self.complete_gate.pass();
+        if let Some(gate) = &self.completion_gate {
+            gate.pass();
+        }
+        let completed_at = Instant::now();
         *self.commits.lock().unwrap() += 1;
-        Ok(pending)
+        if let Some(gate) = &self.completion_return_gate {
+            gate.pass();
+        }
+        Ok(CompletedForward {
+            result: pending,
+            completed_at,
+        })
     }
 
     fn poll_cache_events(&mut self) -> Result<Vec<CacheEvent>, DataPlaneError> {
@@ -1148,6 +1244,13 @@ impl DataPlane for FakeDevice {
     }
 
     fn poll_replay_retirement(&mut self) -> Result<u64, DataPlaneError> {
+        if self
+            .replay_retirement_gate
+            .as_ref()
+            .is_some_and(|gate| !*gate.open.lock().unwrap())
+        {
+            return Ok(self.replay_completed);
+        }
         for (_, polls_left) in &mut self.replay_pending {
             *polls_left = polls_left.saturating_sub(1);
         }
@@ -1166,9 +1269,12 @@ impl DataPlane for FakeDevice {
         rids: &[String],
         retirement_id: Option<u64>,
     ) -> Result<(), DataPlaneError> {
+        if let Some(gate) = &self.release_gate {
+            gate.pass();
+        }
         if let Some(id) = retirement_id {
             self.replay_pending
-                .push_back((id, self.replay_ack_polls.unwrap()));
+                .push_back((id, self.replay_ack_polls.unwrap_or(0)));
         }
         let mut released = self.released.lock().unwrap();
         for rid in rids {
@@ -1385,6 +1491,11 @@ impl DataPlane for FakeDevice {
             .lock()
             .unwrap()
             .push(format!("record {enabled}"));
+        if self.fail_expert_recording {
+            return Err(DataPlaneError(
+                "injected expert recording failure".to_owned(),
+            ));
+        }
         Ok(())
     }
 
@@ -1425,6 +1536,7 @@ fn ipc(name: &str) -> String {
 /// A latch a store's queries wait on, or a device's cache acknowledgments.
 #[derive(Default)]
 struct Gate {
+    entered: AtomicBool,
     open: Mutex<bool>,
     opened: std::sync::Condvar,
 }
@@ -1446,6 +1558,7 @@ impl Gate {
     }
 
     fn pass(&self) {
+        self.entered.store(true, Ordering::Release);
         let open = self.open.lock().unwrap();
         drop(self.opened.wait_while(open, |open| !*open).unwrap());
     }
@@ -1757,8 +1870,18 @@ fn cancelling_a_running_put_does_not_turn_unknown_source_retirement_into_safety(
 struct Rank {
     thread: Option<thread::JoinHandle<()>>,
     scheduler: Arc<Mutex<Option<SharedScheduler>>>,
+    health: Option<Arc<Health>>,
+    release_gate: Option<Arc<Gate>>,
+    forward_gate: Option<Arc<Gate>>,
+    probe_admission_gate: Option<Arc<Gate>>,
+    probe_admission_reached: Arc<AtomicBool>,
+    replay_retirement_gate: Option<Arc<Gate>>,
+    prefill_lengths: Arc<Mutex<Vec<(String, i32)>>>,
     released: Arc<Mutex<Vec<(String, i32)>>>,
     plans: Arc<Mutex<Vec<ExecutedPlan>>>,
+    complete_gate: Arc<Gate>,
+    /// Successful data-plane completions, before the loop reacquires its scheduler.
+    commits: Arc<Mutex<usize>>,
     /// What the rank's cache acknowledgments wait on.
     ack_gate: Arc<Gate>,
     /// The rank's cache acknowledgments: poll, kind, op id.
@@ -1915,6 +2038,19 @@ impl Drop for Engine {
         // A store query still waiting would hold its executor's close.
         for rank in &self.ranks {
             rank.storage_gate.open();
+            rank.complete_gate.open();
+            if let Some(gate) = &rank.release_gate {
+                gate.open();
+            }
+            if let Some(gate) = &rank.forward_gate {
+                gate.open();
+            }
+            if let Some(gate) = &rank.probe_admission_gate {
+                gate.open();
+            }
+            if let Some(gate) = &rank.replay_retirement_gate {
+                gate.open();
+            }
         }
         for rank in &mut self.ranks {
             if let Some(thread) = rank.thread.take() {
@@ -1970,8 +2106,21 @@ struct Pd {
 /// What an engine runs with beyond its layout, depth and cache tiers.
 #[derive(Default, Clone)]
 struct Setup {
+    probe_prefill_tokens: Option<usize>,
+    max_scheduled_tokens: Option<usize>,
+    health_timeout: Option<Duration>,
+    held_forward_rank: Option<usize>,
+    held_probe_admission_rank: Option<usize>,
+    held_replay_retirement_rank: Option<usize>,
+    eos_token_ids: Vec<i32>,
+    health: Vec<Arc<Health>>,
+    completion_gate: Option<Arc<Gate>>,
+    completion_return_gate: Option<Arc<Gate>>,
+    release_gate: Option<Arc<Gate>>,
     /// A separate metrics directory for each rank.
     metrics_dir: Option<PathBuf>,
+    /// Keep test producers alive through post-run gauge assertions.
+    metrics_exporters: Arc<Mutex<Vec<Arc<Exporter>>>>,
     /// Resident slots; decode can hold more requests than it forwards.
     resident_requests: Option<usize>,
     /// The fake device exposes the collective NCCL sleep region.
@@ -2011,6 +2160,8 @@ struct Setup {
     epd_shards: Option<bool>,
     /// Grammar-constrained decoding over the toy vocabulary.
     grammar: bool,
+    /// An alternative compiler for controlled asynchronous grammar completion.
+    grammar_compiler: Option<Arc<dyn GrammarCompiler>>,
     /// A thinking budget enforced with the toy vocabulary's markers
     /// ([`THINK_OPEN`], [`THINK_CLOSE`]).
     thinking_budget: bool,
@@ -2039,6 +2190,8 @@ struct Setup {
     l3_clear_cache_drain_timeout: Option<Duration>,
     /// L3: optional owner-specific budgets for agreement coverage.
     l3_clear_cache_drain_timeouts: Vec<Duration>,
+    /// Non-L3 (Disk / peer Host) clear drain budget override for tests.
+    local_clear_drain_timeout: Option<Duration>,
     /// The polls each rank's cache ops wait after the first before they are
     /// acknowledged; none when unset.
     cache_ack_polls: Option<fn(usize) -> usize>,
@@ -2075,6 +2228,13 @@ struct Setup {
     /// Receives the scheduler the loop runs over, as a peer servicer holds
     /// it.
     scheduler: Option<Arc<Mutex<Option<SharedScheduler>>>>,
+    /// When set, enable KV event recording, draining, and ZMQ publishing on
+    /// each replica leader only (leaving TP/PP followers disabled).
+    kv_events_endpoint: Option<String>,
+    /// Optional ROUTER replay endpoint paired with `kv_events_endpoint`.
+    kv_events_replay_endpoint: Option<String>,
+    /// Derived per-rank `SchedulerConfig.enable_kv_cache_events` toggle.
+    enable_kv_cache_events: bool,
 }
 
 type SharedScheduler = Arc<parking_lot::Mutex<Scheduler>>;
@@ -2107,8 +2267,9 @@ fn loop_config(in_flight_depth: usize, pipeline: bool, setup: &Setup) -> LoopCon
     LoopConfig {
         in_flight_depth,
         limits: IngressLimits {
+            probe_prefill_tokens: setup.probe_prefill_tokens.unwrap_or(1),
             vocab_size: 100_000,
-            eos_token_ids: Vec::new(),
+            eos_token_ids: setup.eos_token_ids.clone(),
             top_k_exclusive_max: Some(ts_control::sampling::TOP_K_FUSED_MAX),
             max_model_len: setup.context_limit.unwrap_or(4096),
             max_req_input_len: 4000,
@@ -2174,11 +2335,97 @@ struct RankSpec {
     mesh_listener: Listener,
     addresses: Vec<String>,
     scheduler_observer: Option<Arc<Mutex<Option<SharedScheduler>>>>,
+    kv_events_progress: Option<Arc<Mutex<Option<KvEventProgress>>>>,
 }
 
 /// Connect `spec`'s rank to the others, build its loop over `device`,
 /// `store` and the frontend `frontend` makes, and run it until the ranks
 /// stop.
+// A real cleaning ticket whose backend broke (quarantined) or stalled (disabled).
+fn seed_disk_write(scheduler: &mut Scheduler, quarantine: bool) {
+    let tick = StorageRound {
+        tick: Some(StorageTickView {
+            now_us: 0,
+            allow_forward: true,
+            allow_storage: true,
+            queued_operations: 0,
+            queued_bytes: 0,
+            oldest_operation_us: 0,
+        }),
+        ..StorageRound::default()
+    };
+    scheduler.advance_head(&tick, &[]).unwrap();
+    for (id, tokens) in [
+        ("seed", (1..=48).collect()),
+        ("pressure", (101..101 + 95).collect()),
+    ] {
+        scheduler
+            .submit_requests(&[RequestSpec {
+                request_id: id.into(),
+                admission_id: 0,
+                tokens,
+                max_new_tokens: 1,
+                max_cached_prefix_tokens: i32::MAX,
+                session_id: String::new(),
+                cache_group_id: String::new(),
+                shared_prefix_tokens: Vec::new(),
+                peer_holder: String::new(),
+            }])
+            .unwrap();
+        let plan = scheduler.next_execution_plan(true, false);
+        assert!(plan
+            .forward_batches()
+            .iter()
+            .any(|batch| batch.request_ids == [id]));
+        for (kind, tokens) in [
+            (ForwardEventKind::ExtendResult, vec![999]),
+            (ForwardEventKind::Finish, Vec::new()),
+        ] {
+            scheduler
+                .advance(&[ForwardEvent {
+                    kind,
+                    tokens,
+                    request_id: id.into(),
+                    spec_candidate_ids: Vec::new(),
+                    reserve_num_tokens: 0,
+                    bootstrap_token: -1,
+                }])
+                .unwrap();
+        }
+        let acks: Vec<_> = plan
+            .cache_ops()
+            .iter()
+            .map(|op| {
+                assert_eq!(op.kind, CacheOpKind::WriteBack);
+                CacheEvent {
+                    kind: CacheEventKind::WriteBackDone,
+                    op_id: op.op_id,
+                }
+            })
+            .collect();
+        scheduler.advance_head(&tick, &acks).unwrap();
+    }
+    let plan = scheduler.next_execution_plan(true, false);
+    let ops = plan.disk_ops();
+    assert_eq!(ops.len(), 1);
+    scheduler
+        .advance_head(
+            &StorageRound {
+                disk_degraded: true,
+                disk_quarantined: if quarantine {
+                    vec![ops[0].op_id]
+                } else {
+                    Vec::new()
+                },
+                ..StorageRound::default()
+            },
+            &[],
+        )
+        .unwrap();
+    assert!(scheduler.storage_pending());
+    assert_eq!(scheduler.storage_progress_pending(), !quarantine);
+}
+
 fn run_rank<F: Frontend>(
     spec: RankSpec,
     device: FakeDevice,
@@ -2190,15 +2437,19 @@ fn run_rank<F: Frontend>(
         rank,
         layout,
         tiers,
-        config,
-        setup,
+        mut config,
+        mut setup,
         mesh_listener,
         addresses,
         scheduler_observer,
+        kv_events_progress,
     } = spec;
     let (world, tp_size, num_engines) = layout.sizes();
     let mesh = Mesh::connect(rank, mesh_listener, &addresses, Duration::from_secs(20)).unwrap();
     let tp_first = rank / tp_size * tp_size;
+    let kv_events_active = setup.kv_events_endpoint.is_some() && rank == tp_first;
+    config.kv_events = kv_events_active;
+    setup.enable_kv_cache_events = kv_events_active;
     let replica = Group::new(1, (tp_first..tp_first + tp_size).collect(), rank).unwrap();
     let dp = (num_engines > 1).then(|| Group::new(0, (0..world).collect(), rank).unwrap());
     let role = setup.pd.as_ref().map_or(Role::Plain, |pd| pd.role);
@@ -2211,17 +2462,19 @@ fn run_rank<F: Frontend>(
     } else {
         tiers
     };
-    let scheduler = Arc::new(parking_lot::Mutex::new(new_scheduler(
-        tiers,
-        role,
-        kv_shard_count,
-        &setup,
-    )));
+    let mut scheduler = new_scheduler(tiers, role, kv_shard_count, &setup);
+    match tiers {
+        Tiers::DiskQuarantined => seed_disk_write(&mut scheduler, true),
+        Tiers::DiskStalledDisabled => seed_disk_write(&mut scheduler, false),
+        _ => {}
+    }
+    let scheduler = Arc::new(parking_lot::Mutex::new(scheduler));
     let Setup {
         metrics_dir,
         pd,
         eplb,
         grammar,
+        grammar_compiler,
         grammar_timeouts,
         epd_receive_enabled,
         epd_receivers,
@@ -2232,8 +2485,27 @@ fn run_rank<F: Frontend>(
         pool,
         scheduler: scheduler_handle,
         deferred_allocation,
+        kv_events_endpoint,
+        kv_events_replay_endpoint,
         ..
     } = setup;
+    let kv_events = kv_events_active.then(|| {
+        let endpoint = kv_events_endpoint.as_ref().unwrap();
+        KvEventPublisher::start(
+            &KvEventsConfig {
+                endpoint: endpoint.clone(),
+                replay_endpoint: kv_events_replay_endpoint.clone(),
+                buffer_steps: 100,
+                max_queue_size: 64,
+                topic: "kv-events".to_owned(),
+            },
+            (rank / tp_size) as i64,
+        )
+        .unwrap()
+    });
+    if let (Some(observer), Some(publisher)) = (&kv_events_progress, &kv_events) {
+        *observer.lock().unwrap() = Some(publisher.progress());
+    }
     let pool = pool.map(|pool| {
         Box::new(FakePoolClient {
             pool,
@@ -2320,6 +2592,11 @@ fn run_rank<F: Frontend>(
                     relay_endpoint: None,
                 })
                 .unwrap();
+                setup
+                    .metrics_exporters
+                    .lock()
+                    .unwrap()
+                    .push(exporter.clone());
                 EngineMetrics::new(
                     &exporter,
                     &EngineLabels {
@@ -2329,10 +2606,15 @@ fn run_rank<F: Frontend>(
                     },
                 )
             }),
-            kv_events: None,
+            kv_events,
             eplb: eplb.map(|config| Controller::new(config(world, rank)).unwrap()),
             grammars: grammar.then(|| {
-                let mut grammars = toy_grammars();
+                let mut grammars = match grammar_compiler {
+                    Some(compiler) => {
+                        Grammars::with_compiler(toy_grammar_config(), compiler).unwrap()
+                    }
+                    None => toy_grammars(),
+                };
                 let key = GrammarKey {
                     kind: "regex",
                     source: TIMED_OUT_GRAMMAR.to_owned(),
@@ -2363,10 +2645,21 @@ fn run_rank<F: Frontend>(
             peer: None,
         },
     );
+    let health = setup.health.get(rank);
+    if let Some(health) = health {
+        event_loop.attach_health(health.clone());
+    }
+
+    if let Some(timeout) = setup.local_clear_drain_timeout {
+        event_loop.set_local_clear_drain_timeout(timeout);
+    }
     if event_loop.warm_up(startup::requests(&startup, STARTUP_OUTPUT_TOKENS), stop)? {
         return Ok(());
     }
     *event_loop.frontend_mut() = Some(frontend());
+    if let Some(health) = health {
+        health.mark_serving(Instant::now());
+    }
     event_loop.run(stop)
 }
 
@@ -2374,12 +2667,20 @@ fn run_rank<F: Frontend>(
 fn fake_device(layout: Layout, rank: usize, setup: &Setup) -> FakeDevice {
     let (world, _, _) = layout.sizes();
     FakeDevice {
+        completion_gate: setup.completion_gate.clone(),
+        completion_return_gate: setup.completion_return_gate.clone(),
+        release_gate: setup.release_gate.clone(),
+        replay_retirement_gate: (setup.held_replay_retirement_rank == Some(rank))
+            .then(Gate::closed),
+        forward_gate: (setup.held_forward_rank == Some(rank)).then(Gate::closed),
+        probe_admission_gate: (setup.held_probe_admission_rank == Some(rank)).then(Gate::closed),
         epd_available_rows: setup.epd_available_rows,
         metrics_dir: setup
             .metrics_dir
             .as_ref()
             .map(|dir| dir.join(rank.to_string())),
         last_admission: 0,
+        complete_gate: Gate::opened(),
         ack_polls: setup.cache_ack_polls.map_or(0, |polls| polls(rank)),
         replay_ack_polls: setup.replay_ack_polls.map(|polls| polls(rank)),
         ack_gate: if setup.held_cache_acks {
@@ -2422,9 +2723,16 @@ async fn start_ranks_with(
     layout: Layout,
     in_flight_depth: usize,
     tiers: Tiers,
-    setup: Setup,
+    mut setup: Setup,
 ) -> Engine {
     let (world, tp_size, num_engines) = layout.sizes();
+    if setup.health.is_empty() {
+        if let Some(timeout) = setup.health_timeout {
+            setup.health = (0..world)
+                .map(|_| Arc::new(Health::new(timeout, Instant::now())))
+                .collect();
+        }
+    }
     let pipeline = matches!(layout, Layout::Pp(_));
     let config = loop_config(in_flight_depth, pipeline, &setup);
     let listener = ClientListener::bind(ClientConfig {
@@ -2466,8 +2774,17 @@ async fn start_ranks_with(
             let handle = Rank {
                 thread: None,
                 scheduler: Arc::default(),
+                health: setup.health.get(rank).cloned(),
+                release_gate: device.release_gate.clone(),
+                forward_gate: device.forward_gate.clone(),
+                probe_admission_gate: device.probe_admission_gate.clone(),
+                probe_admission_reached: device.probe_admission_reached.clone(),
+                replay_retirement_gate: device.replay_retirement_gate.clone(),
+                prefill_lengths: device.prefill_lengths.clone(),
                 released: device.released.clone(),
                 plans: device.plans.clone(),
+                complete_gate: device.complete_gate.clone(),
+                commits: device.commits.clone(),
                 ack_gate: device.ack_gate.clone(),
                 acknowledged: device.acknowledged.clone(),
                 idle_forwards: device.idle_forwards.clone(),
@@ -2504,7 +2821,9 @@ async fn start_ranks_with(
                 mesh_listener,
                 addresses: addresses.clone(),
                 scheduler_observer: Some(handle.scheduler.clone()),
+                kv_events_progress: None,
             };
+            let health = setup.health.get(rank).cloned();
             let (handshake, stop) = (handshake.clone(), stop.clone());
             let thread = thread::spawn(move || {
                 // The TP group's first member owns the frontend; each
@@ -2522,6 +2841,16 @@ async fn start_ranks_with(
                         };
                         // As `ts-host` registers a scheduler.
                         ready.declare_scheduler();
+                        if let Some(health) = health {
+                            return EngineTransport::connect_with_health(
+                                &handshake,
+                                engine_index,
+                                ready,
+                                Duration::from_secs(20),
+                                health,
+                            )
+                            .unwrap();
+                        }
                         EngineTransport::connect(
                             &handshake,
                             engine_index,
@@ -2610,6 +2939,7 @@ impl Frontend for ScriptedFrontend {
 /// What a scripted run reads back from one rank.
 struct ScriptedRank {
     outcome: Result<(), String>,
+    _metrics_exporters: Arc<Mutex<Vec<Arc<Exporter>>>>,
     /// Its engine's control replies, on the engine's first rank.
     replies: Vec<ControlOutput>,
     finished: Vec<(String, String)>,
@@ -2625,6 +2955,9 @@ struct ScriptedRank {
     device_ops: Vec<String>,
     weight_load_versions: Vec<Option<String>>,
     weight_commits: Vec<bool>,
+    kv_events_progress: Option<KvEventProgress>,
+    remaining_kv_events: usize,
+    profile_marker: String,
 }
 
 /// Run `layout`'s ranks, one script per engine (its first rank's frontend
@@ -2656,6 +2989,8 @@ struct LiveObservation {
     replies: Arc<Mutex<Vec<ControlOutput>>>,
     outputs: Arc<Mutex<Vec<StreamedOutput>>>,
     device_ops: Arc<Mutex<Vec<String>>>,
+    released: Arc<Mutex<Vec<(String, i32)>>>,
+    kv_events_progress: Arc<Mutex<Option<KvEventProgress>>>,
 }
 
 struct LiveRun<F> {
@@ -2689,6 +3024,8 @@ fn run_scripted_live(
     let (mesh_listeners, addresses) = mesh_listeners(world);
     let mut scripts = scripts.into_iter();
     let (done, outcomes) = std::sync::mpsc::channel();
+    static PROFILE_RUN: AtomicU64 = AtomicU64::new(0);
+    let profile_run = PROFILE_RUN.fetch_add(1, Ordering::Relaxed);
     let ranks: Vec<_> = mesh_listeners
         .into_iter()
         .enumerate()
@@ -2703,10 +3040,13 @@ fn run_scripted_live(
             let finished = Arc::new(Mutex::new(Vec::new()));
             let outputs = Arc::new(Mutex::new(Vec::new()));
             let released = device.released.clone();
+            let kv_events_progress = Arc::new(Mutex::new(None));
             observed.push(LiveObservation {
                 replies: replies.clone(),
                 outputs: outputs.clone(),
                 device_ops: device_ops.clone(),
+                released: released.clone(),
+                kv_events_progress: kv_events_progress.clone(),
             });
             let store = matches!(tiers, Tiers::L3).then(|| ScriptedStore {
                 landed: setup.l3_landed_keys.map(|landed| landed(rank)),
@@ -2728,6 +3068,8 @@ fn run_scripted_live(
                 finished: finished.clone(),
                 outputs: outputs.clone(),
             });
+            let scheduler_observer = Arc::new(Mutex::new(None));
+            let profile_marker = format!("scripted-rank:{profile_run}:{rank}");
             let spec = RankSpec {
                 rank,
                 layout,
@@ -2736,10 +3078,14 @@ fn run_scripted_live(
                 setup: setup.clone(),
                 mesh_listener,
                 addresses: addresses.clone(),
-                scheduler_observer: None,
+                scheduler_observer: Some(scheduler_observer.clone()),
+                kv_events_progress: Some(kv_events_progress.clone()),
             };
             let (stop, done) = (stop.clone(), done.clone());
+            let marker = profile_marker.clone();
             let thread = thread::spawn(move || {
+                let now = profile::now_ns();
+                profile::record(profile::HOST, Cow::Owned(marker), now, now);
                 let outcome = run_rank(spec, device, store, || frontend, &stop)
                     .map_err(|error| error.to_string());
                 done.send(rank).unwrap();
@@ -2758,6 +3104,9 @@ fn run_scripted_live(
                 prefixes,
                 weight_load_versions,
                 weight_commits,
+                scheduler_observer,
+                kv_events_progress,
+                profile_marker,
             )
         })
         .collect();
@@ -2784,11 +3133,21 @@ fn run_scripted_live(
                 prefixes,
                 weight_load_versions,
                 weight_commits,
+                scheduler_observer,
+                kv_events_progress,
+                profile_marker,
             )| {
                 let outcome = thread.join().unwrap();
+                let remaining_kv_events = scheduler_observer
+                    .lock()
+                    .unwrap()
+                    .take()
+                    .map_or(0, |scheduler| scheduler.lock().drain_kv_events().len());
+                let kv_events_progress = kv_events_progress.lock().unwrap().take();
                 let plans = plans.lock().unwrap();
                 ScriptedRank {
                     outcome,
+                    _metrics_exporters: setup.metrics_exporters.clone(),
                     replies: replies.lock().unwrap().clone(),
                     finished: finished.lock().unwrap().clone(),
                     outputs: outputs.lock().unwrap().clone(),
@@ -2804,6 +3163,9 @@ fn run_scripted_live(
                     device_ops: device_ops.lock().unwrap().clone(),
                     weight_load_versions: weight_load_versions.lock().unwrap().clone(),
                     weight_commits: weight_commits.lock().unwrap().clone(),
+                    kv_events_progress,
+                    remaining_kv_events,
+                    profile_marker,
                 }
             },
         )
@@ -2851,6 +3213,131 @@ fn assert_scripted_tokens(rank: &ScriptedRank, rid: &str, count: i32) {
     );
     assert_eq!(outputs.last().unwrap().finish_reason, Some("length"));
     assert_eq!(outputs.last().unwrap().completion_tokens, i64::from(count));
+}
+
+#[test]
+fn quarantined_disk_tickets_refuse_flush_and_settle_startup_without_draining() {
+    let setup = Setup {
+        device_pages: Some(9),
+        l3_host_blocks: Some(64),
+        ..Setup::default()
+    };
+    let request =
+        EngineRequest::Control(Box::new(ControlRequest::FlushCache(FlushCacheReqInput {
+            rid: None,
+            http_worker_ipc: None,
+        })));
+    let started = Instant::now();
+    let ranks = run_scripted(
+        Layout::Single,
+        0,
+        Tiers::DiskQuarantined,
+        setup.clone(),
+        vec![vec![vec![request], Vec::new()]],
+        no_reaction,
+    );
+    assert_eq!(ranks[0].outcome, Ok(()));
+    assert_eq!(
+        outcome(ranks[0].replies.clone()),
+        [("FlushCacheReqOutput", false)]
+    );
+    assert!(started.elapsed() < Duration::from_secs(5));
+
+    let started = Instant::now();
+    let ranks = run_scripted(
+        Layout::Single,
+        0,
+        Tiers::DiskQuarantined,
+        Setup {
+            startup: vec![startup::Phase {
+                batch: 1,
+                prompt_len: 16,
+            }],
+            ..setup
+        },
+        vec![Vec::new()],
+        no_reaction,
+    );
+    assert!(ranks[0]
+        .outcome
+        .as_ref()
+        .unwrap_err()
+        .contains("unretired Disk I/O"));
+    assert!(started.elapsed() < Duration::from_secs(5));
+}
+
+#[test]
+fn stalled_disabled_disk_write_fails_warm_up_after_drain_timeout() {
+    let started = Instant::now();
+    let ranks = run_scripted(
+        Layout::Single,
+        0,
+        Tiers::DiskStalledDisabled,
+        Setup {
+            device_pages: Some(9),
+            l3_host_blocks: Some(64),
+            local_clear_drain_timeout: Some(Duration::from_millis(50)),
+            startup: vec![startup::Phase {
+                batch: 1,
+                prompt_len: 16,
+            }],
+            ..Setup::default()
+        },
+        vec![Vec::new()],
+        no_reaction,
+    );
+    let err = ranks[0]
+        .outcome
+        .as_ref()
+        .expect_err("stalled disabled Disk write must fail warm-up instead of looping forever");
+    assert!(err.contains("timed out"), "unexpected error: {err}");
+    assert!(started.elapsed() < Duration::from_secs(5));
+}
+
+#[test]
+fn quarantined_disk_tickets_refuse_reload_and_weight_update_and_keep_serving() {
+    // The rank starts with the retirement state reported after an executor
+    // breakdown. Both control requests must finish within this script.
+    let mut script: Script = vec![Vec::new(); 12];
+    script[0] = vec![EngineRequest::Control(Box::new(waiting_reload(
+        "quarantined-disk",
+        None,
+    )))];
+    script[4] = vec![EngineRequest::Control(Box::new(disk_load()))];
+    script[8] = vec![add("after-refusals", 1, 32, 2)];
+    let started = Instant::now();
+    let rank = run_scripted(
+        Layout::Single,
+        0,
+        Tiers::DiskQuarantined,
+        Setup {
+            device_pages: Some(9),
+            l3_host_blocks: Some(64),
+            ..Setup::default()
+        },
+        vec![script],
+        no_reaction,
+    )
+    .remove(0);
+    assert!(started.elapsed() < Duration::from_secs(5));
+    assert_eq!(rank.outcome, Ok(()));
+    assert_eq!(
+        outcome(rank.replies.clone()),
+        [
+            ("ReloadForwardReqOutput", false),
+            ("UpdateWeightFromDiskReqOutput", false),
+        ]
+    );
+    for reply in &rank.replies {
+        let message = match reply {
+            ControlOutput::ReloadForward(reply) => &reply.message,
+            ControlOutput::UpdateWeightFromDisk(reply) => &reply.message,
+            other => panic!("unexpected {}", other.tag()),
+        };
+        assert!(message.contains("quarantined Disk or Host"), "{message}");
+    }
+    assert!(rank.device_ops.is_empty());
+    assert_scripted_tokens(&rank, "after-refusals", 2);
 }
 
 #[test]
@@ -3209,6 +3696,1617 @@ fn tokens(chunks: &[OutputChunk]) -> Vec<i32> {
     chunks.iter().flat_map(|c| c.output_ids.clone()).collect()
 }
 
+async fn check_health(engine: &Engine) -> Vec<bool> {
+    let request = ControlRequest::CheckHealth(ts_wire::control::CheckHealthReqInput {
+        rid: None,
+        http_worker_ipc: None,
+    });
+    tokio::time::timeout(Duration::from_secs(5), engine.client.control(request))
+        .await
+        .expect("health query blocked on the control loop")
+        .unwrap()
+        .into_iter()
+        .map(|reply| match reply {
+            ControlOutput::CheckHealth(reply) => reply.success,
+            reply => panic!("unexpected reply {reply:?}"),
+        })
+        .collect()
+}
+
+fn health_setup() -> Setup {
+    Setup {
+        health_timeout: Some(Duration::from_secs(2)),
+        ..Setup::default()
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn forward_health_probes_each_role_without_pd_rooms_or_transfers() {
+    for role in [Role::Plain, Role::Prefill, Role::Decode] {
+        let wire = Arc::new(Mutex::new(Wire::default()));
+        let engine = start_ranks_with(
+            Layout::Single,
+            0,
+            Tiers::DeviceOnly,
+            Setup {
+                pd: (role != Role::Plain).then(|| Pd {
+                    role,
+                    wire: wire.clone(),
+                }),
+                ..health_setup()
+            },
+        )
+        .await;
+        assert_eq!(check_health(&engine).await, [true], "{role:?}");
+        let released = engine.released();
+        assert_eq!(released.len(), 1, "{role:?}");
+        assert_eq!(
+            released[0].1,
+            if role == Role::Plain { 2 } else { 1 },
+            "{role:?}"
+        );
+        assert!(wire.lock().unwrap().rooms.is_empty(), "{role:?}");
+        assert!(
+            engine.ranks[0].landed.lock().unwrap().is_empty(),
+            "{role:?}"
+        );
+        let admission = admission_on_every_rank(&engine).await;
+        assert_eq!(
+            admission[0].free_slots, admission[0].total_slots,
+            "{role:?}"
+        );
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn forward_health_reuses_business_commits_but_probes_do_not_renew_them() {
+    let engine = start_ranks_with(Layout::Single, 2, Tiers::DeviceOnly, health_setup()).await;
+    let chunks = run(&engine.client, request("business", 300, budget(3))).await;
+    assert_eq!(tokens(&chunks), [1000, 1001, 1002]);
+    flush_until_idle(&engine).await;
+    let plans = engine.ranks[0].plans.lock().unwrap().len();
+    assert_eq!(check_health(&engine).await, [true]);
+    assert_eq!(engine.ranks[0].plans.lock().unwrap().len(), plans);
+    assert_eq!(engine.released(), [("business".to_owned(), 5)]);
+
+    let idle = start_ranks_with(Layout::Single, 2, Tiers::DeviceOnly, health_setup()).await;
+    for expected in 1..=2 {
+        assert_eq!(check_health(&idle).await, [true]);
+        assert_eq!(idle.released().len(), expected);
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn forward_health_requires_every_tensor_and_pipeline_rank() {
+    for layout in [Layout::Tp(2), Layout::Pp(2), Layout::TpDp { tp: 2, dp: 2 }] {
+        let engine = start_ranks_with(layout, 2, Tiers::DeviceOnly, health_setup()).await;
+        assert!(
+            check_health(&engine).await.into_iter().all(|ready| ready),
+            "{layout:?}"
+        );
+        engine.settle().await;
+        for (rank, member) in engine.ranks.iter().enumerate() {
+            let released = member.released.lock().unwrap();
+            assert_eq!(released.len(), 1, "{layout:?}, rank {rank}");
+            if !matches!(layout, Layout::Pp(_)) || rank == 1 {
+                assert_eq!(released[0].1, 4, "{layout:?}, rank {rank}");
+            }
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn forward_health_pause_and_memory_release_invalidate_recent_business() {
+    let engine = start_ranks_with(Layout::Single, 2, Tiers::DeviceOnly, health_setup()).await;
+    run(&engine.client, request("before-maintenance", 8, budget(2))).await;
+    assert_eq!(check_health(&engine).await, [true]);
+    assert_eq!(
+        control(&engine, pause("wait")).await,
+        [("PauseSchedulerReqOutput", true)]
+    );
+    assert_eq!(check_health(&engine).await, [false]);
+    assert_eq!(
+        control(&engine, resume()).await,
+        [("ResumeSchedulerReqOutput", true)]
+    );
+    assert_eq!(check_health(&engine).await, [true]);
+    assert_eq!(engine.released().len(), 2, "resume needs new evidence");
+    assert_eq!(
+        control(&engine, memory_request(true, None, None)).await,
+        [("ReleaseMemoryOccupationReqOutput", true)]
+    );
+    assert_eq!(check_health(&engine).await, [false]);
+    assert_eq!(
+        control(&engine, memory_request(false, None, None)).await,
+        [("ResumeMemoryOccupationReqOutput", true)]
+    );
+    assert_eq!(check_health(&engine).await, [true]);
+    assert_eq!(
+        engine.released().len(),
+        3,
+        "memory restoration needs new evidence"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn forward_health_does_not_use_startup_requests_as_business_evidence() {
+    let engine = start_ranks_with(
+        Layout::Single,
+        2,
+        Tiers::DeviceOnly,
+        Setup {
+            startup: vec![startup::Phase {
+                prompt_len: 32,
+                batch: 1,
+            }],
+            ..health_setup()
+        },
+    )
+    .await;
+    let startup_released = engine.released().len();
+    assert_eq!(startup_released, 1);
+    assert_eq!(check_health(&engine).await, [true]);
+    assert_eq!(engine.released().len(), startup_released + 1);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn forward_health_checks_preserve_overlapping_business_and_request_capacity() {
+    for depth in [0, 2] {
+        let engine =
+            start_ranks_with(Layout::Tp(2), depth, Tiers::DeviceOnly, health_setup()).await;
+        let stream = engine
+            .client
+            .generate(request("overlapping-business", 32, budget(30)))
+            .await
+            .unwrap();
+        let (healthy, chunks) = tokio::join!(check_health(&engine), collect(stream));
+        assert_eq!(healthy, [true]);
+        assert_eq!(tokens(&chunks), (1000..1030).collect::<Vec<_>>());
+        engine.settle().await;
+        let admission = admission_on_every_rank(&engine).await;
+        for (rank, capacity) in admission.into_iter().enumerate() {
+            assert_eq!(
+                capacity.free_slots, capacity.total_slots,
+                "depth {depth}, rank {rank}"
+            );
+            assert_eq!(
+                engine.released_on(rank),
+                [("overlapping-business".to_owned(), 30 + depth as i32)]
+            );
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn forward_health_stalled_rank_times_out_and_keeps_probe_until_retirement() {
+    for layout in [Layout::Single, Layout::Tp(2), Layout::Pp(2)] {
+        let stalled_rank = layout.sizes().0 - 1;
+        let engine = start_ranks_with(
+            layout,
+            2,
+            Tiers::DeviceOnly,
+            Setup {
+                health_timeout: Some(Duration::from_millis(180)),
+                held_forward_rank: Some(stalled_rank),
+                ..Setup::default()
+            },
+        )
+        .await;
+        let began = Instant::now();
+        assert_eq!(check_health(&engine).await, [false], "{layout:?}");
+        assert!(began.elapsed() < Duration::from_secs(2), "{layout:?}");
+        assert!(
+            !engine.ranks[stalled_rank].plans.lock().unwrap().is_empty(),
+            "{layout:?}"
+        );
+        assert!(engine.released_on(stalled_rank).is_empty(), "{layout:?}");
+        // The existing timed-out GPU work still owns this check's slot.
+        let began = Instant::now();
+        assert_eq!(check_health(&engine).await, [false], "{layout:?}");
+        assert!(began.elapsed() < Duration::from_millis(120), "{layout:?}");
+        engine.ranks[stalled_rank]
+            .forward_gate
+            .as_ref()
+            .unwrap()
+            .open();
+        tokio::time::timeout(Duration::from_secs(3), async {
+            while engine
+                .ranks
+                .iter()
+                .any(|rank| rank.released.lock().unwrap().is_empty())
+            {
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+        })
+        .await
+        .expect("late completion must still retire the old probe");
+        // GetAdmission crosses a normal round after local release/fence work.
+        let capacity = admission_on_every_rank(&engine).await;
+        for rank in capacity {
+            assert_eq!(rank.free_slots, rank.total_slots, "{layout:?}");
+        }
+        assert_eq!(check_health(&engine).await, [true], "{layout:?}");
+        engine.settle().await;
+        assert_eq!(engine.released().len(), 2, "{layout:?}");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_hundred_health_callers_share_one_decode_and_replica_retirement() {
+    for hold_until_timeout in [false, true] {
+        let budget = Duration::from_secs(2);
+        let engine = start_ranks_with(
+            Layout::Tp(2),
+            0,
+            Tiers::DeviceOnly,
+            Setup {
+                health_timeout: Some(budget),
+                held_replay_retirement_rank: Some(1),
+                pd: Some(Pd {
+                    role: Role::Decode,
+                    wire: Arc::default(),
+                }),
+                ..Setup::default()
+            },
+        )
+        .await;
+        // Socket registration can finish before the rank enters Serving.
+        // Cross one normal control round before measuring a shared probe.
+        admission_on_every_rank(&engine).await;
+        for (rank, member) in engine.ranks.iter().enumerate() {
+            let snapshot = member.health.as_ref().unwrap().snapshot();
+            assert_eq!(
+                snapshot.lifecycle,
+                HealthLifecycle::Serving,
+                "rank {rank} must enter Serving before the probe budget starts: {snapshot:?}"
+            );
+        }
+        // Use the native entry each transport RPC awaits. The typed test
+        // client's control() serializes operations with the same reply tag.
+        let health = engine.ranks[0].health.as_ref().unwrap();
+        let started = tokio::time::Instant::now();
+        let mut callers = Vec::with_capacity(100);
+        for index in 0..100 {
+            if index == 50 && hold_until_timeout {
+                tokio::time::sleep_until(started + budget / 2).await;
+            }
+            let mut caller = Box::pin(health.check_forward());
+            // Poll each caller through registration before registering the
+            // next. The closed follower fence keeps all 100 checks in flight.
+            tokio::select! {
+                biased;
+                result = &mut caller => {
+                    let snapshot = health.snapshot();
+                    panic!("caller {index} bypassed the held fence: {result}; hold_until_timeout={hold_until_timeout}; lifecycle={:?}; loop_age={:?}; snapshot={snapshot:?}",
+                        snapshot.lifecycle, Instant::now().saturating_duration_since(snapshot.last_loop_progress));
+                },
+                () = std::future::ready(()) => {}
+            }
+            callers.push(caller);
+        }
+        // Include the creator among the callers that stop waiting.
+        drop(callers.drain(..25));
+        tokio::time::timeout_at(started + budget, async {
+            while engine.released_on(1).is_empty() {
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+        })
+        .await
+        .expect("the probe must reach its held FIFO release");
+        let fence = engine.ranks[1].replay_retirement_gate.as_ref().unwrap();
+        if !hold_until_timeout {
+            fence.open();
+        }
+        // This bound falls between the original deadline and the deadline
+        // a late caller would have received if joining renewed the budget.
+        tokio::time::timeout_at(started + budget + budget / 4, async {
+            for caller in callers {
+                assert_eq!(caller.await, !hold_until_timeout);
+            }
+        })
+        .await
+        .expect("late callers or cancellation renewed the deadline");
+        if hold_until_timeout {
+            assert!(tokio::time::Instant::now() >= started + budget);
+            assert_eq!(check_health(&engine).await, [false]);
+        }
+        engine.settle().await;
+        let original = engine.released_on(0);
+        assert_eq!(original.len(), 1);
+        let rid = &original[0].0;
+        for (rank, member) in engine.ranks.iter().enumerate() {
+            assert_eq!(engine.released_on(rank), original, "rank {rank}");
+            let plans = member.plans.lock().unwrap();
+            let rows: Vec<_> = plans.iter().flat_map(|(_, rids, _)| rids).collect();
+            assert_eq!(rows, [rid], "rank {rank} must execute exactly one D row");
+        }
+        if hold_until_timeout {
+            fence.open();
+            tokio::time::timeout(Duration::from_secs(4), async {
+                while check_health(&engine).await != [true] {
+                    tokio::time::sleep(Duration::from_millis(1)).await;
+                }
+            })
+            .await
+            .expect("a new check can succeed after the timed-out probe retires");
+            engine.settle().await;
+            for rank in 0..engine.ranks.len() {
+                assert_eq!(engine.released_on(rank).len(), 2);
+            }
+        }
+        for capacity in admission_on_every_rank(&engine).await {
+            assert_eq!(capacity.free_slots, capacity.total_slots);
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn forward_health_fused_probe_ignores_stop_tokens() {
+    let engine = start_ranks_with(
+        Layout::Single,
+        0,
+        Tiers::DeviceOnly,
+        Setup {
+            eos_token_ids: vec![1000],
+            ..health_setup()
+        },
+    )
+    .await;
+    assert_eq!(check_health(&engine).await, [true]);
+    assert_eq!(engine.released()[0].1, 2);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn forward_health_data_parallel_business_cannot_mask_a_stalled_replica() {
+    let engine = start_ranks_with(
+        Layout::Dp(2),
+        2,
+        Tiers::DeviceOnly,
+        Setup {
+            health_timeout: Some(Duration::from_millis(180)),
+            held_forward_rank: Some(1),
+            ..Setup::default()
+        },
+    )
+    .await;
+    let mut business = request("healthy-replica-business", 16, budget(2));
+    business.data_parallel_rank = Some(0);
+    assert_eq!(tokens(&run(&engine.client, business).await), [1000, 1001]);
+    tokio::time::timeout(Duration::from_secs(3), async {
+        while engine.ranks[0]
+            .health
+            .as_ref()
+            .unwrap()
+            .snapshot()
+            .last_business_success
+            .is_none()
+        {
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+    })
+    .await
+    .expect("the healthy replica must publish its own business completion");
+    assert!(engine.ranks[1]
+        .health
+        .as_ref()
+        .unwrap()
+        .snapshot()
+        .last_business_success
+        .is_none());
+    let mut ready = check_health(&engine).await;
+    ready.sort_unstable();
+    assert_eq!(ready, [false, true]);
+    assert!(engine.released_on(1).is_empty());
+    engine.ranks[1].forward_gate.as_ref().unwrap().open();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn forward_health_expired_admission_never_dispatches_the_old_probe() {
+    for (layout, held_rank) in [(Layout::Single, 0), (Layout::Tp(2), 0), (Layout::Tp(2), 1)] {
+        let engine = start_ranks_with(
+            layout,
+            2,
+            Tiers::DeviceOnly,
+            Setup {
+                health_timeout: Some(Duration::from_millis(180)),
+                held_probe_admission_rank: Some(held_rank),
+                ..Setup::default()
+            },
+        )
+        .await;
+        assert_eq!(check_health(&engine).await, [false], "{layout:?}");
+        assert!(
+            engine.ranks[held_rank]
+                .probe_admission_reached
+                .load(Ordering::Acquire),
+            "{layout:?}"
+        );
+        engine.ranks[held_rank]
+            .probe_admission_gate
+            .as_ref()
+            .unwrap()
+            .open();
+        tokio::time::timeout(Duration::from_secs(3), async {
+            while engine.released_on(0).is_empty() {
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+        })
+        .await
+        .expect("expired preparation must retire its registered device state");
+        let old_rid = engine.released_on(0)[0].0.clone();
+        let capacity = admission_on_every_rank(&engine).await;
+        for (rank, member) in engine.ranks.iter().enumerate() {
+            assert!(
+                member
+                    .plans
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .all(|(_, rids, _)| !rids.contains(&old_rid)),
+                "{layout:?}, rank {rank}"
+            );
+            assert_eq!(
+                capacity[rank].free_slots, capacity[rank].total_slots,
+                "{layout:?}, rank {rank}"
+            );
+        }
+        tokio::time::timeout(Duration::from_secs(3), async {
+            while check_health(&engine).await != [true] {
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+        })
+        .await
+        .expect("a new check must execute after expired preparation retired");
+        engine.settle().await;
+        assert_eq!(engine.released().len(), 2, "{layout:?}");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn forward_health_expired_probe_propagates_expert_recording_failure() {
+    struct FirstCheckFrontend {
+        inner: ScriptedFrontend,
+        first_check: Option<(Arc<Health>, tokio::runtime::Handle)>,
+    }
+
+    impl Frontend for FirstCheckFrontend {
+        fn receive(&mut self, wait: Option<Duration>) -> Vec<EngineRequest> {
+            if let Some((health, runtime)) = self.first_check.take() {
+                // run_rank entered Serving before the first receive. Poll the
+                // native entry once so this exact round owns its probe, then
+                // cancel only the caller, leaving the original timer alive.
+                runtime.block_on(async {
+                    let check = health.check_forward();
+                    tokio::pin!(check);
+                    tokio::select! {
+                        biased;
+                        result = &mut check => panic!("idle check bypassed its probe: {result}"),
+                        () = std::future::ready(()) => {}
+                    }
+                });
+            }
+            self.inner.receive(wait)
+        }
+
+        fn closed(&self) -> bool {
+            self.inner.closed()
+        }
+
+        fn send(&mut self, outputs: Vec<StreamedOutput>, load: Load) {
+            self.inner.send(outputs, load);
+        }
+
+        fn reply(&mut self, output: ControlOutput) {
+            self.inner.reply(output);
+        }
+    }
+
+    fn windowed(size: usize, rank: usize) -> EplbConfig {
+        EplbConfig {
+            window_size: 1,
+            rebalance_num_iterations: 100,
+            ..eplb_config(size, rank)
+        }
+    }
+
+    let timeout = Duration::from_millis(250);
+    let health: Vec<_> = (0..2)
+        .map(|_| Arc::new(Health::new(timeout, Instant::now())))
+        .collect();
+    let setup = Setup {
+        health: health.clone(),
+        eplb: Some(windowed),
+        held_probe_admission_rank: Some(0),
+        ..Setup::default()
+    };
+    let layout = Layout::Dp(2);
+    let (listeners, addresses) = mesh_listeners(2);
+    let runtime = tokio::runtime::Handle::current();
+    let mut admission_gate = None;
+    let mut observations = Vec::new();
+    let threads: Vec<_> = listeners
+        .into_iter()
+        .enumerate()
+        .map(|(rank, mesh_listener)| {
+            let mut device = fake_device(layout, rank, &setup);
+            // Both ranks fail at the same real recording edge. The peer exits
+            // too, so the old swallowed-error path cannot hang in its next DP
+            // collective and masquerade as the expected data-plane failure.
+            device.fail_expert_recording = true;
+            if rank == 0 {
+                admission_gate = device.probe_admission_gate.clone();
+            }
+            observations.push((device.plans.clone(), device.idle_forwards.clone()));
+            let mut script = vec![Vec::new(); 4];
+            if rank == 1 {
+                script[0].push(EngineRequest::Add(Box::new(request(
+                    "peer-business-during-probe-cancel",
+                    8,
+                    budget(3),
+                ))));
+            }
+            let frontend = FirstCheckFrontend {
+                inner: ScriptedFrontend {
+                    input: None,
+                    script: script.into(),
+                    react: no_reaction,
+                    reacted: Vec::new(),
+                    replies: Arc::default(),
+                    finished: Arc::default(),
+                    outputs: Arc::default(),
+                },
+                first_check: (rank == 0).then(|| (health[0].clone(), runtime.clone())),
+            };
+            let spec = RankSpec {
+                rank,
+                layout,
+                tiers: Tiers::DeviceOnly,
+                config: loop_config(0, false, &setup),
+                setup: setup.clone(),
+                mesh_listener,
+                addresses: addresses.clone(),
+                scheduler_observer: None,
+                kv_events_progress: None,
+            };
+            thread::spawn(move || {
+                let outcome = run_rank(spec, device, None, || frontend, &AtomicBool::new(false));
+                let recording_error = matches!(
+                    &outcome,
+                    Err(LoopError::DataPlane(DataPlaneError(message)))
+                        if message == "injected expert recording failure"
+                );
+                (outcome.map_err(|error| error.to_string()), recording_error)
+            })
+        })
+        .collect();
+    let admission_gate = admission_gate.unwrap();
+    let reached = tokio::time::timeout(Duration::from_secs(3), async {
+        while !admission_gate.entered.load(Ordering::Acquire) {
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+    })
+    .await;
+    if reached.is_ok() {
+        tokio::time::sleep(timeout + Duration::from_millis(30)).await;
+    }
+    admission_gate.open();
+    reached.expect("the first round must admit the probe before its deadline");
+    let outcomes = tokio::time::timeout(
+        Duration::from_secs(30),
+        tokio::task::spawn_blocking(move || {
+            threads
+                .into_iter()
+                .map(|thread| thread.join().unwrap())
+                .collect::<Vec<_>>()
+        }),
+    )
+    .await
+    .expect("both ranks must exit after the recording failure")
+    .unwrap();
+    assert!(
+        outcomes[0].1,
+        "probe cancellation lost its data-plane error: {:?}",
+        outcomes[0].0
+    );
+    assert_eq!(health[0].snapshot().lifecycle, HealthLifecycle::Fatal);
+    assert_eq!(*observations[0].1.lock().unwrap(), 1);
+    assert!(observations[0]
+        .0
+        .lock()
+        .unwrap()
+        .iter()
+        .all(|(_, rids, _)| rids.is_empty()));
+    assert!(observations[1]
+        .0
+        .lock()
+        .unwrap()
+        .iter()
+        .any(|(_, rids, _)| rids
+            .iter()
+            .any(|rid| rid == "peer-business-during-probe-cancel")));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn forward_health_prefill_probe_recomputes_its_full_query_geometry() {
+    let engine = start_ranks_with(
+        Layout::Tp(2),
+        2,
+        Tiers::DeviceOnly,
+        Setup {
+            probe_prefill_tokens: Some(32),
+            max_scheduled_tokens: Some(32),
+            pd: Some(Pd {
+                role: Role::Prefill,
+                wire: Arc::default(),
+            }),
+            ..health_setup()
+        },
+    )
+    .await;
+    // Identical token IDs deliberately leave a reusable cached prefix after
+    // the first probe; readiness must compute its own full query span again.
+    for expected in 1..=2 {
+        assert_eq!(check_health(&engine).await, [true]);
+        assert_eq!(engine.released().len(), expected);
+    }
+    engine.settle().await;
+    for member in &engine.ranks {
+        let lengths: Vec<i32> = member
+            .prefill_lengths
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|(_, len)| *len)
+            .collect();
+        assert_eq!(lengths, [32, 32]);
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn forward_health_prefill_probe_refuses_a_chunk_below_its_query_geometry() {
+    let engine = start_ranks_with(
+        Layout::Tp(2),
+        2,
+        Tiers::DeviceOnly,
+        Setup {
+            probe_prefill_tokens: Some(32),
+            max_scheduled_tokens: Some(16),
+            pd: Some(Pd {
+                role: Role::Prefill,
+                wire: Arc::default(),
+            }),
+            ..health_setup()
+        },
+    )
+    .await;
+    assert_eq!(check_health(&engine).await, [false]);
+    engine.settle().await;
+    let capacity = admission_on_every_rank(&engine).await;
+    for (rank, member) in engine.ranks.iter().enumerate() {
+        assert_eq!(capacity[rank].free_slots, capacity[rank].total_slots);
+        assert!(member
+            .prefill_lengths
+            .lock()
+            .unwrap()
+            .iter()
+            .all(|(_, len)| *len < 32));
+        assert!(member
+            .health
+            .as_ref()
+            .unwrap()
+            .snapshot()
+            .last_business_success
+            .is_none());
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn forward_health_private_request_id_stays_reserved_until_replica_retirement() {
+    for (layout, held_rank) in [(Layout::Single, 0), (Layout::Tp(2), 1)] {
+        let engine = start_ranks_with(
+            layout,
+            2,
+            Tiers::DeviceOnly,
+            Setup {
+                health_timeout: Some(Duration::from_millis(180)),
+                held_replay_retirement_rank: Some(held_rank),
+                ..Setup::default()
+            },
+        )
+        .await;
+        let pending_check = check_health(&engine);
+        tokio::pin!(pending_check);
+        tokio::select! {
+            result = &mut pending_check => panic!("probe answered before its held retirement: {result:?}"),
+            () = async {
+                tokio::time::timeout(Duration::from_secs(2), async {
+                    while engine.released_on(0).is_empty() {
+                        tokio::time::sleep(Duration::from_millis(1)).await;
+                    }
+                }).await.expect("probe must reach its device release");
+            } => {}
+        }
+        let private_rid = engine.released_on(0)[0].0.clone();
+        let collision = tokio::time::timeout(
+            Duration::from_secs(2),
+            run(&engine.client, request(&private_rid, 3, budget(2))),
+        )
+        .await
+        .expect("a private ID collision must answer with a refusal");
+        assert!(tokens(&collision).is_empty());
+        let last = collision
+            .last()
+            .expect("the private ID collision must answer");
+        assert_eq!(last.finish_reason.as_deref(), Some("abort"));
+        let details = &last.finish_details.as_ref().unwrap().0;
+        assert!(details
+            .iter()
+            .any(|(key, value)| key == "status_code" && value == &Value::from(409i64)));
+        assert_eq!(
+            engine.released().len(),
+            1,
+            "collision must not create a new device admission"
+        );
+        assert_eq!(pending_check.await, [false]);
+        engine.ranks[held_rank]
+            .replay_retirement_gate
+            .as_ref()
+            .unwrap()
+            .open();
+        tokio::time::timeout(Duration::from_secs(3), async {
+            while check_health(&engine).await != [true] {
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+        })
+        .await
+        .expect("old probe must retire before a new check succeeds");
+        let after = run(&engine.client, request(&private_rid, 3, budget(2))).await;
+        assert_eq!(tokens(&after), [1000, 1001]);
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn forward_health_queue_drain_requires_a_new_probe_before_recovery() {
+    let timeout = Duration::from_millis(300);
+    let health = Arc::new(Health::new(timeout, Instant::now()));
+    let engine = start_ranks_with(
+        Layout::Single,
+        0,
+        Tiers::L3,
+        Setup {
+            health: vec![health.clone()],
+            l3_held_queries: true,
+            held_probe_admission_rank: Some(0),
+            ..Default::default()
+        },
+    )
+    .await;
+    let business = engine
+        .client
+        .generate(request("drained-after-timeout", 65, budget(1)))
+        .await
+        .unwrap();
+    tokio::time::timeout(Duration::from_secs(3), async {
+        while engine.storage_queries() == 0 {
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+    })
+    .await
+    .expect("business must be queued on the held storage query");
+    tokio::time::sleep(timeout + Duration::from_millis(20)).await;
+    assert_eq!(check_health(&engine).await, [false]);
+    assert!(engine.client.abort("drained-after-timeout").await.unwrap());
+    drop(business);
+    tokio::time::timeout(Duration::from_secs(3), async {
+        while engine.released().is_empty() || health.snapshot().no_progress_since.is_some() {
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+    })
+    .await
+    .expect("the aborted business request must actually drain without computation");
+    assert_eq!(engine.released(), [("drained-after-timeout".to_owned(), 0)]);
+    assert!(health.snapshot().last_business_success.is_none());
+    assert!(
+        !health.check(Instant::now()),
+        "queue drain and a fresh heartbeat are not recovery"
+    );
+    let pending = check_health(&engine);
+    tokio::pin!(pending);
+    tokio::select! {
+        result = &mut pending => panic!("queue drain bypassed the recovery probe: {result:?}"),
+        () = async {
+            tokio::time::timeout(Duration::from_secs(2), async {
+                while !engine.ranks[0].probe_admission_reached.load(Ordering::Acquire) {
+                    tokio::time::sleep(Duration::from_millis(1)).await;
+                }
+            }).await.expect("recovery must admit a real probe");
+        } => {}
+    }
+    engine.ranks[0].storage_gate.open();
+    engine.ranks[0]
+        .probe_admission_gate
+        .as_ref()
+        .unwrap()
+        .open();
+    assert_eq!(pending.await, [true]);
+    engine.settle().await;
+    let released = engine.released();
+    assert_eq!(released.len(), 2);
+    assert!(released
+        .iter()
+        .any(|(rid, tokens)| rid != "drained-after-timeout" && *tokens == 2));
+    assert!(
+        health.snapshot().last_business_success.is_none(),
+        "recovery probe is not business evidence"
+    );
+    for capacity in admission_on_every_rank(&engine).await {
+        assert_eq!(capacity.free_slots, capacity.total_slots);
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn forward_health_delayed_business_publication_is_not_recovery() {
+    let timeout = Duration::from_millis(300);
+    let health = Arc::new(Health::new(timeout, Instant::now()));
+    let release = Gate::closed();
+    let engine = start_ranks_with(
+        Layout::Single,
+        0,
+        Tiers::DeviceOnly,
+        Setup {
+            health: vec![health.clone()],
+            release_gate: Some(release.clone()),
+            held_probe_admission_rank: Some(0),
+            ..Default::default()
+        },
+    )
+    .await;
+    let business = engine
+        .client
+        .generate(request("computed-before-release-stall", 4, budget(1)))
+        .await
+        .unwrap();
+    tokio::time::timeout(Duration::from_secs(3), async {
+        while !release.entered.load(Ordering::Acquire) {
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+    })
+    .await
+    .expect("valid business commit must reach the held release");
+    let completed_before_release = Instant::now();
+    assert!(
+        health.snapshot().last_business_success.is_none(),
+        "the round has not published its commit yet"
+    );
+    tokio::time::sleep(timeout + Duration::from_millis(20)).await;
+    assert_eq!(check_health(&engine).await, [false]);
+    release.open();
+    assert_eq!(tokens(&collect(business).await), [1000]);
+    admission_on_every_rank(&engine).await;
+    let published = health
+        .snapshot()
+        .last_business_success
+        .expect("the valid business commit must be recorded");
+    assert!(
+        published <= completed_before_release,
+        "business evidence must retain commit time, not late publication time"
+    );
+    assert!(
+        !health.check(Instant::now()),
+        "a pre-fault commit cannot prove recovery when finally published"
+    );
+
+    let recovery = check_health(&engine);
+    tokio::pin!(recovery);
+    tokio::select! {
+        result = &mut recovery => panic!("late publication bypassed the new recovery forward: {result:?}"),
+        () = async {
+            tokio::time::timeout(Duration::from_secs(2), async {
+                while !engine.ranks[0].probe_admission_reached.load(Ordering::Acquire) {
+                    tokio::time::sleep(Duration::from_millis(1)).await;
+                }
+            }).await.expect("idle recovery must reach real probe admission");
+        } => {}
+    }
+    engine.ranks[0]
+        .probe_admission_gate
+        .as_ref()
+        .unwrap()
+        .open();
+    assert_eq!(recovery.await, [true]);
+    engine.settle().await;
+    assert_eq!(health.snapshot().last_business_success, Some(published));
+    let released = engine.released();
+    assert_eq!(released.len(), 2);
+    assert!(released
+        .iter()
+        .any(|(rid, count)| rid == "computed-before-release-stall" && *count == 1));
+    assert!(released
+        .iter()
+        .any(|(rid, count)| rid != "computed-before-release-stall" && *count == 2));
+    for capacity in admission_on_every_rank(&engine).await {
+        assert_eq!(capacity.free_slots, capacity.total_slots);
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn forward_health_completed_result_delivery_delay_is_not_new_business_progress() {
+    let timeout = Duration::from_millis(300);
+    let health = Arc::new(Health::new(timeout, Instant::now()));
+    let delivery = Gate::closed();
+    let engine = start_ranks_with(
+        Layout::Single,
+        0,
+        Tiers::DeviceOnly,
+        Setup {
+            health: vec![health.clone()],
+            completion_return_gate: Some(delivery.clone()),
+            held_forward_rank: Some(0),
+            held_probe_admission_rank: Some(0),
+            ..Default::default()
+        },
+    )
+    .await;
+    let _release_delivery = ReleaseStoreGate(delivery.clone());
+    let forward = engine.ranks[0].forward_gate.as_ref().unwrap().clone();
+    forward.open();
+    let business = engine
+        .client
+        .generate(request("computed-before-result-delivery", 4, budget(1)))
+        .await
+        .unwrap();
+    tokio::time::timeout(Duration::from_secs(3), async {
+        while !delivery.entered.load(Ordering::Acquire) {
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+    })
+    .await
+    .expect("the device must complete before result delivery is held");
+    let computed_before_delivery = Instant::now();
+    assert!(health.snapshot().last_business_success.is_none());
+    tokio::time::sleep(timeout + Duration::from_millis(20)).await;
+    assert_eq!(check_health(&engine).await, [false]);
+
+    // Only the old result may advance; any new recovery computation waits.
+    *forward.open.lock().unwrap() = false;
+    forward.entered.store(false, Ordering::Release);
+    delivery.open();
+    assert_eq!(tokens(&collect(business).await), [1000]);
+    admission_on_every_rank(&engine).await;
+    let published = health
+        .snapshot()
+        .last_business_success
+        .expect("the delayed business result must retain its compute evidence");
+    assert!(
+        published <= computed_before_delivery,
+        "result delivery must preserve the actual device completion time"
+    );
+    assert!(
+        !health.check(Instant::now()),
+        "the old computation cannot clear a fault observed during delivery"
+    );
+    let recovery = check_health(&engine);
+    tokio::pin!(recovery);
+    tokio::select! {
+        result = &mut recovery => panic!("old result bypassed a new recovery probe: {result:?}"),
+        () = async {
+            tokio::time::timeout(Duration::from_secs(2), async {
+                while !engine.ranks[0].probe_admission_reached.load(Ordering::Acquire) {
+                    tokio::time::sleep(Duration::from_millis(1)).await;
+                }
+            }).await.expect("recovery must reach a new local probe admission");
+        } => {}
+    }
+    engine.ranks[0]
+        .probe_admission_gate
+        .as_ref()
+        .unwrap()
+        .open();
+    tokio::select! {
+        result = &mut recovery => panic!("recovery answered before new computation: {result:?}"),
+        () = async {
+            tokio::time::timeout(Duration::from_secs(2), async {
+                while !forward.entered.load(Ordering::Acquire) {
+                    tokio::time::sleep(Duration::from_millis(1)).await;
+                }
+            }).await.expect("the new probe must reach ordinary local execution");
+        } => {}
+    }
+    assert_eq!(health.snapshot().last_business_success, Some(published));
+    forward.open();
+    assert_eq!(recovery.await, [true]);
+    admission_on_every_rank(&engine).await;
+    assert_eq!(health.snapshot().last_business_success, Some(published));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn forward_health_scheduler_relock_delay_is_not_new_business_progress() {
+    let timeout = Duration::from_millis(300);
+    let health = Arc::new(Health::new(timeout, Instant::now()));
+    let completion = Gate::closed();
+    let engine = start_ranks_with(
+        Layout::Single,
+        0,
+        Tiers::DeviceOnly,
+        Setup {
+            health: vec![health.clone()],
+            completion_gate: Some(completion.clone()),
+            ..Default::default()
+        },
+    )
+    .await;
+    let business = engine
+        .client
+        .generate(request("computed-before-scheduler-relock", 4, budget(1)))
+        .await
+        .unwrap();
+    let entered = tokio::time::timeout(Duration::from_secs(3), async {
+        while !completion.entered.load(Ordering::Acquire) {
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+    })
+    .await;
+    if entered.is_err() {
+        completion.open();
+    }
+    entered.expect("business must enter completion with the scheduler unlocked");
+
+    let scheduler = engine.ranks[0].scheduler.lock().unwrap().clone().unwrap();
+    let (locked_tx, locked_rx) = tokio::sync::oneshot::channel();
+    let (unlock_tx, unlock_rx) = std::sync::mpsc::channel::<()>();
+    let holder = thread::spawn(move || {
+        let _scheduler = scheduler.lock();
+        let _ = locked_tx.send(());
+        // A dropped sender also releases the lock if a test assertion fails.
+        let _ = unlock_rx.recv();
+    });
+    let locked = tokio::time::timeout(Duration::from_secs(3), locked_rx).await;
+    if !matches!(locked, Ok(Ok(()))) {
+        completion.open();
+    }
+    locked
+        .expect("the concurrent scheduler holder must acquire its lock")
+        .expect("the concurrent scheduler holder must remain alive");
+    completion.open();
+    tokio::time::timeout(Duration::from_secs(3), async {
+        while *engine.ranks[0].commits.lock().unwrap() == 0 {
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+    })
+    .await
+    .expect("the data plane must finish while the scheduler lock remains held");
+    assert!(health.snapshot().last_business_success.is_none());
+    tokio::time::sleep(timeout + Duration::from_millis(20)).await;
+    assert_eq!(check_health(&engine).await, [false]);
+    let fault_observed_before_relock = Instant::now();
+
+    unlock_tx.send(()).unwrap();
+    holder.join().unwrap();
+    assert_eq!(tokens(&collect(business).await), [1000]);
+    admission_on_every_rank(&engine).await;
+    let published = health
+        .snapshot()
+        .last_business_success
+        .expect("the valid business commit must be recorded");
+    assert!(
+        published <= fault_observed_before_relock,
+        "scheduler lock reacquisition must preserve the earlier completion time"
+    );
+    assert!(
+        !health.check(Instant::now()),
+        "a pre-fault completion cannot recover health after scheduler lock delay"
+    );
+    assert_eq!(
+        engine.released(),
+        [("computed-before-scheduler-relock".to_owned(), 1)]
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn idle_health_on_each_role_executes_a_local_forward() {
+    for role in [Role::Plain, Role::Prefill, Role::Decode] {
+        let health = Arc::new(Health::new(Duration::from_secs(5), Instant::now()));
+        let setup = Setup {
+            health: vec![health.clone()],
+            pd: (role != Role::Plain).then(|| Pd {
+                role,
+                wire: Default::default(),
+            }),
+            ..Default::default()
+        };
+        let engine = start_ranks_with(Layout::Single, 1, Tiers::DeviceOnly, setup).await;
+        admission_on_every_rank(&engine).await;
+        assert_eq!(check_health(&engine).await, [true]);
+        assert!(health.snapshot().last_business_success.is_none());
+        assert!(
+            !engine.ranks[0].plans.lock().unwrap().is_empty(),
+            "idle health must prove local {role:?} computation"
+        );
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn idle_frontend_wakes_before_a_short_health_deadline() {
+    let health = Arc::new(Health::new(Duration::from_millis(4), Instant::now()));
+    let engine = start_ranks_with(
+        Layout::Single,
+        1,
+        Tiers::DeviceOnly,
+        Setup {
+            health: vec![health],
+            ..Default::default()
+        },
+    )
+    .await;
+    admission_on_every_rank(&engine).await;
+    let waits = engine.ranks[0].frontend_waits.lock().unwrap();
+    assert!(waits
+        .iter()
+        .flatten()
+        .any(|wait| *wait == Duration::from_millis(2)));
+    assert!(waits
+        .iter()
+        .flatten()
+        .all(|wait| *wait <= Duration::from_millis(2)));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn remote_transfer_waits_do_not_require_a_local_business_commit() {
+    for role in [Role::Prefill, Role::Decode] {
+        let timeout = Duration::from_millis(100);
+        let health = Arc::new(Health::new(timeout, Instant::now()));
+        let wire = Arc::new(Mutex::new(Wire {
+            prefill_ranks: 1,
+            ..Default::default()
+        }));
+        let engine = start_ranks_with(
+            Layout::Single,
+            1,
+            Tiers::DeviceOnly,
+            Setup {
+                health: vec![health.clone()],
+                pd: Some(Pd {
+                    role,
+                    wire: wire.clone(),
+                }),
+                deferred_allocation: role == Role::Prefill,
+                ..Default::default()
+            },
+        )
+        .await;
+        let stream = engine
+            .client
+            .generate(disaggregated("waiting-for-peer", 1, 6, 4))
+            .await
+            .unwrap();
+        tokio::time::timeout(Duration::from_secs(3), async {
+            loop {
+                let waiting = match role {
+                    Role::Prefill => health.snapshot().last_business_success.is_some(),
+                    Role::Decode => wire
+                        .lock()
+                        .unwrap()
+                        .rooms
+                        .get(&1)
+                        .is_some_and(|room| room.preallocated.is_some()),
+                    Role::Plain => unreachable!(),
+                };
+                if waiting {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+        })
+        .await
+        .unwrap();
+        tokio::time::sleep(timeout).await;
+        admission_on_every_rank(&engine).await;
+        assert!(health.snapshot().no_progress_since.is_none());
+        let before = health.snapshot().last_business_success;
+        let plans = engine.ranks[0].plans.lock().unwrap().len();
+        assert_eq!(check_health(&engine).await, [true]);
+        assert!(
+            engine.ranks[0].plans.lock().unwrap().len() > plans,
+            "remote-only wait must still permit a local probe"
+        );
+        assert_eq!(health.snapshot().last_business_success, before);
+        assert_eq!(
+            wire.lock().unwrap().rooms.len(),
+            1,
+            "local health must not create another PD room"
+        );
+        drop(stream);
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn grammar_compilation_wait_permits_real_health_probes_in_each_role() {
+    for role in [Role::Plain, Role::Prefill, Role::Decode] {
+        let timeout = Duration::from_millis(300);
+        let health = Arc::new(Health::new(timeout, Instant::now()));
+        let compiling = Gate::closed();
+        let compiler = Arc::new(HeldGrammarCompiler::new(compiling.clone()));
+        let wire = Arc::new(Mutex::new(Wire {
+            prefill_ranks: 1,
+            ..Default::default()
+        }));
+        let engine = start_ranks_with(
+            Layout::Single,
+            1,
+            Tiers::DeviceOnly,
+            Setup {
+                grammar: true,
+                grammar_compiler: Some(compiler),
+                health: vec![health.clone()],
+                pd: (role != Role::Plain).then(|| Pd {
+                    role,
+                    wire: wire.clone(),
+                }),
+                deferred_allocation: role == Role::Prefill,
+                ..Default::default()
+            },
+        )
+        .await;
+        let _release_compiler = ReleaseStoreGate(compiling.clone());
+        let mut constrained = if role == Role::Plain {
+            request("still-compiling", 4, budget(6))
+        } else {
+            disaggregated("still-compiling", 1, 4, 6)
+        };
+        constrained.sampling_params.regex = Some("a(b|x)".to_owned());
+        let stream = engine.client.generate(constrained).await.unwrap();
+        tokio::time::timeout(Duration::from_secs(3), async {
+            while !compiling.entered.load(Ordering::Acquire) {
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+        })
+        .await
+        .expect("the business request must reach asynchronous compilation");
+        tokio::time::sleep(timeout + Duration::from_millis(20)).await;
+        admission_on_every_rank(&engine).await;
+        for _ in 0..2 {
+            let plans = engine.ranks[0].plans.lock().unwrap().len();
+            assert_eq!(check_health(&engine).await, [true], "{role:?}");
+            assert!(
+                engine.ranks[0].plans.lock().unwrap().len() > plans,
+                "{role:?}: compilation must permit a real local GPU probe"
+            );
+            assert!(!*compiling.open.lock().unwrap());
+            let snapshot = health.snapshot();
+            assert!(snapshot.no_progress_since.is_none(), "{role:?}");
+            assert!(snapshot.last_business_success.is_none(), "{role:?}");
+        }
+        assert!(engine
+            .released()
+            .iter()
+            .all(|(rid, _)| rid != "still-compiling"));
+        drop(stream);
+        compiling.open();
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_ready_grammar_starts_a_new_local_business_budget() {
+    let timeout = Duration::from_millis(300);
+    let health = Arc::new(Health::new(timeout, Instant::now()));
+    let compiling = Gate::closed();
+    let compiler = Arc::new(HeldGrammarCompiler::new(compiling.clone()));
+    let engine = start_ranks_with(
+        Layout::Single,
+        1,
+        Tiers::L3,
+        Setup {
+            grammar: true,
+            grammar_compiler: Some(compiler),
+            health: vec![health.clone()],
+            l3_held_queries: true,
+            ..Default::default()
+        },
+    )
+    .await;
+    let _release_compiler = ReleaseStoreGate(compiling.clone());
+    let mut constrained = request("ready-after-compilation", 65, budget(6));
+    constrained.sampling_params.regex = Some("a(b|x)".to_owned());
+    let stream = engine.client.generate(constrained).await.unwrap();
+    tokio::time::timeout(Duration::from_secs(3), async {
+        while !compiling.entered.load(Ordering::Acquire) {
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+    })
+    .await
+    .expect("the business request must reach asynchronous compilation");
+    tokio::time::sleep(timeout + Duration::from_millis(20)).await;
+    admission_on_every_rank(&engine).await;
+    assert_eq!(check_health(&engine).await, [true]);
+    assert!(health.snapshot().last_business_success.is_none());
+    let ready_at = Instant::now();
+    compiling.open();
+    tokio::time::timeout(Duration::from_secs(3), async {
+        while engine.storage_queries() == 0 {
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+    })
+    .await
+    .expect("the compiled request must reach ordinary local cache admission");
+    admission_on_every_rank(&engine).await;
+    let since = health.snapshot().no_progress_since.unwrap();
+    assert!(
+        since >= ready_at,
+        "compilation wait must not consume the local budget"
+    );
+    assert!(health.snapshot().last_business_success.is_none());
+    tokio::time::sleep(timeout + Duration::from_millis(20)).await;
+    assert_eq!(check_health(&engine).await, [false]);
+    engine.ranks[0].storage_gate.open();
+    assert_eq!(tokens(&collect(stream).await), [0, 1, 8]);
+    admission_on_every_rank(&engine).await;
+    assert!(health.snapshot().last_business_success.is_some());
+    assert_eq!(check_health(&engine).await, [true]);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn health_queries_finish_while_a_popped_forward_is_blocked() {
+    let timeout = Duration::from_millis(100);
+    let health = Arc::new(Health::new(timeout, Instant::now()));
+    let gate = Gate::closed();
+    let engine = start_ranks_with(
+        Layout::Single,
+        0,
+        Tiers::DeviceOnly,
+        Setup {
+            health: vec![health.clone()],
+            completion_gate: Some(gate.clone()),
+            ..Default::default()
+        },
+    )
+    .await;
+    let _release_on_panic = ReleaseStoreGate(gate.clone());
+    let stream = engine
+        .client
+        .generate(request("blocked", 4, budget(1)))
+        .await
+        .unwrap();
+    tokio::time::timeout(Duration::from_secs(3), async {
+        while !gate.entered.load(Ordering::Acquire) {
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+    })
+    .await
+    .unwrap();
+    assert!(health.snapshot().no_progress_since.is_some());
+    tokio::time::sleep(timeout).await;
+    assert_eq!(check_health(&engine).await, [false]);
+    // A result tagged before this lifecycle transition cannot renew
+    // the new generation, even though the same request still exists.
+    health.begin_maintenance();
+    health.mark_serving(Instant::now());
+    gate.open();
+    assert_eq!(tokens(&collect(stream).await), [1000]);
+    admission_on_every_rank(&engine).await;
+    assert!(health.snapshot().last_business_success.is_none());
+    assert_eq!(
+        tokens(&run(&engine.client, request("recovered", 3, budget(1))).await),
+        [1000]
+    );
+    admission_on_every_rank(&engine).await;
+    assert!(health.snapshot().last_business_success.is_some());
+    assert_eq!(check_health(&engine).await, [true]);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn queued_health_expires_despite_new_arrivals_and_live_rounds() {
+    let timeout = Duration::from_millis(100);
+    let health = Arc::new(Health::new(timeout, Instant::now()));
+    let engine = start_ranks_with(
+        Layout::Single,
+        1,
+        Tiers::L3,
+        Setup {
+            health: vec![health.clone()],
+            l3_held_queries: true,
+            ..Default::default()
+        },
+    )
+    .await;
+    let first = engine
+        .client
+        .generate(request("waiting", 65, budget(1)))
+        .await
+        .unwrap();
+    tokio::time::timeout(Duration::from_secs(3), async {
+        while engine.storage_queries() == 0 {
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+    })
+    .await
+    .unwrap();
+    let since = health.snapshot().no_progress_since.unwrap();
+    let second = engine
+        .client
+        .generate(request("also-waiting", 65, budget(1)))
+        .await
+        .unwrap();
+    admission_on_every_rank(&engine).await;
+    tokio::time::sleep(timeout).await;
+    admission_on_every_rank(&engine).await;
+    let snapshot = health.snapshot();
+    assert_eq!(snapshot.no_progress_since, Some(since));
+    assert!(snapshot.last_loop_progress >= since + timeout);
+    assert!(snapshot.last_business_success.is_none());
+    assert_eq!(check_health(&engine).await, [false]);
+    engine.ranks[0].storage_gate.open();
+    assert_eq!(tokens(&collect(first).await), [1000]);
+    assert_eq!(tokens(&collect(second).await), [1000]);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn health_management_noops_preserve_the_original_busy_deadline() {
+    let timeout = Duration::from_secs(1);
+    for layout in [Layout::Single, Layout::Tp(2)] {
+        for coordinated in [false, true] {
+            let engine = start_ranks_with(
+                layout,
+                1,
+                Tiers::L3,
+                Setup {
+                    health_timeout: Some(timeout),
+                    l3_held_queries: true,
+                    replica_memory_transitions: coordinated,
+                    discard_memory_rank: Some(layout.sizes().0 - 1),
+                    weight_load_refused: Some(|_| true),
+                    ..Default::default()
+                },
+            )
+            .await;
+            let business = engine
+                .client
+                .generate(request("held-during-management", 65, budget(1)))
+                .await
+                .unwrap();
+            tokio::time::timeout(Duration::from_secs(3), async {
+                while engine.storage_queries() == 0 {
+                    tokio::time::sleep(Duration::from_millis(1)).await;
+                }
+            })
+            .await
+            .expect("business must wait on the held storage query");
+            admission_on_every_rank(&engine).await;
+            let before: Vec<_> = engine
+                .ranks
+                .iter()
+                .map(|rank| rank.health.as_ref().unwrap().snapshot())
+                .collect();
+            let deadline = before
+                .iter()
+                .map(|snapshot| snapshot.no_progress_since.unwrap() + timeout)
+                .max()
+                .unwrap();
+            let mut cases = vec![
+                (
+                    "already resumed",
+                    resume(),
+                    ("ResumeSchedulerReqOutput", true),
+                ),
+                (
+                    "invalid pause",
+                    pause("invalid"),
+                    ("PauseSchedulerReqOutput", false),
+                ),
+                (
+                    "reload without an id",
+                    ControlRequest::ReloadForward(ReloadForwardReqInput {
+                        rid: None,
+                        http_worker_ipc: None,
+                        mode: "wait".to_owned(),
+                        modules: None,
+                        id: None,
+                        timeout_s: None,
+                    }),
+                    ("ReloadForwardReqOutput", false),
+                ),
+                (
+                    "empty release",
+                    memory_request(true, Some(&[]), None),
+                    ("ReleaseMemoryOccupationReqOutput", false),
+                ),
+                (
+                    "empty resume",
+                    memory_request(false, None, None),
+                    ("ResumeMemoryOccupationReqOutput", true),
+                ),
+                (
+                    "resume unreleased weights",
+                    memory_request(false, Some(&["weights"]), None),
+                    ("ResumeMemoryOccupationReqOutput", false),
+                ),
+                (
+                    "unknown memory region",
+                    memory_request(true, Some(&["invalid"]), None),
+                    ("ReleaseMemoryOccupationReqOutput", false),
+                ),
+                (
+                    "refused weight preflight",
+                    disk_load(),
+                    ("UpdateWeightFromDiskReqOutput", false),
+                ),
+            ];
+            if coordinated {
+                cases.push((
+                    "refused memory preflight",
+                    memory_request(true, Some(&["weights"]), None),
+                    ("ReleaseMemoryOccupationReqOutput", false),
+                ));
+            }
+            for expired in [false, true] {
+                if expired {
+                    tokio::time::sleep_until((deadline + Duration::from_millis(20)).into()).await;
+                    assert_eq!(check_health(&engine).await, [false]);
+                }
+                for (case, request, expected) in &cases {
+                    assert_eq!(
+                        control(&engine, request.clone()).await,
+                        [*expected],
+                        "{layout:?}, coordinated={coordinated}, {case}, expired={expired}"
+                    );
+                    admission_on_every_rank(&engine).await;
+                    for (rank, (member, original)) in engine.ranks.iter().zip(&before).enumerate() {
+                        let current = member.health.as_ref().unwrap().snapshot();
+                        assert_eq!(
+                            current.epoch, original.epoch,
+                            "{layout:?}, coordinated={coordinated}, {case}, expired={expired}, rank={rank}: no transition occurred"
+                        );
+                        assert_eq!(
+                            current.no_progress_since, original.no_progress_since,
+                            "{layout:?}, coordinated={coordinated}, {case}, expired={expired}, rank={rank}: management cannot renew busy work"
+                        );
+                        assert!(current.last_business_success.is_none());
+                        assert!(member.device_ops.lock().unwrap().is_empty());
+                    }
+                    if expired {
+                        assert_eq!(check_health(&engine).await, [false]);
+                    }
+                }
+            }
+            for rank in &engine.ranks {
+                rank.storage_gate.open();
+            }
+            assert_eq!(tokens(&collect(business).await), [1000]);
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn health_progress_belongs_to_the_dp_rank_that_served_the_request() {
+    let health: Vec<_> = (0..2)
+        .map(|_| Arc::new(Health::new(Duration::from_secs(5), Instant::now())))
+        .collect();
+    let engine = start_ranks_with(
+        Layout::Dp(2),
+        1,
+        Tiers::DeviceOnly,
+        Setup {
+            health: health.clone(),
+            ..Default::default()
+        },
+    )
+    .await;
+    let chunks = run(&engine.client, routed_prompt("local", &[3, 4], Some(0))).await;
+    assert!(!tokens(&chunks).is_empty());
+    admission_on_every_rank(&engine).await;
+    assert!(health[0].snapshot().last_business_success.is_some());
+    assert!(health[1].snapshot().last_business_success.is_none());
+    assert!(engine.idle_forwards(1) > 0);
+    control(&engine, pause("keep")).await;
+    assert_eq!(check_health(&engine).await, [false; 2]);
+    control(&engine, resume()).await;
+    admission_on_every_rank(&engine).await;
+    for h in &health {
+        let state = h.snapshot();
+        assert_eq!(state.lifecycle, HealthLifecycle::Serving);
+        assert!(state.last_business_success.is_none());
+    }
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn idle_load_reports_preserve_resident_cache_capacity() {
     let engine = start_engine(0).await;
@@ -3239,6 +5337,87 @@ async fn idle_load_reports_preserve_resident_cache_capacity() {
     assert_eq!(load.num_waiting_uncached_tokens, Some(0));
     assert!(load.kv_used_pages > 0, "reclaimable prefixes stay resident");
     assert_eq!(load.kv_total_pages, 512);
+}
+
+async fn assert_pending_work_reported_before_forward_completion(
+    engine: Engine,
+    expected_pending_tokens: i64,
+) {
+    *engine.ranks[0].complete_gate.open.lock().unwrap() = false;
+    let stream = engine
+        .client
+        .generate(request("cached-work", 33, budget(1)))
+        .await
+        .unwrap();
+    let mut observed = Vec::new();
+    let reported = tokio::time::timeout(Duration::from_secs(2), async {
+        loop {
+            let snapshots = engine.client.fresh_loads(Duration::from_secs(3));
+            let values: Vec<_> = snapshots
+                .iter()
+                .map(|(_, load)| {
+                    (
+                        load.num_running,
+                        load.num_waiting,
+                        load.num_waiting_uncached_tokens,
+                    )
+                })
+                .collect();
+            if observed.last() != Some(&values) {
+                observed.push(values);
+            }
+            if let Some((_, load)) = snapshots
+                .iter()
+                .find(|(_, load)| load.num_waiting_uncached_tokens == Some(expected_pending_tokens))
+            {
+                break *load;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await;
+    engine.ranks[0].complete_gate.open();
+    assert_eq!(tokens(&collect(stream).await), [1000]);
+    assert!(
+        reported.is_ok(),
+        "cached work was hidden until forward completion: {observed:?}"
+    );
+    let load = reported.unwrap();
+    assert_eq!(
+        (load.num_running, load.num_waiting),
+        (0, 1),
+        "running and waiting requests must be disjoint"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn device_cached_work_reaches_frontend_before_forward_completion() {
+    let engine = start_engine(0).await;
+    run(&engine.client, request("warm", 32, budget(1))).await;
+    assert_pending_work_reported_before_forward_completion(engine, 1).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn shared_l2_cached_work_reaches_frontend_before_forward_completion() {
+    let engine = start_ranks_with(
+        Layout::Single,
+        0,
+        Tiers::SharedL2,
+        Setup {
+            pool: Some(Arc::new(Mutex::new(FakePool {
+                held: HashMap::from([("cached-work".to_owned(), 2)]),
+                ..FakePool::default()
+            }))),
+            ..Setup::default()
+        },
+    )
+    .await;
+    assert_pending_work_reported_before_forward_completion(engine, 1).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn uncached_work_reaches_frontend_before_forward_completion() {
+    assert_pending_work_reported_before_forward_completion(start_engine(0).await, 33).await;
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -10030,6 +12209,7 @@ fn a_profile_keeps_the_spans_of_rounds_that_did_something() {
         mesh_listener: mesh_listeners.pop().unwrap(),
         addresses,
         scheduler_observer: None,
+        kv_events_progress: None,
     };
 
     let _recording = PROFILE.lock().unwrap_or_else(PoisonError::into_inner);
@@ -10164,6 +12344,7 @@ fn a_profile_keeps_the_rounds_that_only_advance_storage() {
         mesh_listener: mesh_listeners.pop().unwrap(),
         addresses,
         scheduler_observer: None,
+        kv_events_progress: None,
     };
 
     let _recording = PROFILE.lock().unwrap_or_else(PoisonError::into_inner);
@@ -10222,13 +12403,25 @@ fn a_profile_keeps_the_rounds_that_only_advance_storage() {
 }
 
 /// Read the real Prometheus files without involving a server or GPU.
-fn exported_gauges(directory: &Path) -> HashMap<String, f64> {
+fn exported_metric_values(
+    directory: &Path,
+    kind: &str,
+    suffix: Option<&str>,
+) -> HashMap<String, f64> {
     Python::attach(|py| {
         let globals = PyDict::new(py);
         globals
             .set_item("directory", directory.to_str().unwrap())
             .unwrap();
-        py.run(c"import glob, json\nfrom prometheus_client.mmap_dict import MmapedDict\nvalues = {json.loads(key)[1]: value for path in glob.glob(directory + '/gauge_*.db') for key, value, *_ in MmapedDict.read_all_values_from_file(path)}", Some(&globals), None).unwrap();
+        globals
+            .set_item(
+                "helper_path",
+                concat!(env!("CARGO_MANIFEST_DIR"), "/../../tests/prometheus.py"),
+            )
+            .unwrap();
+        globals.set_item("kind", kind).unwrap();
+        globals.set_item("suffix", suffix).unwrap();
+        py.run(c"import importlib.util\nspec = importlib.util.spec_from_file_location('ts_test_metrics', helper_path)\nmodule = importlib.util.module_from_spec(spec)\nspec.loader.exec_module(module)\nvalues = {sample['name']: sample['value'] for sample in module.collect_samples(directory) if sample['kind'] == kind and (suffix is None or sample['name'].endswith(suffix))}", Some(&globals), None).unwrap();
         globals
             .get_item("values")
             .unwrap()
@@ -10238,21 +12431,12 @@ fn exported_gauges(directory: &Path) -> HashMap<String, f64> {
     })
 }
 
-/// Histogram sample counts after the metrics adapter's real multiprocess export.
+fn exported_gauges(directory: &Path) -> HashMap<String, f64> {
+    exported_metric_values(directory, "gauge", None)
+}
+
 fn exported_histogram_counts(directory: &Path) -> HashMap<String, f64> {
-    Python::attach(|py| {
-        let globals = PyDict::new(py);
-        globals
-            .set_item("directory", directory.to_str().unwrap())
-            .unwrap();
-        py.run(c"from prometheus_client import CollectorRegistry, multiprocess\nregistry = CollectorRegistry()\nmultiprocess.MultiProcessCollector(registry, path=directory)\nvalues = {sample.name: sample.value for metric in registry.collect() for sample in metric.samples if sample.name.endswith('_count')}", Some(&globals), None).unwrap();
-        globals
-            .get_item("values")
-            .unwrap()
-            .unwrap()
-            .extract()
-            .unwrap()
-    })
+    exported_metric_values(directory, "histogram", Some("_count"))
 }
 
 #[test]
@@ -11184,6 +13368,7 @@ fn metadata_demotion_ack_precedes_the_next_forward() {
             mesh_listener: listeners.pop().unwrap(),
             addresses,
             scheduler_observer: None,
+            kv_events_progress: None,
         };
         run_rank(spec, device, None, || frontend, &AtomicBool::new(false)).unwrap();
         assert!(!plans.lock().unwrap().is_empty());
@@ -11610,4 +13795,570 @@ fn metadata_demotion_agrees_on_mirrored_schedulers_without_a_forward() {
         }
         assert_eq!(owners, engines);
     }
+}
+
+struct TempSocketDir(PathBuf);
+
+impl TempSocketDir {
+    fn new(prefix: &str) -> Self {
+        static N: AtomicU64 = AtomicU64::new(0);
+        let dir = std::env::temp_dir().join(format!(
+            "ts-control-{}-{prefix}-{}",
+            std::process::id(),
+            N.fetch_add(1, Ordering::Relaxed),
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        Self(dir)
+    }
+
+    fn ipc(&self, name: &str) -> String {
+        format!("ipc://{}", self.0.join(format!("{name}.sock")).display())
+    }
+}
+
+impl Drop for TempSocketDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+/// Find two consecutive free TCP ports outside Linux's default ephemeral range
+/// (`32768..=60999`) so concurrent `bind(..., 0)` calls in parallel tests do
+/// not reclaim the ports before `KvEventPublisher::start` binds them.
+fn free_consecutive_tcp_ports() -> u16 {
+    const BASE: u16 = 20_000;
+    const SPAN: u16 = 10_000;
+    static CURSOR: AtomicU16 = AtomicU16::new(0);
+    let pid_offset = ((std::process::id() as u16).wrapping_mul(137)) % (SPAN - 2);
+    for _ in 0..(SPAN / 2) {
+        let step = CURSOR.fetch_add(2, Ordering::Relaxed) % (SPAN - 2);
+        let port = BASE + ((pid_offset + step) % (SPAN - 2));
+        if let (Ok(first), Ok(second)) = (
+            std::net::TcpListener::bind(("0.0.0.0", port)),
+            std::net::TcpListener::bind(("0.0.0.0", port + 1)),
+        ) {
+            drop(second);
+            drop(first);
+            return port;
+        }
+    }
+    for _ in 0..64 {
+        let first = std::net::TcpListener::bind(("0.0.0.0", 0)).unwrap();
+        let port = first.local_addr().unwrap().port();
+        if let Some(next) = port.checked_add(1) {
+            if let Ok(second) = std::net::TcpListener::bind(("0.0.0.0", next)) {
+                drop(second);
+                drop(first);
+                return port;
+            }
+        }
+    }
+    panic!("could not find two consecutive free TCP ports");
+}
+
+#[derive(Debug)]
+enum WireKvEvent {
+    Stored {
+        hashes: Vec<u64>,
+        block_size: i32,
+        medium: Option<String>,
+    },
+    Removed {
+        hashes: Vec<u64>,
+        medium: Option<String>,
+    },
+}
+
+fn decode_kv_event_batch(bytes: &[u8]) -> (Vec<WireKvEvent>, i64) {
+    let frames = [Bytes::copy_from_slice(bytes)];
+    let mut dec = ts_wire::msgpack::Decoder::new(&frames);
+    assert_eq!(dec.array_len().unwrap(), 3);
+    let _ts = dec.float().unwrap();
+    let count = dec.array_len().unwrap();
+    let mut events = Vec::with_capacity(count);
+    for _ in 0..count {
+        let fields = dec.array_len().unwrap();
+        let tag = dec.str().unwrap();
+        match tag {
+            "BlockStored" => {
+                assert_eq!(fields, 7);
+                let hash_len = dec.array_len().unwrap();
+                let mut hashes = Vec::with_capacity(hash_len);
+                for _ in 0..hash_len {
+                    hashes.push(dec.integer().unwrap().narrow::<u64>("hash").unwrap());
+                }
+                if !dec.take_nil().unwrap() {
+                    let _ = dec.integer().unwrap().narrow::<u64>("parent").unwrap();
+                }
+                let tok_len = dec.array_len().unwrap();
+                for _ in 0..tok_len {
+                    let _ = dec.int32().unwrap();
+                }
+                let block_size = dec.int32().unwrap();
+                assert!(dec.take_nil().unwrap(), "lora_id must be nil");
+                let medium = if dec.take_nil().unwrap() {
+                    None
+                } else {
+                    Some(dec.str().unwrap().to_owned())
+                };
+                events.push(WireKvEvent::Stored {
+                    hashes,
+                    block_size,
+                    medium,
+                });
+            }
+            "BlockRemoved" => {
+                assert_eq!(fields, 3);
+                let hash_len = dec.array_len().unwrap();
+                let mut hashes = Vec::with_capacity(hash_len);
+                for _ in 0..hash_len {
+                    hashes.push(dec.integer().unwrap().narrow::<u64>("hash").unwrap());
+                }
+                let medium = if dec.take_nil().unwrap() {
+                    None
+                } else {
+                    Some(dec.str().unwrap().to_owned())
+                };
+                events.push(WireKvEvent::Removed { hashes, medium });
+            }
+            other => panic!("unexpected wire KV event tag: {other}"),
+        }
+    }
+    let dp_rank = dec.integer().unwrap().narrow::<i64>("dp_rank").unwrap();
+    dec.finish().unwrap();
+    (events, dp_rank)
+}
+
+fn replay_kv_event_batches(replay_addr: &str) -> Vec<(u64, Vec<WireKvEvent>, i64)> {
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    runtime.block_on(async {
+        let mut client = DealerSocket::new();
+        client.connect(replay_addr).await.unwrap();
+        let mut request = ZmqMessage::from(Bytes::new());
+        request.push_back(Bytes::copy_from_slice(&0u64.to_be_bytes()));
+        client.send(request).await.unwrap();
+        let mut batches = Vec::new();
+        loop {
+            let frames = tokio::time::timeout(Duration::from_secs(10), client.recv())
+                .await
+                .expect("timed out waiting for KV event replay frame")
+                .unwrap()
+                .into_vec();
+            assert_eq!(frames.len(), 3, "[delimiter, seq, payload]");
+            let seq = i64::from_be_bytes(frames[1].as_ref().try_into().unwrap());
+            if seq == -1 {
+                return batches;
+            }
+            let (events, dp_rank) = decode_kv_event_batch(&frames[2]);
+            batches.push((seq as u64, events, dp_rank));
+        }
+    })
+}
+
+struct ProfileRecordingGuard(bool);
+
+impl ProfileRecordingGuard {
+    fn start() -> Self {
+        profile::start();
+        Self(true)
+    }
+
+    fn stop(mut self) -> profile::Recording {
+        self.0 = false;
+        profile::stop()
+    }
+}
+
+impl Drop for ProfileRecordingGuard {
+    fn drop(&mut self) {
+        if self.0 {
+            let _ = profile::stop();
+        }
+    }
+}
+
+#[test]
+fn leader_only_kv_events_keep_mirrored_ranks_in_lockstep() {
+    // Tight Device capacity (12 usable pages, 16 tokens/page) with HostL2:
+    // "first" caches 4 pages on Device and backs them up to Host L2;
+    // "second" hits the 48-token prefix on Device; "evict-a"/"evict-b"
+    // (distinct prefixes, 6 pages each) evict "first"'s pages from Device
+    // (triggering BlockRemoved + Host L2 residency mutations); "reload"
+    // re-hits "first"'s prefix from Host L2 back onto Device.
+    let workload: [(&str, i32, i32, i64); 5] = [
+        ("first", 1, 64, 2),
+        ("second", 1, 64, 2),
+        ("evict-a", 10_000, 96, 2),
+        ("evict-b", 20_000, 96, 2),
+        ("reload", 1, 64, 2),
+    ];
+
+    for (layout, in_flight_depth) in [
+        (Layout::Tp(2), 1),
+        (Layout::Pp(2), 2),
+        (Layout::TpDp { tp: 2, dp: 2 }, 1),
+    ] {
+        let (world, tp_size, num_engines) = layout.sizes();
+        let sockets = TempSocketDir::new("kv-events");
+        let (endpoint, replay_endpoint, replay_connect_addrs): (String, String, Vec<String>) =
+            if num_engines == 1 {
+                let pub_ep = sockets.ipc("pub");
+                let rep_ep = sockets.ipc("replay");
+                (pub_ep, rep_ep.clone(), vec![rep_ep])
+            } else {
+                // Allocate lazily right before starting TpDp so the ports stay
+                // untouched by earlier layouts.
+                let pub_port = free_consecutive_tcp_ports();
+                let rep_port = free_consecutive_tcp_ports();
+                let connect = (0..num_engines)
+                    .map(|engine| format!("tcp://127.0.0.1:{}", rep_port + engine as u16))
+                    .collect();
+                (
+                    format!("tcp://*:{pub_port}"),
+                    format!("tcp://*:{rep_port}"),
+                    connect,
+                )
+            };
+
+        let mut txs = Vec::with_capacity(num_engines);
+        let mut rxs = Vec::with_capacity(num_engines);
+        for _ in 0..num_engines {
+            let (tx, rx) = std::sync::mpsc::channel();
+            txs.push(tx);
+            rxs.push(rx);
+        }
+
+        let _profile_lock = PROFILE.lock().unwrap_or_else(PoisonError::into_inner);
+        let profile_guard = ProfileRecordingGuard::start();
+        let mut replayed_by_engine: Vec<Vec<(u64, Vec<WireKvEvent>, i64)>> = Vec::new();
+        let ranks = run_scripted_live(
+            layout,
+            in_flight_depth,
+            Tiers::HostL2,
+            Setup {
+                device_pages: Some(13),
+                kv_events_endpoint: Some(endpoint),
+                kv_events_replay_endpoint: Some(replay_endpoint),
+                ..Setup::default()
+            },
+            vec![Vec::new(); num_engines],
+            no_reaction,
+            LiveRun {
+                inputs: rxs,
+                drive: |observed: &[LiveObservation], stop: &AtomicBool| {
+                    for &(rid, start_token, prompt_len, decode_tokens) in &workload {
+                        let mut acks = Vec::with_capacity(txs.len());
+                        for tx in &txs {
+                            let (ack_tx, ack_rx) = std::sync::mpsc::channel();
+                            tx.send((
+                                vec![add(rid, start_token, prompt_len, decode_tokens)],
+                                ack_tx,
+                            ))
+                            .unwrap();
+                            acks.push(ack_rx);
+                        }
+                        for ack_rx in acks {
+                            ack_rx
+                                .recv_timeout(Duration::from_secs(20))
+                                .unwrap_or_else(|_| {
+                                    panic!("{layout:?}: engine did not receive {rid}")
+                                });
+                        }
+                        let deadline = Instant::now() + Duration::from_secs(20);
+                        while !observed.iter().all(|obs| {
+                            obs.released
+                                .lock()
+                                .unwrap()
+                                .iter()
+                                .any(|(released_rid, _)| released_rid == rid)
+                        }) {
+                            assert!(
+                                Instant::now() < deadline,
+                                "{layout:?}: timed out waiting for {rid} to release on all ranks"
+                            );
+                            thread::sleep(Duration::from_millis(5));
+                        }
+                    }
+
+                    // While the leaders' publishers are still live, wait for
+                    // queued batches to finish encoding and replay every batch
+                    // from sequence 0 over the real ZMQ ROUTER socket.
+                    for (engine, replay_addr) in replay_connect_addrs.iter().enumerate() {
+                        let leader_idx = engine * tp_size;
+                        let deadline = Instant::now() + Duration::from_secs(10);
+                        let batches = loop {
+                            let settled = observed[leader_idx]
+                                .kv_events_progress
+                                .lock()
+                                .unwrap()
+                                .as_ref()
+                                .is_some_and(|progress| {
+                                    let stats = progress.snapshot();
+                                    stats.completed_batches >= 3 && stats.pending_batches == 0
+                                });
+                            if settled {
+                                let batches = replay_kv_event_batches(replay_addr);
+                                let has_gpu_store = batches.iter().any(|(_, evs, _)| {
+                                    evs.iter().any(|ev| {
+                                        matches!(
+                                            ev,
+                                            WireKvEvent::Stored {
+                                                hashes,
+                                                block_size: 16,
+                                                medium: None,
+                                            } if !hashes.is_empty()
+                                        )
+                                    })
+                                });
+                                let has_gpu_remove = batches.iter().any(|(_, evs, _)| {
+                                    evs.iter().any(|ev| {
+                                        matches!(
+                                            ev,
+                                            WireKvEvent::Removed {
+                                                hashes,
+                                                medium: None,
+                                            } if !hashes.is_empty()
+                                        )
+                                    })
+                                });
+                                let has_host_store = batches.iter().any(|(_, evs, _)| {
+                                    evs.iter().any(|ev| {
+                                        matches!(
+                                            ev,
+                                            WireKvEvent::Stored {
+                                                hashes,
+                                                block_size: 16,
+                                                medium: Some(medium),
+                                            } if medium == "CPU_PINNED" && !hashes.is_empty()
+                                        )
+                                    })
+                                });
+                                if has_gpu_store && has_gpu_remove && has_host_store {
+                                    break batches;
+                                }
+                                assert!(
+                                    Instant::now() < deadline,
+                                    "{layout:?} engine {engine}: missing expected wire KV events \
+                                     (gpu_store={has_gpu_store}, gpu_remove={has_gpu_remove}, \
+                                     host_store={has_host_store}) in {batches:?}"
+                                );
+                            } else {
+                                assert!(
+                                    Instant::now() < deadline,
+                                    "{layout:?} engine {engine}: publisher did not settle"
+                                );
+                            }
+                            thread::sleep(Duration::from_millis(20));
+                        };
+                        replayed_by_engine.push(batches);
+                    }
+
+                    drop(txs);
+                    stop.store(true, Ordering::Relaxed);
+                },
+            },
+        );
+        let recording = profile_guard.stop();
+        assert_eq!(ranks.len(), world);
+
+        for (engine, batches) in replayed_by_engine.iter().enumerate() {
+            let seqs: Vec<u64> = batches.iter().map(|(seq, _, _)| *seq).collect();
+            let expected_seqs: Vec<u64> = (0..batches.len() as u64).collect();
+            assert_eq!(
+                seqs, expected_seqs,
+                "{layout:?} engine {engine}: replay sequence gap"
+            );
+            for (seq, _, dp_rank) in batches {
+                assert_eq!(
+                    *dp_rank, engine as i64,
+                    "{layout:?} engine {engine} seq {seq}: wrong dp_rank on wire"
+                );
+            }
+        }
+
+        for engine in 0..num_engines {
+            let leader_idx = engine * tp_size;
+            let leader = &ranks[leader_idx];
+            for rid in ["first", "second", "evict-a", "evict-b", "reload"] {
+                assert_scripted_tokens(leader, rid, 2);
+            }
+
+            let expected_released: Vec<String> = {
+                let mut rids: Vec<_> = leader.released.iter().map(|(rid, _)| rid.clone()).collect();
+                rids.sort();
+                rids
+            };
+            assert_eq!(
+                expected_released,
+                vec!["evict-a", "evict-b", "first", "reload", "second"],
+                "{layout:?} engine {engine}"
+            );
+
+            for offset in 0..tp_size {
+                let idx = leader_idx + offset;
+                let rank = &ranks[idx];
+                assert_eq!(rank.outcome, Ok(()), "{layout:?} rank {idx}");
+                let mut rids: Vec<_> = rank.released.iter().map(|(rid, _)| rid.clone()).collect();
+                rids.sort();
+                assert_eq!(rids, expected_released, "{layout:?} rank {idx}");
+                assert_eq!(
+                    rank.prefill_prefixes, leader.prefill_prefixes,
+                    "{layout:?} rank {idx} diverged in prefix reuse"
+                );
+                assert_eq!(
+                    rank.cache_ops, leader.cache_ops,
+                    "{layout:?} rank {idx} diverged in Host L2 cache ops"
+                );
+                assert!(
+                    rank.cache_ops.contains(&CacheOpKind::WriteBack),
+                    "{layout:?} rank {idx} did not write back to Host L2: {:?}",
+                    rank.cache_ops
+                );
+                assert!(
+                    rank.cache_ops.contains(&CacheOpKind::LoadBack),
+                    "{layout:?} rank {idx} did not reload from Host L2: {:?}",
+                    rank.cache_ops
+                );
+                assert!(
+                    rank.prefill_prefixes
+                        .iter()
+                        .any(|(rid, prefix)| rid == "second" && *prefix == 48),
+                    "{layout:?} rank {idx} missed Device prefix cache: {:?}",
+                    rank.prefill_prefixes
+                );
+                assert!(
+                    rank.prefill_prefixes
+                        .iter()
+                        .any(|(rid, prefix)| rid == "reload" && *prefix == 48),
+                    "{layout:?} rank {idx} missed Host L2 reload prefix cache: {:?}",
+                    rank.prefill_prefixes
+                );
+                // Leader drained every round; follower never recorded any KV events.
+                assert_eq!(
+                    rank.remaining_kv_events, 0,
+                    "{layout:?} rank {idx} left undrained KV events"
+                );
+
+                // Verify via host profile spans that only replica leaders
+                // invoked Scheduler::drain_kv_events inside EventLoop::round.
+                let tid = recording
+                    .spans
+                    .iter()
+                    .find(|span| span.name == rank.profile_marker)
+                    .unwrap_or_else(|| panic!("{layout:?} rank {idx}: missing profile marker"))
+                    .tid;
+                let round_spans = recording
+                    .spans
+                    .iter()
+                    .filter(|span| span.tid == tid && span.name == "EventLoop::round")
+                    .count();
+                assert!(
+                    round_spans > 0,
+                    "{layout:?} rank {idx}: expected recorded EventLoop::round spans"
+                );
+                let drain_spans = recording
+                    .spans
+                    .iter()
+                    .filter(|span| span.tid == tid && span.name == "Scheduler::drain_kv_events")
+                    .count();
+                if offset == 0 {
+                    assert!(
+                        drain_spans > 0,
+                        "{layout:?} leader rank {idx}: expected Scheduler::drain_kv_events spans"
+                    );
+                    let leader_stats = rank
+                        .kv_events_progress
+                        .as_ref()
+                        .expect("replica leader should run the KV event publisher")
+                        .snapshot();
+                    assert!(
+                        leader_stats.completed_batches >= 3,
+                        "{layout:?} leader rank {idx} published too few KV event batches: {leader_stats:?}"
+                    );
+                } else {
+                    assert_eq!(
+                        drain_spans, 0,
+                        "{layout:?} follower rank {idx} unexpectedly called Scheduler::drain_kv_events"
+                    );
+                    assert!(
+                        rank.kv_events_progress.is_none(),
+                        "{layout:?} follower rank {idx} should not run a KV event publisher"
+                    );
+                }
+            }
+        }
+    }
+}
+
+#[test]
+#[should_panic(expected = "a KV event publisher requires LoopConfig.kv_events = true")]
+fn event_loop_rejects_kv_event_publisher_when_draining_is_disabled() {
+    let sockets = TempSocketDir::new("kv-events-miswired");
+    let setup = Setup::default();
+    let scheduler = Arc::new(parking_lot::Mutex::new(new_scheduler(
+        Tiers::DeviceOnly,
+        Role::Plain,
+        1,
+        &setup,
+    )));
+    let listener = Listener::bind("127.0.0.1").unwrap();
+    let address = format!("127.0.0.1:{}", listener.port().unwrap());
+    let mesh = Mesh::connect(0, listener, &[address], Duration::from_secs(5)).unwrap();
+    let replica = Group::new(1, vec![0], 0).unwrap();
+    let publisher = KvEventPublisher::start(
+        &KvEventsConfig {
+            endpoint: sockets.ipc("pub"),
+            replay_endpoint: None,
+            buffer_steps: 10,
+            max_queue_size: 8,
+            topic: "kv-events".to_owned(),
+        },
+        0,
+    )
+    .unwrap();
+    let mut config = loop_config(1, false, &setup);
+    config.kv_events = false;
+    let frontend = ScriptedFrontend {
+        input: None,
+        script: VecDeque::new(),
+        react: no_reaction,
+        reacted: Vec::new(),
+        replies: Arc::new(Mutex::new(Vec::new())),
+        finished: Arc::new(Mutex::new(Vec::new())),
+        outputs: Arc::new(Mutex::new(Vec::new())),
+    };
+    let device = fake_device(Layout::Single, 0, &setup);
+    let _loop = EventLoop::new(
+        scheduler,
+        device,
+        frontend,
+        OutputProcessor::new(
+            None,
+            1,
+            None,
+            Role::Plain,
+            false,
+            FinishLog {
+                enabled: false,
+                request_stats: false,
+            },
+            false,
+            None,
+        ),
+        config,
+        Ranks {
+            mesh,
+            replica,
+            pp: None,
+            dp: None,
+            ep: None,
+        },
+        Subsystems {
+            kv_events: Some(publisher),
+            ..Subsystems::default()
+        },
+    );
 }

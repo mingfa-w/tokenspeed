@@ -401,6 +401,18 @@ class CachePoolBinding:
         for child in self.child_backends():
             child.reset_request_workspace(request_slots, stream=stream)
 
+    def initialize_local_decode_slots(
+        self, request_slots: torch.Tensor, *, stream: torch.Stream
+    ) -> None:
+        """Discard state that a new zero-history decode must never consume.
+
+        Cache pages have already been prepared by the scheduler's plan.
+        Broadcast to children; stateful nodes clear only the selected slots'
+        replay or remote-hydration metadata before the ordinary first forward.
+        """
+        for child in self.child_backends():
+            child.initialize_local_decode_slots(request_slots, stream=stream)
+
     def deferred_decode_state_groups(self) -> frozenset[str]:
         """State groups whose decode state reaches the live block only when
         this node commits it at a request's end or a retraction.
@@ -613,6 +625,12 @@ class AttentionBackend(CachePoolBinding, ABC):
     def init_prefill_graph_state(self, max_num_tokens: int, max_bs: int) -> None:
         """Allocate static buffers the breakable prefill graphs bake.
         Default: no-op — attention stays eager at the break points."""
+
+    def warmup_prefill_kernels(self) -> None:
+        """Compile prefill kernels the startup's dummy extends never reach.
+
+        Runs inside ``kernel_warmup`` after those extends, so it must leave
+        the cache and every request's state unchanged. Default: no-op."""
 
     def preallocate_verify_workspace(self, max_bs: int, draft_token_num: int) -> int:
         """Allocate graph-stable target verify buffers and return their bytes.

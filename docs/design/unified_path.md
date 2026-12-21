@@ -48,6 +48,21 @@ Adaptive DSpark confidence and verification feedback use the same admission
 identity, so a reused public RID cannot retain the previous admission’s
 predictions. Retraction preserves confidence for the restored admission.
 
+A D-local probe starts with one explicit seed token at position zero and no
+accepted history. The scheduler grants its ordinary request row, decode permit
+and cache pages and emits the request row once in
+ExecutionPlan.local_decode_initializations. After page copies and zeroing,
+before its first ordinary decode or verify, the device initializes only those
+request rows: zero valid cache lengths, reset runtime stop/candidate flags and
+proposal sentinels, and reseed token-derived history. Target and distinct
+draft backends discard old residency, request workspace and pending recurrent
+replay; Inkling clears remote hydration but keeps its ring, whose reads before
+position zero are masked. MTP clears its cross-round stash because its first
+decode reads it before writing it. Separate execution slots retain the normal
+fresh-slot reset. Sampling and admission-keyed drafter state keep their normal
+preparation. No remote-ready signal, global warmup or second forward path is
+involved.
+
 A retraction keeps the admission identity. A sampler snapshot records whether
 that admission prepared the slot: an image taken before the first local
 prepare contains no previous occupant's payload. Restoring a prepared image
@@ -220,6 +235,12 @@ supported logits dtype up front, keyed by the head's
 the prepared state matching `logits.dtype`, with the portable packed-key
 all-reduce prepared as the fallback for any other dtype. They never construct,
 rendezvous or allocate communication state.
+
+The same startup pass prepares the vocabulary-to-request exchange for shared
+attention-DP heads, sized by the per-rank decode token capacity. Draft and
+target heads reuse the backend-owned exchange for a shared vocabulary width.
+Prepared even BF16 exchanges write caller-owned full-vocabulary rows directly,
+without a separate receive-layout copy; other layouts keep the generic collective.
 
 ### Ascend context-parallel decode
 
@@ -417,7 +438,11 @@ from one first bound to that pool:
   memory profile cannot hold it, since a serving arena would not fit either)
   and captures a few entries of each
   ladder -- the widest three, then one a third and one two thirds of the
-  way down -- with a driver-memory delta around each capture. The widest
+  way down -- with a driver-memory delta around each capture. After a
+  ladder's first capture, each delta drops what the allocator's default pool
+  grew by: an eager warmup or attention break can leave a block live in that
+  pool, and the block pins its segment until a later capture frees it, so the
+  raw delta can include whole segments that are not graph memory. The widest
   samples form a window priced at its positive bytes, plus one granule the
   window may hide (readings move in 2 MiB, from the driver's graph memory
   and the allocator's segments alike), over every marginal; each sample
@@ -513,8 +538,26 @@ Each padded stage also marks the same live prefix in the expert load recording
 mask when recording is configured. Both filters are restored before eager
 narrowing or the next forward. Exact fits use (1, 1) directly.
 
+V4.1 can skip that staging: its MegaMHC join writes the FFN input's FP8 codes
+and scales, and its fused router the routes, straight into MegaMoE's buffer
+(`MegaMoEStagingBuffers`). Only uncaptured forwards do this, since they are
+unpadded and see (1, 1); captured decode graphs and prefill graph segments
+stage through the kernel. Under expert placement the kernel still stages the
+routes, mapping and counting them. The fused router allocates its per-stream
+barrier at its first uncaptured launch on a stream, inside the persistent
+workspace region, so a capture must follow a warmup on its stream.
+
 FlashInfer MXFP4 MegaMoE uses the same pair in its route-tail clear, masking
 graph filler and unused workspace rows together without additional storage.
+
+Kimi K3 decode also routes no experts for a padded replay's filler rows. Its
+model reads the live row count on device from the KDA decode metadata: the
+last `query_start_loc` offset, which the padded refresh writes as live
+requests times the verify width. The TP8 decode chain's experts group and
+finalize only the leading live rows and publish zero partials for the rest;
+the layer path's biased-sigmoid top-k (`num_token_non_padded`) gives the rest
+ids -1 and weights 0, which the routing plan skips. Live rows keep their
+routes, their order and their weights.
 
 For full decode the pair counts requests, so one pair serves the replay's forwards
 of different rows per request, such as the DeepSeek V4.1 target's rows and
@@ -900,7 +943,12 @@ FP8 `o_proj` rows, `output_fp8`). Sequential
 breaks may reuse handoffs after their previous results are consumed, and captures
 that never replay concurrently may share those storage slots across token buckets.
 Tensor inputs keep their weak storage aliases and context arguments are rebound
-to the live forward context, independently of the output structure.
+to the live forward context, independently of the output structure. A
+non-contiguous leaf keeps its strides: its handoff is an `as_strided` view over
+a zero-initialized flat buffer sized for the leaf's span. MN-major leaves whose
+column stride is the row count rounded up (such as 4-row-aligned scales) share
+one slot across token buckets, so widest-first captures reuse the widest
+bucket's buffer.
 
 ### One output layout per forward
 
@@ -1008,6 +1056,12 @@ same uniform padded decode counts as their target batches.
 
 V4.1 completes deferred HC posts and reductions before stage handoffs or
 Engram updates. The fixed graph input state contains only completed residuals.
+An Engram layer's MXFP8 table rows depend only on the Engram layer's hash IDs.
+In every phase including prefill graph capture, the preceding decoder layer in
+the same stage gathers the Engram layer's rows on the HC stream beside the
+preceding layer's own FFN and joins the fork before returning complete rows.
+The fork opens after the attention break, so this overlap relies on the FFN
+holding no graph break; a decode monokernel launch skips Engram prefetch.
 On SM100/SM103, target and DSpark decode use packed CuTe mHC for up to 16
 local attention rows or 336 local FFN rows after padding and row selection.
 Its reduction order can change greedy tokens, so bitwise numerics use the canonical path.
@@ -1065,16 +1119,18 @@ one replay decision on every rank that runs the round's collectives: no
 attention DP, no pipeline. Tensor- and expert-parallel ranks run the same
 round, so they replay alike.
 
-A block drafter (DFlash, DSpark) over an MLA draft writes the round's draft
-context K/V eagerly, as its rows follow the round's tokens, and replays the
-block draft: the block forward and the proposal sampling, recorded per
-request count. The block rows of an MLA draft are decode rows whatever the
-round, so before a replay the host stages the block-end lengths and positions
-and refreshes the draft decode metadata over the graph's fixed buffers
-(`for_graph_replay`), as the decode graph's refresh does; the graph fills the
-block-end lengths in place, and the attention stays at its breaks. A round
-replays under the same conditions as Eagle's decode steps: a pure extend at a
-captured count, no attention DP, query shard or pipeline.
+A block drafter (DFlash, DSpark) writes the round's draft context K/V
+eagerly, as its rows follow the round's tokens, and replays the block draft:
+the block forward and the proposal sampling, recorded per request count. The
+block forward reads the draft's decode metadata whatever the round (an MLA
+draft's block rows are decode rows; an MHA draft's block decode ignores the
+extend count), so before a replay the host stages the block-end lengths and
+positions and refreshes the draft decode metadata over the graph's fixed
+buffers (`for_graph_replay`), as the decode graph's refresh does; the graph
+fills the block-end lengths in place, and the attention stays at its breaks.
+The capture, the staging and the eager block draft use the same extend
+count. A round replays under the same conditions as Eagle's decode steps: a
+pure extend at a captured count, no attention DP, query shard or pipeline.
 
 A one-layer draft whose rows meet only at attention (the MTP heads of Qwen3.5
 and Qwen4-Exp, each a `SplitExtendDraft`) splits its extend rounds. A row's
@@ -2086,6 +2142,12 @@ limits. GVR selection shares attention's runtime-managed workspace and process
 PDL setting, and warms its fixed tile width across all three row tiers on the
 first call so later eager batches and graph replay reuse the prepared plans.
 
+Whole-row sampled proposals use tiled statistics, a row reduction, and a
+direct FP32 `q` write to the request pool. DSpark's Markov bias is added
+inside these kernels, preserving activation rounding and the existing RNG
+stream. The verifier keeps its recorded-probability contract; scratch is
+allocated with sampled-drafting state before serving.
+
 Checkpoint tap labels remain zero-based completed-layer IDs. Prefix tap L is
 produced after L. AttnRes tap L is produced at L+1's entry by that layer's
 mixer, before input-layer normalization or snapshot mutation; the final tap
@@ -2338,10 +2400,12 @@ and each live checkpoint's scratch row, token index and block. An unused
 slot keeps an in-range token index and block `-1`, which the masked writers
 of the conv window and the recurrent state skip. The stored states are the scan's own, so the checkpoint
 blocks match eager bit for bit; the cost is the extra scratch writes and the
-shared scratch. A backend without the flag, and every other family, keeps such
-a forward on its live metadata at the eager break. There KDA, whose scan
-kernels store no interior state, scans each checkpointed row's tokens before
-its checkpoint a second time and stores that scan's final state.
+shared scratch. KDA does the same where its prefill kernel stores interior
+states (`kda_paged_prefill_stores_state_checkpoints`; the gfx950 Gluon scan),
+its eager forwards included. A backend without the flag, and every other
+family, keeps such a forward on its live metadata at the eager break. There a
+KDA scan kernel that stores no interior state scans each checkpointed row's
+tokens before its checkpoint a second time and stores that scan's final state.
 
 Qwen4-Exp's composite passes these seams to its attention child, so its GDN
 layers run inline; PLE and the QSA indexer keep their breaks over their own
@@ -2967,12 +3031,17 @@ ownership, graph lifetime and supported configurations.
 
 ### V4.1 context encoder/decoder with attention DP
 
-With attention DP, ordinary EP requires TP1 for attention, dense and MoE
-layers and `--disable-prefill-graph` for prefill. Each rank exchanges its
-narrowed row count on a dedicated host process group before the source FFN
-and again before the remaining decoder layers. Idle ranks join both exchanges
-and the expert collectives with zero rows. Pure decode uses the scheduler's
-counts. Fused EP manages its own dispatch and row-count exchange.
+With attention DP, attention and dense layers run TP1, and the MoE runs either
+ordinary EP (MoE TP1) or an MoE TPxEP group that spans every rank, such as DP2
+attention with MoE TP2: each MoE gathers every DP rank's rows over that group
+and reduce-scatters the partial sums back, the same exchange whether the group
+splits the experts or their intermediate dimension. Other attention-DP layouts
+(attention or dense TP > 1) are rejected during model construction. Prefill
+requires `--disable-prefill-graph`. Each rank exchanges its narrowed row count
+on a dedicated host process group before the source FFN and again before the
+remaining decoder layers. Idle ranks join both exchanges and the expert
+collectives with zero rows. Pure decode uses the scheduler's counts. Fused EP
+manages its own dispatch and row-count exchange.
 
 For mixed text/image prefills, ordinary EP gathers the routing mask with
 the activations in eight additional aligned lanes. The mask therefore
@@ -3106,12 +3175,19 @@ Stable slot records carry a generation, bank/row, logical frontier and current
 batch membership. The preceding accepted pages remain in the payload bank's
 metadata. A new forward toggles the destination bank, matches its slots against
 the old generation and materializes rows absent from the new batch before
-convolution can reuse their bank. Each layer consumes the matched old row;
+convolution can reuse their bank. The snapshot records the matched length in
+the current row workspace after checking the source pages across all layers.
+Verify reads that length directly. Each layer consumes the matched old row;
 acceptance retires that generation and records the new one. Padding owns no
 pending row. Batch counts, strides, bank choices and accepted lengths are
 runtime kernel inputs, including when the graph bucket changes. Acceptance
 refreshes its execution choice from the current forward. This lets graph
 replays defer acceptance again after an eager prefill.
+
+In the banked chain path, convolution waits for the snapshot and old
+state before signaling its successor. The deferred replay descriptor
+carries that ordering. WY uses a completion dependency on the banked
+convolution; other pending callers retain PDL.
 
 Only an in-place live state may be deferred. A first decode or checkpoint
 rotation with distinct source/destination blocks commits immediately, as do
@@ -3129,3 +3205,19 @@ to select replay for writeback. The pinned slot
 uploads remain alive through the completion event. All metadata stages,
 including acceptance and exit operations outside target capture, are warmed
 before serving. Pipeline-parallel execution commits immediately.
+
+### Retained GDN history
+
+`--gdn-history-capacity` extends deferred replay across verify rounds. The
+same slot and page ownership checks select each row's accepted prefix.
+Each verify layer applies that prefix to the current query and key products
+of the dense checkpoint and appends its candidates in FP32. Acceptance
+commits the convolution and advances the shared record count by the
+accepted prefix length. The next verify overwrites rejected candidates.
+
+Preparation folds a row's accepted records into its dense page when the
+next full window would exceed capacity. Stopped rows and page moves commit
+immediately. Dropouts, prefill, mixed forwards, and request retirement use
+the existing materialization boundaries. Eager and captured verification
+use the same history and metadata buffers. The arena is reserved with the
+verify workspace and uses the CPU-backed `attention_state` region.
