@@ -4816,7 +4816,7 @@ def _decode_rows_kernel(
 
 @register_kernel(
     "attention",
-    "dsv41_decode_rows",
+    "decode_rows",
     name="triton_dsv41_decode_rows",
     solution="triton",
     signatures=_INTEGER_SIGNATURES,
@@ -5160,7 +5160,7 @@ def _selection_table_kernel(
 
 @register_kernel(
     "attention",
-    "dsv41_selection_table",
+    "selection_table",
     name="triton_dsv41_selection_table",
     solution="triton",
     signatures=_INTEGER_SIGNATURES,
@@ -6249,7 +6249,7 @@ def index_block_select(
 
 @register_kernel(
     "attention",
-    "dsv41_compact_slots",
+    "compact_slots",
     name="triton_dsv41_compact_slots",
     solution="triton",
     signatures=_INTEGER_SIGNATURES,

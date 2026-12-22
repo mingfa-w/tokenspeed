@@ -265,7 +265,10 @@ class HostPrefillPeer(_HostPeer):
     def execute(self, op: Any) -> None:
         """Publish staged remote_decode streams when running on a legacy 0-arg Outbox."""
         del op
-        if getattr(self._outbox.remote_stream_ready, "__text_signature__", "") == "($self)":
+        if (
+            getattr(self._outbox.remote_stream_ready, "__text_signature__", "")
+            == "($self)"
+        ):
             self._outbox.remote_stream_ready()
 
 
@@ -300,7 +303,10 @@ class HostDecodePeer(_HostPeer):
         """
         del op  # The host reads the stream off the plan itself.
         fences = list(landing_fences)
-        if getattr(self._outbox.remote_stream_ready, "__text_signature__", "") == "($self)":
+        if (
+            getattr(self._outbox.remote_stream_ready, "__text_signature__", "")
+            == "($self)"
+        ):
             for fence in fences:
                 fence.synchronize()
             self._outbox.remote_stream_ready()

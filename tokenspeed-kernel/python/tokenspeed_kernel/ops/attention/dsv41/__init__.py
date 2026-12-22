@@ -470,7 +470,15 @@ def compressor_pool(
         uni_ops = _uni()
 
         return uni_ops.dsv41_compressor_pool(
-            content, scores, previous, tail, tail_slots, active, out, norm_weight, norm_eps
+            content,
+            scores,
+            previous,
+            tail,
+            tail_slots,
+            active,
+            out,
+            norm_weight,
+            norm_eps,
         )
     return _kernel("compressor_pool", content)(
         content, scores, previous, tail, tail_slots, active, out, norm_weight, norm_eps
@@ -1155,15 +1163,19 @@ def index_topk(
         u = _uni()
         types_bundle = _UNI_TYPES_CACHE
         if types_bundle is None:
+            from tokenspeed_kernel.ops.attention.dsv41._metadata import IndexMetadata
             from uni_ops.ops.ds_v41.baseline.attention import (
                 IndexQueryInput as UniIndexQueryInput,
+            )
+            from uni_ops.ops.ds_v41.baseline.attention import (
                 PreparedIndexQuery as UniPreparedIndexQuery,
+            )
+            from uni_ops.ops.ds_v41.baseline.attention import (
                 SelectionSlots as UniSelectionSlots,
             )
             from uni_ops.ops.ds_v41.baseline.metadata import (
                 IndexMetadata as UniIndexMetadata,
             )
-            from tokenspeed_kernel.ops.attention.dsv41._metadata import IndexMetadata
 
             types_bundle = _UNI_TYPES_CACHE = (
                 UniIndexQueryInput,
@@ -1185,7 +1197,9 @@ def index_topk(
                 raise TypeError("index_metadata must come from new_index_metadata")
             index_metadata.validate(page_table, visible_lens)
         if isinstance(index_q, (PreparedIndexQuery, UniPreparedIndexQuery)):
-            raise ValueError("910B index_topk does not consume pre-packed MXFP4 queries")
+            raise ValueError(
+                "910B index_topk does not consume pre-packed MXFP4 queries"
+            )
         query_values = (
             index_q.values
             if isinstance(index_q, (IndexQueryInput, UniIndexQueryInput))
@@ -2049,7 +2063,7 @@ def decode_rows(
     if positions.device.type == "npu":
         uni_ops = _uni()
 
-        uni_ops.dsv41_decode_rows(
+        uni_ops.decode_rows(
             seq_lens,
             request_pool_indices,
             positions,
@@ -2271,7 +2285,7 @@ def selection_table(positions, requests, table, ratio):
     if positions.device.type == "npu":
         uni_ops = _uni()
 
-        return uni_ops.dsv41_selection_table(positions, requests, table, ratio)
+        return uni_ops.selection_table(positions, requests, table, ratio)
     if not positions.is_cuda:
         out = torch.full(
             (positions.numel(), table.shape[1]),
@@ -2589,7 +2603,7 @@ def compact_slots(slots: torch.Tensor, lengths: torch.Tensor):
     if slots.device.type == "npu":
         uni_ops = _uni()
 
-        return uni_ops.dsv41_compact_slots(slots, lengths)
+        return uni_ops.compact_slots(slots, lengths)
     if not slots.is_cuda:
         columns = torch.arange(slots.shape[1], device=slots.device)
         valid = (slots >= 0) & (columns[None, :] < lengths[:, None])

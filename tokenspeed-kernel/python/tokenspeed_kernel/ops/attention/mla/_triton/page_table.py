@@ -115,7 +115,7 @@ def bounded_group_slots(
     if positions.device.type == "npu":
         import uni_ops
 
-        return uni_ops.dsv41_bounded_group_slots(
+        return uni_ops.bounded_group_slots(
             positions,
             requests,
             table,
@@ -221,7 +221,7 @@ def copy_page_table(source: torch.Tensor, out: torch.Tensor, live_rows: int) -> 
     if out.device.type == "npu":
         import uni_ops
 
-        uni_ops.dsv41_copy_page_table(source, out, live_rows)
+        uni_ops.copy_page_table(source, out, live_rows)
         return
     if not out.is_cuda:
         out.zero_()

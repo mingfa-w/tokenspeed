@@ -629,14 +629,26 @@ def _column(input_size, output_size, dtype, quant_config, prefix, mapping):
     return layer
 
 
+_NPU_BF16_LINEAR_FP32 = None
+
+
+def _npu_bf16_linear_fp32():
+    global _NPU_BF16_LINEAR_FP32
+    if _NPU_BF16_LINEAR_FP32 is None:
+        from uni_ops.runtime.binding import BoundOperator
+
+        _NPU_BF16_LINEAR_FP32 = BoundOperator(
+            "bf16_linear_fp32", "torch_npu_bf16_fp32", checked_by_leaf=True
+        )
+    return _NPU_BF16_LINEAR_FP32
+
+
 def _norm(x: torch.Tensor, norm: RMSNorm) -> torch.Tensor:
     """RMSNorm in the reference cast order: FP32 scale, FP32 weight, one round."""
     if x.device.type == "npu":
         import uni_ops
 
-        return uni_ops.dsv41_reference_norm(
-            x, norm.weight, norm.variance_epsilon, None
-        )
+        return uni_ops.dsv41_reference_norm(x, norm.weight, norm.variance_epsilon, None)
     if x.is_cuda:
         from tokenspeed_kernel.ops.layernorm import reference_rmsnorm
 
@@ -1360,9 +1372,7 @@ class DeepseekV41Compressor(nn.Module):
             elif self.ratio == 1:
                 projected, _ = self.wkv(x, block_scale=None, output_dtype=None)
             elif x.device.type == "npu":
-                import uni_ops
-
-                projected = uni_ops.dsv41_bf16_linear_fp32(
+                projected = _npu_bf16_linear_fp32()(
                     x.contiguous(), self.wkv_wgate.weight
                 )
             elif x.is_cuda:

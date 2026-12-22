@@ -151,6 +151,7 @@ class CacheTransferContract:
 def _host_supports_wire_registration_regions() -> bool:
     try:
         from pathlib import Path
+
         from tokenspeed_engine import _host
 
         host_so = getattr(_host, "__file__", None)

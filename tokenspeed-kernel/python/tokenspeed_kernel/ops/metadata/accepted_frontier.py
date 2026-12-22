@@ -158,7 +158,7 @@ def advance_accepted_frontier(
     if req_pool_indices.device.type == "npu":
         import uni_ops
 
-        uni_ops.dsv41_advance_accepted_frontier(
+        uni_ops.advance_accepted_frontier(
             req_pool_indices,
             input_lengths,
             accept_lengths,

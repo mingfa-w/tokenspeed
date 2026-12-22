@@ -63,7 +63,11 @@ def _dsv41_input_types():
     try:
         from uni_ops.ops.ds_v41.baseline.attention import (
             IndexKeyInput as UniIndexKeyInput,
+        )
+        from uni_ops.ops.ds_v41.baseline.attention import (
             IndexQueryInput as UniIndexQueryInput,
+        )
+        from uni_ops.ops.ds_v41.baseline.attention import (
             PreparedIndexQuery as UniPreparedIndexQuery,
         )
 
@@ -73,6 +77,8 @@ def _dsv41_input_types():
     except ImportError:
         pass
     return tuple(key_types), tuple(query_types), tuple(prepared_types)
+
+
 from tokenspeed_kernel.ops.attention.mla._triton.dcp import normalize_dcp_partials
 from tokenspeed_kernel.workspace import retain_for_capture
 
