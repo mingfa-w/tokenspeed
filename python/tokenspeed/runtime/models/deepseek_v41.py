@@ -634,7 +634,7 @@ def _norm(x: torch.Tensor, norm: RMSNorm) -> torch.Tensor:
     if x.device.type == "npu":
         import uni_ops
 
-        return uni_ops.ds_v41_reference_norm(
+        return uni_ops.dsv41_reference_norm(
             x, norm.weight, norm.variance_epsilon, None
         )
     if x.is_cuda:
@@ -1362,7 +1362,7 @@ class DeepseekV41Compressor(nn.Module):
             elif x.device.type == "npu":
                 import uni_ops
 
-                projected = uni_ops.ds_v41_bf16_linear_fp32(
+                projected = uni_ops.dsv41_bf16_linear_fp32(
                     x.contiguous(), self.wkv_wgate.weight
                 )
             elif x.is_cuda:
