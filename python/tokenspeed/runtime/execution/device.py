@@ -639,8 +639,9 @@ class DeviceHandle:
         destinations whole), a D-node ``remote_prefill``'s slot preparation,
         the ``ForwardBatch``, and last the D-node remote prefill's pull, whose
         wait on the zeroing fence would otherwise hold the forward's launch
-        until the step in flight ends. (P-node ``remote_decode`` transfers
-        publish on the control thread off the forward queue.) The loop hands
+        until the step in flight ends. P-node ``remote_decode`` normally
+        publishes on the control thread. A host that stages the send on
+        the device thread hands it off before the forward. The loop hands
         the round over and does not branch on it.
 
         A store's ``request_pool_index`` names the victim's slot, which the
@@ -712,6 +713,9 @@ class DeviceHandle:
         fence = execution_plan.state_commit_fence
         peer = self._kv_transfer
         remote_decode = execution_plan.remote_decode
+        publish_decode = (
+            getattr(peer, "execute", None) if remote_decode is not None else None
+        )
         remote_prefill = execution_plan.remote_prefill
         local_decode_initializations = getattr(
             execution_plan, "local_decode_initializations", ()
@@ -723,7 +727,7 @@ class DeviceHandle:
             or folds
             or fence is not None
             or retirement_id is not None
-            or remote_decode is not None
+            or publish_decode is not None
             or remote_prefill is not None
             or local_decode_initializations
         ):
@@ -804,6 +808,11 @@ class DeviceHandle:
                 fence.record(stream)
                 landing_fences.append(fence)
 
+        # A staged send reads the completed prompt, whose draft is settled
+        # above. Let the transfer workers run during the next eager prefill.
+        if publish_decode is not None:
+            publish_decode(remote_decode)
+
         # A peer prefill needs destination slots even on a DP-idle round.
         if remote_prefill is not None:
             # D role: the prompt prefills on the peer; pull its KV into the
@@ -830,9 +839,6 @@ class DeviceHandle:
             # the prefill node's token when its RemotePrefillDoneEvent
             # landed, so masking continues from the right state.
             result = self._launch_forward(planned)
-
-        if remote_decode is not None and peer is not None and hasattr(peer, "execute"):
-            peer.execute(remote_decode)
 
         # A PD receive writes outside Device streams. Hand its landing fences
         # directly to the host outbox worker after launching the independent

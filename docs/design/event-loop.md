@@ -370,7 +370,12 @@ forward thread checks it did. On a Prefill rank, completed prompts'
 `plan.remote_decode` transfers have already passed their completion fence
 (target KV, drafter KV, and bootstrap candidates), so the control thread
 publishes them directly through `TransferPeer::send_remote_decode` off the
-forward queue. On a Prefill rank streaming layerwise, the forward thread arms
+forward queue. Older hosts stage the send for a zero-argument
+`remote_stream_ready()` callback. In that case the forward thread settles
+pending drafting and hands the completed prompt to the transfer workers
+before launching the next batch, including on rounds with no new forward.
+The control-thread path does not issue a second send.
+On a Prefill rank streaming layerwise, the forward thread arms
 the forward's chunks when it hands the plan over and counts the producer steps;
 the attention backends only tick the device counter (`StepCounter`).
 Each armed producer step gets one tick, after all of its cache writes have

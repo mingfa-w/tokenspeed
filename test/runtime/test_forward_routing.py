@@ -197,6 +197,29 @@ def test_decode_node_masks_local_batches_with_the_batch_grammar():
     assert trace[0][1] == "GRAMMAR"
 
 
+@pytest.mark.parametrize("forwards", [False, True])
+@pytest.mark.parametrize("has_send", [False, True])
+def test_staged_prefill_send_releases_completed_kv_before_next_batch(
+    forwards, has_send
+):
+    """A legacy host needs one handoff after drafting, even on a send-only round."""
+    trace = []
+
+    class StagedPeer(_PrefillPeer):
+        def execute(self, op):
+            trace.append(("publish", op.request_ids))
+
+    planned = _planned(num_extends=1) if forwards else None
+    completed = SimpleNamespace(request_ids=["done"]) if has_send else None
+    result = _execute(
+        _handle(trace, StagedPeer()), _plan(remote_decode=completed), planned
+    )
+    assert (result is not None) == forwards
+    if forwards:
+        assert trace.pop()[0] == "forward"
+    assert trace == (["settle", ("publish", ["done"])] if has_send else [])
+
+
 def test_prefill_node_does_not_publish_remote_decodes_on_the_forward_thread():
     """P role: completed prompts' remote decodes publish on the control thread
     off the forward queue; DeviceHandle launches only the forward."""

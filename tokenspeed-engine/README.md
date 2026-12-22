@@ -26,6 +26,11 @@ on the request path. The design rules of the loop are in
 | `ts-pd` | `tokenspeed-pd` | The PD transfer peer: the P/D handshake, room states, transfer workers and the per-round agreement on transfer progress; the routes, block manifests and copies between unequal Prefill and Decode rank sets; the bootstrap server the nodes rendezvous through; and EPD's embedding transfers from an encode node to the prefill ranks. |
 | `ts-host` | `tokenspeed-host` | The rank extension: the launching interpreter imports it, has `engine/rust_host.py` build the data plane and the scheduler, and runs the loop on its main thread and the data plane on its forward thread. An EPD encode rank runs the host's encode mode (`epd/encode_host.py`). |
 
+The bootstrap listener wakes on a connection or shutdown. Each connection
+has its own blocking HTTP handler, so a partial registration cannot stall
+other ranks' route lookups. Decode still checks the current route version
+when it connects to a Prefill node.
+
 The crates.io packages use the `tokenspeed-` prefix. Their Rust library names
 remain `ts_wire`, `ts_client`, and so on; the Python module remains `_native`,
 and the host launcher remains `ts-host`, backed by the `_host` extension. For example:

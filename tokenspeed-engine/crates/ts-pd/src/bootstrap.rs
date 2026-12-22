@@ -37,10 +37,7 @@ use std::{
     collections::HashMap,
     io::{BufRead, BufReader, Read, Write},
     net::{SocketAddr, TcpListener, TcpStream},
-    sync::{
-        atomic::{AtomicBool, Ordering},
-        Arc, Mutex,
-    },
+    sync::{Arc, Mutex},
     thread,
     time::Duration,
 };
@@ -55,8 +52,8 @@ const MAX_REQUEST_BYTES: usize = 4 << 20;
 /// How long one connection may take to send its request.
 const READ_TIMEOUT: Duration = Duration::from_secs(10);
 
-/// How often the accept loop checks for shutdown.
-const ACCEPT_POLL: Duration = Duration::from_millis(50);
+/// Avoid spinning on repeated accept failures (e.g. file descriptor exhaustion).
+const ACCEPT_BACKOFF: Duration = Duration::from_millis(50);
 
 /// What a source node registers besides its ranks' addresses.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -468,7 +465,7 @@ pub(crate) fn bind(port: u16) -> std::io::Result<TcpListener> {
 /// A running bootstrap server.
 pub struct BootstrapServer {
     port: u16,
-    stop: Arc<AtomicBool>,
+    stop: Option<tokio::sync::oneshot::Sender<()>>,
     thread: Option<thread::JoinHandle<()>>,
 }
 
@@ -478,43 +475,59 @@ impl BootstrapServer {
         let listener = bind(port)?;
         let port = listener.local_addr()?.port();
         listener.set_nonblocking(true)?;
-        let stop = Arc::new(AtomicBool::new(false));
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_io()
+            .enable_time()
+            .build()?;
+        let listener = {
+            let _guard = runtime.enter();
+            tokio::net::TcpListener::from_std(listener)?
+        };
+        let (stop, mut shutdown) = tokio::sync::oneshot::channel();
         let table = Arc::new(Mutex::new(Table {
             instance_id: crate::new_instance_id()?,
             ..Table::default()
         }));
-        let thread = {
-            let stop = stop.clone();
-            thread::Builder::new()
-                .name("ts-bootstrap".to_owned())
-                .spawn(move || {
-                    while !stop.load(Ordering::Relaxed) {
-                        match listener.accept() {
-                            Ok((stream, _)) => {
-                                let table = table.clone();
-                                let _ = stream.set_nonblocking(false);
-                                let spawned = thread::Builder::new()
-                                    .name("ts-bootstrap-conn".to_owned())
-                                    .spawn(move || serve(stream, registry, &table));
-                                if let Err(error) = spawned {
-                                    tracing::error!(%error, "cannot serve a bootstrap connection");
-                                }
-                            }
-                            Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
-                                thread::sleep(ACCEPT_POLL);
-                            }
+        let thread = thread::Builder::new()
+            .name("ts-bootstrap".to_owned())
+            .spawn(move || {
+                runtime.block_on(async move {
+                    loop {
+                        // Each Decode lookup checks the route version. Wake on arrival
+                        // even after an idle period, and let close interrupt the wait.
+                        let incoming = tokio::select! {
+                            biased;
+                            _ = &mut shutdown => break,
+                            accepted = listener.accept() => accepted,
+                        };
+                        let stream = match incoming.and_then(|(stream, _)| stream.into_std()) {
+                            Ok(stream) => stream,
                             Err(error) => {
                                 tracing::warn!(%error, "the bootstrap server failed to accept");
-                                thread::sleep(ACCEPT_POLL);
+                                tokio::select! {
+                                    _ = &mut shutdown => break,
+                                    _ = tokio::time::sleep(ACCEPT_BACKOFF) => continue,
+                                }
                             }
+                        };
+                        if let Err(error) = stream.set_nonblocking(false) {
+                            tracing::warn!(%error, "cannot set blocking mode on bootstrap socket");
+                            continue;
+                        }
+                        let table = table.clone();
+                        let spawned = thread::Builder::new()
+                            .name("ts-bootstrap-conn".to_owned())
+                            .spawn(move || serve(stream, registry, &table));
+                        if let Err(error) = spawned {
+                            tracing::error!(%error, "cannot serve a bootstrap connection");
                         }
                     }
-                })?
-        };
+                });
+            })?;
         tracing::info!(port, ?registry, "bootstrap server up");
         Ok(Self {
             port,
-            stop,
+            stop: Some(stop),
             thread: Some(thread),
         })
     }
@@ -526,7 +539,9 @@ impl BootstrapServer {
 
     /// Stop serving and release the port; idempotent.
     pub fn close(&mut self) {
-        self.stop.store(true, Ordering::Relaxed);
+        if let Some(stop) = self.stop.take() {
+            let _ = stop.send(());
+        }
         if let Some(thread) = self.thread.take() {
             let _ = thread.join();
         }
@@ -543,6 +558,7 @@ impl Drop for BootstrapServer {
 mod tests {
     use super::*;
     use crate::http;
+    use std::sync::atomic::{AtomicBool, Ordering};
 
     const TIMEOUT: Duration = Duration::from_secs(5);
 
@@ -559,6 +575,19 @@ mod tests {
             "rank_port": port,
             "engine_rank": engine_rank,
         })
+    }
+
+    #[test]
+    fn partial_client_does_not_block_lookups_or_close() {
+        let mut server = BootstrapServer::start(0, Registry::Addresses).unwrap();
+        let port = server.port();
+        let mut client = TcpStream::connect(("127.0.0.1", port)).unwrap();
+        client.write_all(b"GET /health HTTP/1.1\r\n").unwrap();
+        assert!(http::healthy(&url(&server, "/health"), TIMEOUT, TIMEOUT));
+        server.close();
+        server.close();
+        let replacement = BootstrapServer::start(port, Registry::Addresses).unwrap();
+        assert!(http::healthy(&url(&replacement, "/health"), TIMEOUT, TIMEOUT));
     }
 
     #[test]
