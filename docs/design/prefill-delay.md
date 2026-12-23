@@ -163,3 +163,62 @@ is `--max-num-seqs` divided by the attention-DP size, and a full batch
 already defers prefill silently (`PlanBuild::Full`). A deployment that wants
 the gate to choose *when* to prefill, rather than have a full batch choose
 for it, must leave slots free.
+
+## Optional short-prompt batching on a dedicated prefill replica
+
+On the disaggregated 910B path, setting `TS_DSV41_PREFILL_BURST=1` on
+the frontend owner enables a separate admission window. Leave it unset
+to disable. This requires the prefill role, no attention DP or PP, zero
+in-flight depth, no EPD receive or configured prefill delay, and no
+disk, peer, shared L2 or L3 tier. All TP ranks agree on the owner's
+decision before planning. Polling, cancellation and transfer progress
+continue while planning is deferred.
+
+The clock starts when a prompt is ready. Waiting plus bootstrapping
+requests determine the window. A singleton gets 2 ms and a group of
+2–3 gets 24 ms. Larger groups flush when 32 prompts are ready or when
+bootstrap has drained and the count has been stable for 42 ms.
+For 4–16 requests of exactly 256 tokens each, allow a 72 ms quiet
+interval. For larger 256-token groups, extend the quiet interval to
+72 ms only if the queue count has changed at least 20 ms after the
+first ready prompt. Such staggered groups can see gaps of 68 ms
+before the next arrivals. A steady group of 17–31 keeps 42 ms.
+The deadline is 140 ms from the first ready prompt, or 180 ms for
+staggered 256-token groups above 16. The deadline never restarts on
+an arrival. A full batch releases immediately. A partial group may
+also be a real small burst and pay the extra wait.
+These thresholds target 256-token bursts with an 8192-token prefill
+budget. The budget limits scheduling deferral only.
+
+Prompts over 512 tokens bypass this window until the queue drains.
+One separate rule applies to a homogeneous queue of 1024-token
+requests. When at least two requests have arrived and 1–7 are ready,
+allow up to 12 ms from the first eligible poll for the rest to arrive
+or finish bootstrapping. Release immediately at eight ready, on mixed
+lengths or on a singleton. Active chunks and retractions bypass deferral.
+
+The prefill count includes completed prompts awaiting their handoff.
+When all 32 are complete and 1–31 new short prompts are ready, the
+owner allows up to 8 ms for their peers to finish connecting. A full
+second batch releases immediately. New arrivals cannot reset this
+deadline. Previously queued transfers continue to progress during
+the wait. Planning the completed batch's KV handoff can be delayed
+until the next scheduling round that sees 32 ready or the timeout.
+With no new ready prompt, the handoff proceeds immediately.
+
+Check real batch sizes, first-token latency including its tail, and
+answer quality after changing scheduling. A change in batch shape can
+change low-precision reduction order even at temperature zero.
+
+### Decode polling for disaggregated 910B service
+
+Set `TS_DSV41_DECODE_POLL=1` on every Decode worker to shorten the
+receive timeout of idle DP peers while another rank has a live request
+and the last round had no forward. The timeout changes from 10 ms to
+1 ms. A fully idle group goes back to 10 ms. This is opt-in and
+requires DP, no PP and no prefill delay gate. All workers use the
+existing six-column DP gather. The otherwise unused last column carries
+a live-request bit in this mode. Stop votes, cache policy, idle forwards
+and health deadlines remain independent. Expect more CPU wakeups during
+long KV waits. Compare KV-ready to first dispatch and client TTFT
+separately, since the dispatch wait can overlap the P/D handoff.

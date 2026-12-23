@@ -159,6 +159,27 @@ fn decode_rows(bytes: &[u8]) -> Option<Vec<Vec<i32>>> {
 /// How long an idle loop waits for a request before checking `stop` again.
 const IDLE_WAIT: Duration = Duration::from_millis(10);
 
+// A rank waiting for KV cannot wake peers sleeping on their own frontend.
+// Use the previous DP vote so all idle peers poll promptly until the last
+// request drains. This does not change the idle/stop convergence predicates.
+fn decode_idle_wait(enabled: bool, idle: bool, rows: &[Vec<i64>]) -> Duration {
+    if enabled && idle && rows.iter().any(|row| row[5] != 0) {
+        Duration::from_millis(1)
+    } else {
+        IDLE_WAIT
+    }
+}
+
+#[test]
+fn only_a_pending_decode_shortens_idle_polling() {
+    let mut rows = vec![vec![0; 6]; 32];
+    assert_eq!(decode_idle_wait(true, true, &rows), IDLE_WAIT);
+    rows[13][5] = 1;
+    assert_eq!(decode_idle_wait(true, true, &rows).as_millis(), 1);
+    assert_eq!(decode_idle_wait(false, true, &rows), IDLE_WAIT);
+    assert_eq!(decode_idle_wait(true, false, &rows), IDLE_WAIT);
+}
+
 /// How long the scheduler's active page count is reused before it is taken
 /// again.
 const ACTIVE_PAGES_REFRESH: Duration = Duration::from_millis(100);
@@ -758,6 +779,9 @@ struct InFlight<P> {
     origins: Vec<RequestOrigin>,
 }
 
+#[path = "burst.rs"]
+mod burst;
+
 /// One rank's scheduling loop.
 pub struct EventLoop<D: DataPlane, F: Frontend> {
     /// Held for the whole round. A peer holder's endpoint answers from the
@@ -795,6 +819,8 @@ pub struct EventLoop<D: DataPlane, F: Frontend> {
     shared_l2: Option<Pool>,
     /// The peer clock the replica agreed on this round.
     peer_now_us: i64,
+    burst: Option<burst::Burst>,
+    burst_checked: bool,
     /// Admissions waiting for their grammars to compile, in arrival order.
     grammar_queue: Vec<(Submission, GrammarKey, Instant)>,
     /// The last cumulative prefix-hit counters reported, for deltas.
@@ -845,6 +871,8 @@ pub struct EventLoop<D: DataPlane, F: Frontend> {
     /// No attention-DP rank had a batch last round, so an idle rank may wait
     /// for requests without holding the others' collectives back.
     dp_idle: bool,
+    decode_poll: bool,
+    frontend_wait: Duration,
     /// Without L3, the forward permission the scheduler last received; it
     /// starts allowed. With L3 every round's tick carries it.
     forward_allowed: bool,
@@ -942,6 +970,20 @@ impl<D: DataPlane, F: Frontend> EventLoop<D, F> {
             startup_origin: false,
             stopping: false,
             replay_fences_required,
+            decode_poll: outputs.role() == crate::output::Role::Decode
+                && ranks.dp.is_some()
+                && ranks.pp.is_none()
+                && config.prefill_delay.is_none()
+                && std::env::var("TS_DSV41_DECODE_POLL").as_deref() == Ok("1"),
+            frontend_wait: IDLE_WAIT,
+            burst_checked: false,
+            burst: (outputs.role() == crate::output::Role::Prefill
+                && ranks.dp.is_none()
+                && ranks.pp.is_none()
+                && config.in_flight_depth == 0
+                && !config.epd_receive_enabled
+                && config.prefill_delay.is_none())
+                .then(burst::Burst::default),
             controls: Controls::new(config.controls.clone()),
             batch_logger: BatchLogger::new(config.batch_log.clone()),
             history: config
@@ -1559,7 +1601,7 @@ impl<D: DataPlane, F: Frontend> EventLoop<D, F> {
                 .then(|| {
                     self.health
                         .as_ref()
-                        .map_or(IDLE_WAIT, |health| health.idle_wait(IDLE_WAIT))
+                        .map_or(self.frontend_wait, |health| health.idle_wait(self.frontend_wait))
                 });
             let _span = profile::span("Frontend::receive");
             let mut received = submitted;
@@ -1777,15 +1819,19 @@ impl<D: DataPlane, F: Frontend> EventLoop<D, F> {
             }
         } else {
             busy |= self.shared_l2_round()?;
-            self.send_outputs_and_load(Vec::new());
+            let sizes = self.send_outputs_and_load(Vec::new());
             let allow_prefill = self.prefill_delay_allows_prefill();
-            busy |= self.plan_and_dispatch(
-                &mut stop,
-                &mut events,
-                &mut outputs,
-                &mut released,
-                allow_prefill,
-            )?;
+            // Keep receiving new requests and progressing transfers during
+            // the wait. In-flight depth must be zero in this mode.
+            if stop || !self.defer_short_prefill(sizes)? {
+                busy |= self.plan_and_dispatch(
+                    &mut stop,
+                    &mut events,
+                    &mut outputs,
+                    &mut released,
+                    allow_prefill,
+                )?;
+            }
             self.poll_transfers(&mut events, &mut outputs, &mut released)?;
         }
         if let Some(rid) = health_cancelled {
@@ -3010,6 +3056,11 @@ impl<D: DataPlane, F: Frontend> EventLoop<D, F> {
                 released.extend(failed.released);
             }
             return Ok(());
+        }
+        if let Some(burst) = &mut self.burst {
+            for spec in &specs {
+                burst.admit(spec.tokens.len());
+            }
         }
         // EPD: a received request's rows are rebuilt from the replica's
         // shards on the forward thread, in item order, before its first
@@ -4703,12 +4754,13 @@ impl<D: DataPlane, F: Frontend> EventLoop<D, F> {
         // prefill work the next round could take, and whether it would decode
         // instead. Gathered with the batch counts so every rank votes on the
         // same observations without a second collective. An engine without
-        // the gate publishes zeros and never pays the probe's scan.
+        // the gate never pays the probe's scan. On decode-only workers
+        // without a gate the last column can carry a live-request bit.
         let (wants_prefill, has_decode_work) = if self.config.prefill_delay.is_some() {
             let probe = self.scheduler.probe_prefill_gate();
             (probe.wants_prefill, probe.has_decode_work)
         } else {
-            (false, false)
+            (false, self.decode_poll && self.outputs.num_running() != 0)
         };
         let Some(world) = &self.ranks.dp else {
             self.dp_wants_prefill = vec![wants_prefill];
@@ -4745,8 +4797,12 @@ impl<D: DataPlane, F: Frontend> EventLoop<D, F> {
         }
         let any_work = rows.iter().any(|row| row[0] > 0);
         self.dp_idle = !any_work;
+        self.frontend_wait = decode_idle_wait(self.decode_poll, self.dp_idle, &rows);
         self.dp_wants_prefill = rows.iter().map(|row| row[4] != 0).collect();
-        self.dp_has_decode_work = rows.iter().map(|row| row[5] != 0).collect();
+        self.dp_has_decode_work = rows
+            .iter()
+            .map(|row| !self.decode_poll && row[5] != 0)
+            .collect();
         // The counter is rank-identical: it reads only the gathered rows.
         self.rounds_since_prefill =
             if rows.iter().any(|row| row[2] > 0) || !rows.iter().any(|row| row[1] > 0) {
@@ -4839,6 +4895,43 @@ impl<D: DataPlane, F: Frontend> EventLoop<D, F> {
             return true;
         }
         self.prefill_allowed() && self.scheduler.probe_prefill_gate().wants_prefill
+    }
+
+    fn defer_short_prefill(&mut self, sizes: Option<SchedulerSizes>) -> Result<bool, LoopError> {
+        if self.burst.is_none() {
+            return Ok(false);
+        }
+        let owner = self.owns_frontend();
+        if !self.burst_checked {
+            self.burst_checked = true;
+            let requested = owner
+                && self.l3.is_none()
+                && self.disk.is_none()
+                && self.peer.is_none()
+                && self.shared_l2.is_none()
+                && std::env::var("TS_DSV41_PREFILL_BURST").as_deref() == Ok("1");
+            if !self.replica_any(requested)? {
+                self.burst = None;
+                return Ok(false);
+            }
+            tracing::info!("short prefill batching enabled");
+        }
+        let mut hold = false;
+        if let (Some(sizes), Some(burst)) = (sizes, &mut self.burst) {
+            hold = burst.defer(
+                Instant::now(),
+                sizes.waiting,
+                sizes.bootstrapping,
+                sizes.prefilling,
+                sizes.decoding,
+                sizes.prefill_inflight,
+            ) && sizes.retracted == 0
+                && self
+                    .forward_health
+                    .as_ref()
+                    .is_none_or(|health| health.active.is_none());
+        }
+        self.replica_any(hold)
     }
 
     /// The pipeline's last stage's results of a forward: only it sampled;
