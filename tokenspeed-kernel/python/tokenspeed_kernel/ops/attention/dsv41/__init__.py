@@ -158,6 +158,24 @@ def _uni():
     return _UNI_OPS_CACHE
 
 
+def _bind_a2_operator(name: str, ascendc: str, tilelang: str):
+    """Resolve the host fast path using the service's explicit A2 backend."""
+    import os
+
+    from uni_ops.ops.ds_v41._shared.audit import observed
+    from uni_ops.runtime.binding import BoundOperator
+
+    backend = os.environ.get("TS_DSV41_A2_BACKEND", "ascendc")
+    if backend not in ("ascendc", "tilelang"):
+        raise ValueError("TS_DSV41_A2_BACKEND must be ascendc or tilelang")
+    return BoundOperator(
+        name,
+        tilelang if backend == "tilelang" else ascendc,
+        checked_by_leaf=True,
+        observer=observed(name),
+    )
+
+
 def _a2_enabled() -> bool:
     from uni_ops.policy import cached_env
 
@@ -349,14 +367,10 @@ def cache_gather(
         if _a2_enabled():
             fn = _A2_CACHE_GATHER
             if fn is None:
-                from uni_ops.ops.ds_v41._shared.audit import observed
-                from uni_ops.runtime.binding import BoundOperator
-
-                fn = _A2_CACHE_GATHER = BoundOperator(
+                fn = _A2_CACHE_GATHER = _bind_a2_operator(
                     "dsv41_cache_gather",
                     "ascendc_page_planar_gather_a2",
-                    checked_by_leaf=True,
-                    observer=observed("dsv41_cache_gather"),
+                    "tilelang_page_planar_gather_a2",
                 )
             return fn(cache, slots, cache_format, out)
         return u.dsv41_cache_gather(cache, slots, cache_format, out)
@@ -1216,14 +1230,10 @@ def index_topk(
         if _a2_enabled():
             fn = _A2_INDEX_TOPK
             if fn is None:
-                from uni_ops.ops.ds_v41._shared.audit import observed
-                from uni_ops.runtime.binding import BoundOperator
-
-                fn = _A2_INDEX_TOPK = BoundOperator(
+                fn = _A2_INDEX_TOPK = _bind_a2_operator(
                     "dsv41_index_topk",
                     "ascendc_paged_indexer_a2",
-                    checked_by_leaf=True,
-                    observer=observed("dsv41_index_topk"),
+                    "tilelang_runtime_indexer_a2",
                 )
             return fn(
                 index_q,

@@ -11,6 +11,15 @@ performant kernels for multi-silicon AI inference. It features:
 TokenSpeed-kernel is pip-installable on its own. Others can use it
 directly.
 
+## Ascend 910B DeepSeek V4.1
+
+On the A2 path, `TS_DSV41_A2_BACKEND=tilelang` explicitly binds UniOps
+TileLang implementations for paged cache gather and index selection. Set
+the same environment on all ranks before worker startup. Unset or
+`ascendc` keeps the original AscendC providers. A backend change requires
+new workers because the service caches bindings and captures device graphs.
+The native pipeline and non-NPU platforms are unaffected.
+
 ## Public API
 
 ```python
