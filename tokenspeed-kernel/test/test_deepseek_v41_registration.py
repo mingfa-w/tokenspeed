@@ -93,8 +93,24 @@ operations = (
     "rope_quantize_fp8_grouped",
     "dspark_rows", "dspark_anchors", "dspark_block",
 )
+common_operations = {
+    "cache_pack",
+    "cache_unpack",
+    "cache_scatter",
+    "cache_gather",
+    "selected_attention",
+    "index_topk",
+    "compressor_pool",
+    "swa_rope_scatter",
+    "rope_inplace",
+}
 registrations = [
-    ("triton_deepseek_v41_" + op, "deepseek_v41_" + op, "triton", "triton")
+    (
+        "triton_" + op if op in common_operations else "triton_deepseek_v41_" + op,
+        op if op in common_operations else "deepseek_v41_" + op,
+        "triton",
+        "triton",
+    )
     for op in operations
 ] + [
     ("triton_deepseek_v41_global_rope_scatter", "deepseek_v41_global_rope_scatter", "triton", "_triton.rope"),
