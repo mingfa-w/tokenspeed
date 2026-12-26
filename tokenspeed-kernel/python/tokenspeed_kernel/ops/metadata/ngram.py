@@ -370,7 +370,7 @@ def prepare_ngram_inputs(
     indexing; zero selects ragged indexing. All modes use this same operation.
     """
     if ids.device.type == "npu":
-        from uni_ops.ops.ds_v41.engram.ascendc.ngram import prepare
+        from uni_ops.ops.deepseek.v41.engram.ascendc.ngram import prepare
 
         return prepare(
             snapshots,
@@ -558,7 +558,7 @@ def commit_ngram_inputs(
     must remain alive through commit, including after embedding IDs are clamped.
     """
     if ids.device.type == "npu":
-        from uni_ops.ops.ds_v41.engram.ascendc.ngram import commit
+        from uni_ops.ops.deepseek.v41.engram.ascendc.ngram import commit
 
         return commit(
             slots,

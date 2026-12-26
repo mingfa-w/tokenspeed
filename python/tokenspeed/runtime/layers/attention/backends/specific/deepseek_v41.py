@@ -61,13 +61,13 @@ def _dsv41_input_types():
     query_types = [dsv41.IndexQueryInput]
     prepared_types = [dsv41.PreparedIndexQuery]
     try:
-        from uni_ops.ops.ds_v41.baseline.attention import (
+        from uni_ops.ops.deepseek.v41.baseline.attention import (
             IndexKeyInput as UniIndexKeyInput,
         )
-        from uni_ops.ops.ds_v41.baseline.attention import (
+        from uni_ops.ops.deepseek.v41.baseline.attention import (
             IndexQueryInput as UniIndexQueryInput,
         )
-        from uni_ops.ops.ds_v41.baseline.attention import (
+        from uni_ops.ops.deepseek.v41.baseline.attention import (
             PreparedIndexQuery as UniPreparedIndexQuery,
         )
 
@@ -2154,7 +2154,7 @@ class DeepseekV41AttentionBackend(AttentionBackend):
             and windows == [(0, n, None)]
         ):
             if positions.device.type == "npu":
-                from uni_ops.ops.ds_v41.baseline.attention import (
+                from uni_ops.ops.deepseek.v41.baseline.attention import (
                     SelectionSlots as UniSelectionSlots,
                 )
 

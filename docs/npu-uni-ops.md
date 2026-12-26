@@ -31,7 +31,7 @@ remains a TokenSpeed compatibility boundary; importing uni-ops does not apply
 its global Triton patches.
 
 NPU request positions and fused decode input preparation dispatch to
-`uni_ops.ops.ds_v41.execution_metadata`. The host retains buffer allocation and
+`uni_ops.ops.metadata.sequence_metadata`. The host retains buffer allocation and
 calling conventions; device arithmetic and Triton launches belong to uni-ops.
 This applies to eager execution and captured NPU graphs.
 

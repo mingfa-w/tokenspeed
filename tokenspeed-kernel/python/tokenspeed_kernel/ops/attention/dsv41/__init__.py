@@ -162,7 +162,7 @@ def _bind_a2_operator(name: str, ascendc: str, tilelang: str):
     """Resolve the host fast path using the service's explicit A2 backend."""
     import os
 
-    from uni_ops.ops.ds_v41._shared.audit import observed
+    from uni_ops.ops.deepseek.v41._shared.audit import observed
     from uni_ops.runtime.binding import BoundOperator
 
     backend = os.environ.get("TS_DSV41_A2_BACKEND", "ascendc")
@@ -1178,16 +1178,16 @@ def index_topk(
         types_bundle = _UNI_TYPES_CACHE
         if types_bundle is None:
             from tokenspeed_kernel.ops.attention.dsv41._metadata import IndexMetadata
-            from uni_ops.ops.ds_v41.baseline.attention import (
+            from uni_ops.ops.deepseek.v41.baseline.attention import (
                 IndexQueryInput as UniIndexQueryInput,
             )
-            from uni_ops.ops.ds_v41.baseline.attention import (
+            from uni_ops.ops.deepseek.v41.baseline.attention import (
                 PreparedIndexQuery as UniPreparedIndexQuery,
             )
-            from uni_ops.ops.ds_v41.baseline.attention import (
+            from uni_ops.ops.deepseek.v41.baseline.attention import (
                 SelectionSlots as UniSelectionSlots,
             )
-            from uni_ops.ops.ds_v41.baseline.metadata import (
+            from uni_ops.ops.deepseek.v41.baseline.metadata import (
                 IndexMetadata as UniIndexMetadata,
             )
 
@@ -2578,7 +2578,7 @@ def new_index_metadata(
     scoring; dense scoring ignores it.
     """
     if page_table.device.type == "npu":
-        from uni_ops.ops.ds_v41.baseline.metadata import (
+        from uni_ops.ops.deepseek.v41.baseline.metadata import (
             new_index_metadata as uni_new_index_metadata,
         )
 
