@@ -31,10 +31,24 @@ from functools import partial
 
 import torch
 
+# When backend autoload is disabled, importing torch alone does not attach the
+# NPU namespace. Load torch-npu before selecting the vendor Triton adapter so
+# Ascend runs use triton_ascend instead of the GPU-only tokenspeed_triton path.
+if not hasattr(torch, "npu"):
+    try:
+        import torch_npu  # noqa: F401
+    except ImportError:
+        pass
+
 _IS_NPU = hasattr(torch, "npu") and torch.npu.is_available()
 
 if _IS_NPU:
-    from tokenspeed_kernel_npu._triton import libdevice, proton, tl, triton
+    from tokenspeed_kernel.thirdparty.triton_ascend._triton import (
+        libdevice,
+        proton,
+        tl,
+        triton,
+    )
 
     # Gluon and tensor descriptors belong to the CUDA/ROCm vendor package.
     # Keep GPU registrations importable without requiring that package.

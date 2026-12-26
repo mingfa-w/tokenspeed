@@ -61,7 +61,9 @@ class KVArgs:
         )
         # Bootstrap compares the logical layout across ranks. Physical bindings
         # are rank-local and belong only to the transfer endpoint contract.
-        return dataclasses.replace(layout, field_addresses=None)
+        return dataclasses.replace(
+            layout, field_addresses=None, registration_regions=None
+        )
 
 
 def get_kv_args(

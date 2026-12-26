@@ -42,16 +42,52 @@ from the replay start, and never write the global/index rows the hit already
 holds (``V41Metadata.global_write_floor``).
 """
 
+import functools
 import logging
+import weakref
 from collections.abc import Mapping
+from contextlib import contextmanager
 from dataclasses import dataclass
 from typing import NamedTuple
 
 import torch
-from tokenspeed_kernel.ops.attention.dsv4._triton.dcp import normalize_dcp_partials
 
-from tokenspeed.runtime.configs.model_config import AttentionArch
+
+@functools.cache
+def _deepseek_v41_input_types():
+    from tokenspeed_kernel.ops.attention import deepseek_v41
+
+    key_types = [deepseek_v41.IndexKeyInput]
+    query_types = [deepseek_v41.IndexQueryInput]
+    prepared_types = [deepseek_v41.PreparedIndexQuery]
+    try:
+        from uni_ops.ops.deepseek.v41.baseline.attention import (
+            IndexKeyInput as UniIndexKeyInput,
+        )
+        from uni_ops.ops.deepseek.v41.baseline.attention import (
+            IndexQueryInput as UniIndexQueryInput,
+        )
+        from uni_ops.ops.deepseek.v41.baseline.attention import (
+            PreparedIndexQuery as UniPreparedIndexQuery,
+        )
+
+        key_types.append(UniIndexKeyInput)
+        query_types.append(UniIndexQueryInput)
+        prepared_types.append(UniPreparedIndexQuery)
+    except ImportError:
+        pass
+    return tuple(key_types), tuple(query_types), tuple(prepared_types)
+
+
+from tokenspeed_kernel.ops.attention.mla._triton.dcp import normalize_dcp_partials
+from tokenspeed_kernel.workspace import retain_for_capture
+
 from tokenspeed.runtime.distributed.comm_ops import all_gather, token_all_gather
+from tokenspeed.runtime.execution.breakable_cuda_graph import (
+    BreakableCapture,
+    break_point,
+    scrub_padding_tail,
+)
 from tokenspeed.runtime.execution.forward_batch_info import ForwardMode
 from tokenspeed.runtime.execution.query_shard import QueryShardPlan
 from tokenspeed.runtime.layers.attention.backends.base import AttentionBackend
@@ -91,13 +127,19 @@ from tokenspeed.runtime.layers.attention.prefill_head_exchange import (
     should_exchange_prefill_heads,
 )
 from tokenspeed.runtime.layers.attention.query_partition import InterleavedQueryPlan
-from tokenspeed.runtime.layers.attention.registry import register_backend
 from tokenspeed.runtime.layers.paged_attention import QueryShardGather
 from tokenspeed.runtime.utils.host_sync import allow_host_sync
 
 # Initial long-prefill thresholds; tune with query count and visible history.
 _INDEXER_PARTITION_MIN_QUERIES = 4096
 _INDEXER_PARTITION_MIN_HISTORY = 8192
+# Bound per-launch MQA scoring / selection rows so >8K chunks stay below
+# tensor-core power/thermal downclocking thresholds and limit scratch.
+V41_INDEXER_MAX_QUERY_CHUNK = 8192
+
+
+def _indexer_query_chunk_size(rows: int) -> int:
+    return min(V41_INDEXER_MAX_QUERY_CHUNK, max(1, rows))
 
 
 class V41CompressorPlan(NamedTuple):
@@ -148,6 +190,115 @@ class V41Metadata:
     # [bs] first position whose global/index rows this forward may write; rows
     # below it (a prefix hit's replay window) are read-only. None on decode.
     global_write_floor: torch.Tensor | None
+
+
+def _pinned_upload_allowed() -> bool:
+    """Whether host metadata may reach the device through pinned staging.
+
+    Freeing a pinned source after its asynchronous copy leaves a CUDA event
+    that the pinned allocator's background thread queries. During a breakable
+    capture that query lands in the next graph segment and invalidates it, so
+    eager breaks then upload synchronously from pageable memory. Replays and
+    eager forwards upload asynchronously.
+    """
+    return BreakableCapture.current() is None
+
+
+class V41PrefillStage:
+    """Shared bucket-sized coordinate buffers for all V4.1 prefill layers.
+
+    Only the old SWA prefix can grow independently of the token bucket. Its
+    gather reads the live slots and workspace addresses from the descriptor.
+    """
+
+    def __init__(self, device, capacity, ratios):
+        # All integer fields share one backing so the bucket tail takes one fill.
+        first_pair = 2 + int(1 in ratios)
+        fields = first_pair + (6 if 2 in ratios else 0)
+        self.rows = torch.empty((fields, capacity), device=device, dtype=torch.int64)
+        self.positions, self.swa_slots = self.rows[:2].unbind()
+        self.source_slots = self.rows[2] if 1 in ratios else None
+        self.pair_rows = self.rows[first_pair:] if 2 in ratios else None
+        self.pairs: V41CompressorPlan | None = None
+        self.pair_slots: torch.Tensor | None = None
+        if self.pair_rows is not None:
+            self.pair_slots, *coordinates = self.pair_rows.unbind()
+            self.pairs = V41CompressorPlan(
+                self.rows.new_empty(capacity, dtype=torch.bool), *coordinates
+            )
+        self.descriptor = self.rows.new_empty(6)
+        self.counts = self.descriptor[4:]
+        self.live_rows = self.counts[1:]
+        self._prefix_workspace = self.rows.new_empty(
+            (1, V41_HEAD_DIM), dtype=torch.bfloat16
+        )
+        self.prefix = self._prefix_workspace[:0]
+        self._prefix_slots = self.positions[:0]
+        self._decoder_swa_workspace: weakref.ReferenceType[torch.Tensor] | None = None
+        self.swa_current: torch.Tensor | None = None
+
+    def decoder_swa_current(self, rows: int) -> torch.Tensor | None:
+        """Borrow the captured decoder workspace for this many rows, if it fits."""
+        ref = self._decoder_swa_workspace
+        workspace = ref() if ref is not None else None
+        if rows and BreakableCapture.current() is not None:
+            # The decoder captures its widest bucket first. Each graph owns the
+            # address it recorded, even if a later capture needs a larger one.
+            if workspace is None or rows > workspace.shape[0]:
+                workspace = self.rows.new_empty(
+                    (rows, V41_HEAD_DIM), dtype=torch.bfloat16
+                )
+                self._decoder_swa_workspace = weakref.ref(workspace)
+            retain_for_capture(workspace)
+        if workspace is not None and rows <= workspace.shape[0]:
+            return workspace[:rows]
+        return None
+
+    def refresh(
+        self, meta, capacity, source_slots, pair_slots, prefix_slots, prefill_rows
+    ):
+        live = meta.positions.numel()
+        if not live <= capacity <= self.rows.shape[1]:
+            raise ValueError("V4.1 stage rows exceed the token bucket")
+        sources = [meta.positions, meta.swa_write_slots]
+        if source_slots is not None:
+            sources.append(source_slots)
+        if pair_slots is not None:
+            plan = meta.compressor
+            sources.extend((pair_slots, *plan[1:]))
+            self.pairs.active[:live].copy_(plan.active)
+            self.pairs.active[live:capacity].zero_()
+        dst = self.rows[: len(sources)]
+        if live:
+            torch._foreach_copy_(list(dst[:, :live].unbind()), sources)
+        dst[:, live:capacity].fill_(-1)
+        count = prefix_slots.numel()
+        if count > self._prefix_workspace.shape[0]:
+            self._prefix_workspace = self._prefix_workspace.new_empty(
+                (count, V41_HEAD_DIM)
+            )
+        self.prefix = self._prefix_workspace[:count]
+        # The gather dereferences these after refresh returns. Retain them until
+        # the next refresh and cover an allocator reuse on another CUDA stream.
+        self._prefix_slots = prefix_slots.contiguous()
+        stream = torch.cuda.current_stream(self.descriptor.device)
+        self._prefix_slots.record_stream(stream)
+        self._prefix_workspace.record_stream(stream)
+        async_copy = _pinned_upload_allowed()
+        host = torch.tensor(
+            [
+                self._prefix_slots.data_ptr(),
+                self._prefix_workspace.data_ptr(),
+                count,
+                self._prefix_workspace.shape[0],
+                prefill_rows,
+                live,
+            ],
+            dtype=torch.int64,
+            device="cpu",
+            pin_memory=async_copy,
+        )
+        self.descriptor.copy_(host, non_blocking=async_copy)
 
 
 class V41PrefillSpan(NamedTuple):
@@ -249,9 +400,21 @@ class V41PrefillRequestPlan:
 
 @dataclass
 class V41SWAQueryPlan:
+    """Prefill SWA query plan shared across all KV owners of one query window.
+
+    Attributes:
+        positions: [queries] logical token positions of the query window.
+        request_indices: [queries] batch-table row indices matching positions.
+        requests: Per-request SWA prefix slots and workspace row indices.
+        prefix_slots: [prefix] old SWA prefix cache slots in request order.
+        clamped_positions_i32: [queries] contiguous int32 positions clamped at 0.
+    """
+
     positions: torch.Tensor
     request_indices: torch.Tensor
     requests: tuple[V41PrefillRequestPlan, ...]
+    prefix_slots: torch.Tensor
+    clamped_positions_i32: torch.Tensor
 
 
 @dataclass
@@ -259,7 +422,8 @@ class V41PrefillBatch:
     """Prefill requests sharing one attention call over one KV workspace.
 
     Workspace rows are [every request's owner history | every request's SWA
-    keys]. Row tensors are fixed for every layer sharing the plan and owner.
+    keys]. Row tensors are fixed for every layer sharing the plan and the
+    owner's compression ratio.
     """
 
     kv_rows: int
@@ -269,46 +433,34 @@ class V41PrefillBatch:
     histories: tuple[tuple[V41PrefillRequestPlan, int, int], ...]
     # Local query rows in call order; None when no request has local queries.
     query_rows: slice | torch.Tensor | None
-    prefix_source: torch.Tensor
-    prefix_target: torch.Tensor
-    current_source: torch.Tensor
-    current_target: torch.Tensor
+    # Rows copied into the workspace: old SWA prefix rows (indexing the
+    # plan's prefix_slots order) and step rows (indexing the SWA input). A
+    # slice when the rows are consecutive, None when there are none.
+    prefix_source: slice | torch.Tensor | None
+    prefix_target: slice | torch.Tensor | None
+    current_source: slice | torch.Tensor | None
+    current_target: slice | torch.Tensor | None
     # [queries, WINDOW] workspace rows of each query's SWA keys, -1 for none.
     swa_indices: torch.Tensor
     # [queries] first workspace row of each query's owner history.
     history_base: torch.Tensor
+    # (slots, dst_start, dst_stop) per active request with prefix slots.
+    prefix_spans: tuple[tuple[torch.Tensor, int, int], ...]
 
 
 @dataclass
 class V41PrefillLayout:
-    """Batched prefill attention addressing for one SWA plan and KV owner."""
+    """Batched prefill attention addressing for one SWA plan and ratio.
+
+    KV owners with the same compression ratio address histories of the same
+    length through the same cache group, so they share batches and history
+    slots; each owner still gathers its histories from its own cache.
+    """
 
     plan: V41SWAQueryPlan
-    # Every request's old SWA prefix slots, gathered once per layer.
-    prefix_slots: torch.Tensor
     batches: tuple[V41PrefillBatch, ...]
     # Per batch: owner history slots in workspace order (replicated cache).
     history_slots: tuple[torch.Tensor | None, ...]
-
-
-def zeroed_fused_output(
-    q: torch.Tensor, groups: int, rows: int
-) -> tuple[torch.Tensor, torch.Tensor]:
-    """Zeroed grouped FP8 attention output in the fused kernel's own layout.
-
-    Batches of one prefill step fill disjoint rows, so the destination has to
-    match what the kernel returns for one batch. The codes are contiguous
-    [rows, groups, group width]. The scales keep the fused kernel's scale
-    layout: allocated as [groups, scale words, rows padded to four] and viewed
-    back to [rows, groups, scale words], which leaves the row stride at one.
-    Zeroed codes read as zero under any scale, as the zeroed BF16 output of the
-    step-by-step path does.
-    """
-    width = q.shape[1] * q.shape[2] // groups
-    codes = q.new_zeros((rows, groups, width), dtype=torch.float8_e4m3fn)
-    padded = (rows + 3) // 4 * 4
-    scales = q.new_zeros((groups, width // 128, padded), dtype=torch.int32)
-    return codes, scales.transpose(1, 2)[:, :rows].transpose(0, 1)
 
 
 @dataclass
@@ -322,6 +474,25 @@ class V41IndexGeometry:
     table: torch.Tensor
     lengths: torch.Tensor
     kernel_metadata: object | None
+
+
+def _copy_rows(
+    dst: torch.Tensor,
+    target: slice | torch.Tensor | None,
+    src: torch.Tensor | None,
+    source: slice | torch.Tensor | None,
+) -> None:
+    """Copy src[source] into dst[target]; slices copy views, tensors index.
+
+    None for target means no rows; source then is None too.
+    """
+    if target is None:
+        return
+    rows = src[source] if isinstance(source, slice) else src.index_select(0, source)
+    if isinstance(target, slice):
+        dst[target].copy_(rows)
+    else:
+        dst.index_copy_(0, target, rows)
 
 
 class DeepseekV41AttentionBackend(AttentionBackend):
@@ -338,6 +509,8 @@ class DeepseekV41AttentionBackend(AttentionBackend):
     def __init__(self, config: AttnConfig, spec: DeepseekV41Config) -> None:
         super().__init__(config, spec)
         self._attention_exchange_layers: set[int] = set()
+        self.prefill_stage: V41PrefillStage | None = None
+        self._prefill_storage: V41PrefillStage | None = None
         self.kvp_size = config.kvp_size
         self.kvp_rank = config.kvp_rank
         self.kvp_group = config.kvp_group
@@ -373,7 +546,7 @@ class DeepseekV41AttentionBackend(AttentionBackend):
         self.forward_metadata: V41Metadata | None = None
         self.forward_prefill_metadata: V41Metadata | None = None
         self.forward_decode_metadata: V41Metadata | None = None
-        self._decode_views_by_bs: dict[int, V41Metadata] = {}
+        self._decode_views_by_shape: dict[tuple[int, int], V41Metadata] = {}
         self._decode_buffers: V41Metadata | None = None
         self._max_decode_bs = 0
         self._swa_plans: dict[tuple[ForwardMode, int], V41SWAQueryPlan] = {}
@@ -387,6 +560,13 @@ class DeepseekV41AttentionBackend(AttentionBackend):
             tuple[int, int], tuple[torch.Tensor, torch.Tensor | None, object]
         ] = {}
         self._prepared_selections: dict[tuple, tuple] = {}
+        # Decode SWA rows a layer wrote before its forward_v41
+        # (write_decode_swa), keyed like _prepared_selections: positions and
+        # requests pin the ids in the key, and forward_v41 checks it attends
+        # the rows written.
+        self._prepared_swa_writes: dict[
+            tuple, tuple[torch.Tensor, torch.Tensor, torch.Tensor]
+        ] = {}
         self._index_geometry: dict[tuple, V41IndexGeometry] = {}
         self._in_model_forward = False
         # Batched prefill attention packs requests' owner histories and SWA
@@ -399,12 +579,21 @@ class DeepseekV41AttentionBackend(AttentionBackend):
             spec.compress_ratios,
         )
         self._prefill_kv: torch.Tensor | None = None
-        # Batch addressing per (SWA plan, owner); cleared with the SWA plans.
+        # Batch addressing per (SWA plan, compression ratio); cleared with the
+        # SWA plans.
         self._prefill_layouts: dict[tuple[int, int], V41PrefillLayout] = {}
-        # Batch whose owner histories the workspace holds. Layers reading the
-        # same owner skip that gather; any global write or other batch, and
-        # every layout reset, clears it.
-        self._prefill_kv_batch: V41PrefillBatch | None = None
+        # (owner, batch) whose rows the workspace holds; owners of one ratio
+        # share batches, and SWA-only layers (owner -1) overwrite the history
+        # rows. A layer reading the same owner and batch skips the history
+        # gather; any global write and every layout reset clears it.
+        self._prefill_kv_batch: tuple[int, V41PrefillBatch] | None = None
+        # Workspace attention indices per batch, keyed by id(batch): (batch,
+        # logical rows, global slots, indices). Reuse layers read their source's
+        # selection tensors, so one build serves them. Index scratch: it lives
+        # as long as _index_geometry.
+        self._prefill_indices: dict[
+            int, tuple[V41PrefillBatch, torch.Tensor, torch.Tensor, torch.Tensor]
+        ] = {}
         self._local_decode_selections: dict[tuple, tuple] = {}
         self._partitioned_index_layers: set[int] = set()
 
@@ -434,7 +623,28 @@ class DeepseekV41AttentionBackend(AttentionBackend):
             if not specs[gid].replayable:
                 raise ValueError(f"V4.1 {gid} must be a replayable group")
 
+        # V4.1 readers consume raw group page IDs at stored-row granularity,
+        # not the router's logical-token atom pages. Limit only the fields this
+        # layer view actually reads; compressor tails are addressed in int64.
+        read_groups = {
+            cache_pool.arena.plan.field(field_id).group_id
+            for (_, plane), field_id in cache_pool.layer_fields.items()
+            if plane in {"swa", "global_kv"}
+        }
+        for gid in read_groups:
+            page_count = (
+                cache_pool.arena.runtime_contract.virtual_block_counts[gid]
+                if gid in (V41_GLOBAL_R1_GROUP_ID, V41_GLOBAL_R2_GROUP_ID)
+                else cache_pool.arena.cache_group_page_counts[gid]
+            )
+            max_read_slot = page_count * V41_GROUP_GEOMETRY[gid][0] - 1
+            if max_read_slot > torch.iinfo(torch.int32).max:
+                raise ValueError(
+                    f"V4.1 {gid} attention read slot {max_read_slot} exceeds int32"
+                )
+
     def _publish_cache_pool(self, cache_pool: CachePool) -> None:
+        self.prefill_stage = self._prefill_storage = None
         super()._publish_cache_pool(cache_pool)
         self._kvp_tables_cpu = {}
         # Allocated once with the pool (the recipe reserves it); every layer
@@ -447,7 +657,7 @@ class DeepseekV41AttentionBackend(AttentionBackend):
         self.forward_metadata = None
         self.forward_prefill_metadata = None
         self.forward_decode_metadata = None
-        self._decode_views_by_bs.clear()
+        self._decode_views_by_shape.clear()
         self._decode_buffers = None
         self._max_decode_bs = 0
         self._swa_plans.clear()
@@ -460,7 +670,9 @@ class DeepseekV41AttentionBackend(AttentionBackend):
         self._decode_schedules.clear()
         self._local_decode_selections.clear()
         self._prepared_selections.clear()
+        self._prepared_swa_writes.clear()
         self._index_geometry.clear()
+        self._prefill_indices.clear()
 
     def init_cuda_graph_state(
         self,
@@ -516,13 +728,17 @@ class DeepseekV41AttentionBackend(AttentionBackend):
             global_write_floor=None,
         )
 
-    def _decode_view(self, bs: int) -> V41Metadata:
+    def _decode_view(self, bs: int, num_tokens: int | None = None) -> V41Metadata:
         if self._decode_buffers is None or not 0 <= bs <= self._max_decode_bs:
             raise ValueError("V4.1 decode batch exceeds initialized capacity")
-        if bs not in self._decode_views_by_bs:
-            b = self._decode_buffers
+        if num_tokens is None:
             num_tokens = bs * self.spec_num_tokens
-            self._decode_views_by_bs[bs] = V41Metadata(
+        if not 0 <= num_tokens <= self._decode_buffers.positions.numel():
+            raise ValueError("V4.1 query rows exceed initialized capacity")
+        key = (bs, num_tokens)
+        if key not in self._decode_views_by_shape:
+            b = self._decode_buffers
+            self._decode_views_by_shape[key] = V41Metadata(
                 {gid: t[:bs] for gid, t in b.block_tables.items()},
                 b.positions[:num_tokens],
                 b.request_indices[:num_tokens],
@@ -535,7 +751,7 @@ class DeepseekV41AttentionBackend(AttentionBackend):
                 b.compressor.window(0, num_tokens),
                 None,
             )
-        return self._decode_views_by_bs[bs]
+        return self._decode_views_by_shape[key]
 
     def _check_tables(self, block_tables: Mapping[str, torch.Tensor], bs: int) -> None:
         for gid in V41_GROUP_GEOMETRY:
@@ -557,18 +773,30 @@ class DeepseekV41AttentionBackend(AttentionBackend):
         for_graph_replay: bool,
         **kwargs,
     ) -> None:
+        self.prefill_stage = None
         if self.kvp_size > 1 and kwargs.get("num_extends", 0):
             raise NotImplementedError("V4.1 KVP does not support mixed decode batches")
         # The target runner omits num_extends on pure decode; mixed/draft
         # refresh callers can name the leading extend window explicitly.
         num_extends = kwargs.pop("num_extends", 0)
-        # The configured width owns the shape even for callers that supply only
-        # request metadata. The runner's explicit packed count must agree.
-        if "num_tokens" in kwargs and kwargs["num_tokens"] != bs * self.spec_num_tokens:
-            raise ValueError("V4.1 num_tokens must equal batch size times verify width")
+        query_start_loc = kwargs.pop("decode_query_indptr", None)
+        num_tokens = kwargs.pop("num_tokens", bs * self.spec_num_tokens)
+        if query_start_loc is None:
+            if num_tokens != bs * self.spec_num_tokens:
+                raise ValueError(
+                    "V4.1 num_tokens must equal batch size times verify width"
+                )
+        elif self.kvp_size > 1 or num_extends:
+            # KVP's indexer currently constructs host spans with fixed strides.
+            # Refuse a packed window until that consumer takes device boundaries.
+            raise NotImplementedError(
+                "V4.1 packed decode requires KVP1 and pure decode"
+            )
         del for_graph_replay, kwargs
         self._prepared_selections.clear()
+        self._prepared_swa_writes.clear()
         self._index_geometry.clear()
+        self._prefill_indices.clear()
         self._decode_schedules.clear()
         self._local_decode_selections.clear()
         if not forward_mode.is_decode_or_idle():
@@ -583,7 +811,7 @@ class DeepseekV41AttentionBackend(AttentionBackend):
             self._swa_plans.clear()
             self._prefill_layouts.clear()
             self._prefill_kv_batch = None
-        meta = self._decode_view(bs)
+        meta = self._decode_view(bs, num_tokens)
         from tokenspeed_kernel.ops.attention.mla._triton.page_table import (
             copy_page_table,
         )
@@ -598,7 +826,7 @@ class DeepseekV41AttentionBackend(AttentionBackend):
         meta.num_extends = num_extends
         self.forward_metadata = self.forward_decode_metadata = meta
         self._prefill_query_shard = None
-        from tokenspeed_kernel.ops.attention.dsv41 import decode_rows
+        from tokenspeed_kernel.ops.attention.deepseek_v41 import decode_rows
 
         decode_rows(
             seq_lens,
@@ -610,6 +838,7 @@ class DeepseekV41AttentionBackend(AttentionBackend):
             actual_bs,
             num_extends,
             self.spec_num_tokens,
+            query_start_loc=query_start_loc,
         )
         self._prepare_compressor(meta)
         self._refresh_decode_window(meta)
@@ -622,7 +851,7 @@ class DeepseekV41AttentionBackend(AttentionBackend):
             self.sparse_topk.clear()
 
     def _prepare_compressor(self, metadata: V41Metadata) -> None:
-        from tokenspeed_kernel.ops.attention.dsv41 import compressor_metadata
+        from tokenspeed_kernel.ops.attention.deepseek_v41 import compressor_metadata
 
         gid = V41_COMPRESSOR_TAIL_GROUP_ID
         compressor_metadata(
@@ -647,7 +876,7 @@ class DeepseekV41AttentionBackend(AttentionBackend):
             ``[n, 128]`` int32 slots of positions ``p-127..p`` (``-1`` before
             the sequence start) and the ``[n]`` int32 count of live rows.
         """
-        from tokenspeed_kernel.ops.attention.dsv41 import decode_window
+        from tokenspeed_kernel.ops.attention.deepseek_v41 import decode_window
 
         if V41_GROUP_GEOMETRY[group_id] != V41_GROUP_GEOMETRY[V41_SWA_GROUP_ID]:
             raise ValueError(f"{group_id} does not have the SWA row geometry")
@@ -678,7 +907,7 @@ class DeepseekV41AttentionBackend(AttentionBackend):
         rows [p-127, p-1] of a decoding request are retained (or replayed) by
         construction, so nothing here reads back to the host.
         """
-        from tokenspeed_kernel.ops.attention.dsv41 import decode_window
+        from tokenspeed_kernel.ops.attention.deepseek_v41 import decode_window
 
         n = metadata.positions.numel()
         if not n:
@@ -699,9 +928,10 @@ class DeepseekV41AttentionBackend(AttentionBackend):
 
         A pageable upload blocks until the copy engine reaches it, i.e. until
         the round in flight drains; pinned staging makes it stream-ordered
-        and asynchronous. CPU backends (tests) take the plain path.
+        and asynchronous. CPU backends (tests) and eager breaks during a
+        breakable capture (see _pinned_upload_allowed) take the plain path.
         """
-        if torch.device(self.device).type != "cuda":
+        if torch.device(self.device).type != "cuda" or not _pinned_upload_allowed():
             return torch.tensor(values, dtype=torch.int64, device=self.device)
         return torch.tensor(values, dtype=torch.int64, pin_memory=True).to(
             self.device, non_blocking=True
@@ -726,6 +956,7 @@ class DeepseekV41AttentionBackend(AttentionBackend):
         query_shard: QueryShardPlan | None,
         **kwargs,
     ) -> None:
+        self.prefill_stage = None
         if query_shard is not None:
             if (
                 not forward_mode.is_extend()
@@ -762,7 +993,9 @@ class DeepseekV41AttentionBackend(AttentionBackend):
         self._prefill_layouts.clear()
         self._prefill_kv_batch = None
         self._prepared_selections.clear()
+        self._prepared_swa_writes.clear()
         self._index_geometry.clear()
+        self._prefill_indices.clear()
         self._decode_schedules.clear()
         self._local_decode_selections.clear()
         if not 0 <= num_extends <= bs:
@@ -1166,22 +1399,185 @@ class DeepseekV41AttentionBackend(AttentionBackend):
         Remote selections are valid: materialized history is addressed by the
         logical IDs, not these virtual slots. Writes use local cache_slots.
         """
-        gid = self._owner_group(owner)
-        ratio = self.spec.compress_ratios[owner]
-        from tokenspeed_kernel.ops.attention.dsv41 import global_slots
+        from tokenspeed_kernel.ops.attention.deepseek_v41 import global_slots
 
         return global_slots(
             logical_rows,
             positions,
             request_indices,
+            *self._global_slot_table(owner, forward_mode),
+        )
+
+    def _global_slot_table(self, owner: int, forward_mode: ForwardMode):
+        """The owner's (block table, ratio, page bound) global slots resolve with."""
+        gid = self._owner_group(owner)
+        return (
             self.query_metadata(forward_mode).block_tables[gid],
-            ratio,
+            self.spec.compress_ratios[owner],
             (
                 self.cache_pool.arena.runtime_contract.virtual_block_counts[gid]
                 if self.kvp_size > 1
                 else self.cache_pool.arena.cache_group_page_counts[gid]
             ),
         )
+
+    @break_point
+    def prepare_prefill_stage(self, ctx, capacity: int, *, decoder: bool) -> None:
+        self.prefill_stage = None
+        mode = ctx.forward_mode
+        # With DP counts, a peer's extend also admits local decode and idle rows.
+        has_prefill = (
+            mode in (ForwardMode.EXTEND, ForwardMode.MIXED)
+            if ctx.global_num_tokens is None
+            else not ctx.all_decode_or_idle
+        )
+        if (
+            not has_prefill
+            or torch.device(self.device).type != "cuda"
+            or not self.supports_fused_prefill
+            or self.spec.attn_tp_size != 1
+            or len(self.spec.indexer_query_group) != 1
+            or ctx.query_shard is not None
+        ):
+            return
+        meta = self.decoder_view().metadata if decoder else self.query_metadata(mode)
+        if mode.is_mixed():
+            prefill = (
+                self.decoder_view().prefill
+                if decoder
+                else self.forward_prefill_metadata
+            )
+        else:
+            prefill = meta if mode.is_extend() else None
+        prefill_rows = 0 if prefill is None else prefill.positions.numel()
+        with self.cache_pool.arena.memory_saver_adapter.named_region("attention_state"):
+            if self._prefill_storage is None:
+                self._prefill_storage = V41PrefillStage(
+                    self.device, self.spec.max_query_tokens, self.spec.compress_ratios
+                )
+            stage = self._prefill_storage
+            source_slots = pair_slots = None
+            if not decoder and stage.source_slots is not None:
+                source_slots = self._global_write_slots(
+                    V41_GLOBAL_R1_GROUP_ID,
+                    1,
+                    meta.positions,
+                    meta.request_indices,
+                    mode,
+                )
+            if not decoder and stage.pairs is not None:
+                pairs = meta.compressor
+                pair_slots = self._global_write_slots(
+                    V41_GLOBAL_R2_GROUP_ID,
+                    2,
+                    pairs.pair_positions,
+                    pairs.pair_requests,
+                    mode,
+                )
+            prefix = meta.positions[:0]
+            if prefill_rows:
+                prefix = self._swa_query_plan(
+                    prefill.positions,
+                    prefill.request_indices,
+                    ForwardMode.EXTEND,
+                    query_shard=None,
+                ).prefix_slots
+            stage.refresh(
+                meta, capacity, source_slots, pair_slots, prefix, prefill_rows
+            )
+            stage.swa_current = stage.decoder_swa_current(capacity) if decoder else None
+            self.prefill_stage = stage
+
+    def publish_prefill_swa(self, layer_id, swa, rope, norm, *, decoder: bool):
+        from tokenspeed_kernel.ops.attention import deepseek_v41
+
+        stage = self.prefill_stage
+        cache = self.cache_pool.swa(layer_id)
+        # A CED decoder's SWA window starts at its first retained row.
+        # An encoder graph can replay with a different prefix on every forward.
+        if not decoder:
+            deepseek_v41.snapshot_swa_prefix(cache, stage.descriptor, self.swa_format)
+        n = swa.shape[0]
+        current = (
+            stage.swa_current[:n]
+            if stage.swa_current is not None
+            else swa.new_empty(swa.shape)
+        )
+        deepseek_v41.swa_rope_scatter(
+            swa,
+            stage.positions[:n],
+            rope,
+            cache,
+            stage.swa_slots[:n],
+            self.swa_format,
+            current,
+            norm.weight,
+            norm.variance_epsilon,
+            prefill_counts=stage.counts,
+        )
+        return current
+
+    @break_point
+    def forward_live_queries(
+        self,
+        ctx,
+        q,
+        index_q,
+        weights,
+        current,
+        rope,
+        sink,
+        codes,
+        scales,
+        *,
+        layer_id,
+        decoder,
+        softmax_scale,
+        groups,
+    ):
+        from tokenspeed_kernel.ops.attention import deepseek_v41
+
+        mode = ctx.forward_mode
+        if mode.is_idle() and codes is not None:
+            scrub_padding_tail(0, codes, scales)
+            return None
+        meta = self.decoder_view().metadata if decoder else self.query_metadata(mode)
+        live = meta.positions.numel()
+        if live > q.shape[0]:
+            raise ValueError("V4.1 queries exceed the stage bucket")
+        if self.spec.kv_owners[layer_id] == layer_id:
+            self._prefill_kv_batch = None
+        dst = None
+        if codes is not None:
+            scrub_padding_tail(live, codes, scales)
+            dst = codes[:live], scales[:live]
+        if not live:
+            return (
+                None
+                if dst is not None
+                else deepseek_v41.allocate_fp8_output(q.device, groups, 0, zeroed=False)
+            )
+        out = self.forward_v41(
+            q[:live],
+            current[:live],
+            layer_id=layer_id,
+            positions=meta.positions,
+            request_indices=meta.request_indices,
+            forward_mode=mode,
+            index_q=None if index_q is None else index_q[:live],
+            index_weights=None if weights is None else weights[:live],
+            attn_sink=sink,
+            softmax_scale=softmax_scale,
+            index_process_group=None,
+            swa_rope_cache=rope,
+            swa_norm_weight=None,
+            swa_norm_eps=0.0,
+            fused_decode_groups=groups,
+            key_rows=None,
+            fp8_out=dst,
+            swa_prefix_snapshot=self.prefill_stage.prefix,
+        )
+        return out if dst is None else None
 
     def _lookup_rows(
         self, source_positions, source_requests, positions, requests
@@ -1227,10 +1623,10 @@ class DeepseekV41AttentionBackend(AttentionBackend):
         slots = self.cache_slots(
             V41_COMPRESSOR_TAIL_GROUP_ID, positions, request_indices, forward_mode
         )
-        if content.is_cuda:
-            from tokenspeed_kernel.ops.attention import dsv41
+        from tokenspeed_kernel.ops.attention import deepseek_v41
 
-            dsv41.compressor_tail_scatter(content, scores, tail, slots)
+        if deepseek_v41.has_compressor_kernel(content):
+            deepseek_v41.compressor_tail_scatter(content, scores, tail, slots)
         else:
             live = slots >= 0
             tail[slots[live] // 2, slots[live] % 2, 0] = content[live].float()
@@ -1244,6 +1640,7 @@ class DeepseekV41AttentionBackend(AttentionBackend):
         forward_mode,
         norm_weight,
         norm_eps,
+        pair_plan: V41CompressorPlan | None = None,
     ):
         """Pool projected inputs in query_metadata(forward_mode) row order.
 
@@ -1252,17 +1649,20 @@ class DeepseekV41AttentionBackend(AttentionBackend):
         must not be passed to this entry point. Pairing and tail addresses come
         from the current forward's shared compressor plan; all request history
         stays in LCM. Metadata preparation validates dependencies before layers.
+        A supplied pair_plan is sliced to T rows for the current prefill bucket.
 
         Returns pooled rows and pair-start positions/requests, all with capacity
         T on eager and graph paths. Inactive outputs are zero with coordinates
         -1. With norm_weight, output is BF16 and pooling is rounded to BF16 BEFORE
         RMSNorm; otherwise output is FP32. RoPE remains model-owned.
         """
-        meta = self.query_metadata(forward_mode)
-        positions = meta.positions
-        active, pair_positions, pair_requests, previous, slots, write_slots = (
-            meta.compressor
+        plan = (
+            self.query_metadata(forward_mode).compressor
+            if pair_plan is None
+            else pair_plan.window(0, content.shape[0])
         )
+        active, pair_positions, pair_requests, previous, slots, write_slots = plan
+        positions = pair_positions
         if content.dtype != torch.float32 or scores.dtype != torch.float32:
             raise ValueError("V4.1 ratio-2 projection/pooling requires FP32 inputs")
         if self.spec.compress_ratios[owner] != 2:
@@ -1273,10 +1673,11 @@ class DeepseekV41AttentionBackend(AttentionBackend):
         # Read before any writes: a scheduler-reused tail page must not destroy
         # the odd-prefix input needed by the first completed pair in this chunk.
         tail = self.cache_pool.compressor_tail(owner)
-        if content.is_cuda:
-            from tokenspeed_kernel.ops.attention import dsv41
+        from tokenspeed_kernel.ops.attention import deepseek_v41
 
-            pooled = dsv41.compressor_pool(
+        use_kernels = deepseek_v41.has_compressor_kernel(content)
+        if use_kernels:
+            pooled = deepseek_v41.compressor_pool(
                 content,
                 scores,
                 previous,
@@ -1307,14 +1708,14 @@ class DeepseekV41AttentionBackend(AttentionBackend):
                 pooled[start:stop] = (
                     weights[:, 0] * prior_content + weights[:, 1] * content[start:stop]
                 ).masked_fill(~active[start:stop, None], 0)
-        if not content.is_cuda and norm_weight is not None:
+        if not use_kernels and norm_weight is not None:
             normalized = pooled.to(torch.bfloat16).float()
             normalized = normalized * torch.rsqrt(
                 normalized.square().mean(-1, keepdim=True) + norm_eps
             )
             pooled = (normalized * norm_weight.float()).to(torch.bfloat16)
-        if content.is_cuda:
-            dsv41.compressor_tail_scatter(content, scores, tail, write_slots)
+        if use_kernels:
+            deepseek_v41.compressor_tail_scatter(content, scores, tail, write_slots)
         else:
             live = write_slots >= 0
             tail[write_slots[live] // 2, write_slots[live] % 2, 0] = content[live]
@@ -1342,15 +1743,14 @@ class DeepseekV41AttentionBackend(AttentionBackend):
         Both writes are enqueued on the model stream before returning; later
         attention on that stream observes both fields, without a host sync.
         """
-        from tokenspeed_kernel.ops.attention import dsv41
+        from tokenspeed_kernel.ops.attention import deepseek_v41
 
+        key_types, _, _ = _deepseek_v41_input_types()
         gid = self._owner_group(owner)
         ratio = self.spec.compress_ratios[owner]
         # New global rows make any history held by the prefill workspace stale.
         self._prefill_kv_batch = None
-        index_values = (
-            index_k.values if isinstance(index_k, dsv41.IndexKeyInput) else index_k
-        )
+        index_values = index_k.values if isinstance(index_k, key_types) else index_k
         if main_kv.shape != (positions.numel(), 512) or index_values.shape != (
             positions.numel(),
             128,
@@ -1358,6 +1758,14 @@ class DeepseekV41AttentionBackend(AttentionBackend):
             raise ValueError(
                 "global main/index rows must have matching positions and dimensions"
             )
+        slots = self._global_write_slots(
+            gid, ratio, positions, request_indices, forward_mode
+        )
+        self.write_global_slots(
+            owner, main_kv, index_k, positions, slots, main_rope_cache
+        )
+
+    def _global_write_slots(self, gid, ratio, positions, request_indices, forward_mode):
         slots = self.cache_slots(gid, positions, request_indices, forward_mode)
         floor = self.query_metadata(forward_mode).global_write_floor
         if floor is not None:
@@ -1369,8 +1777,15 @@ class DeepseekV41AttentionBackend(AttentionBackend):
                 positions + (ratio - 1) < floor[request_indices.clamp_min(0)]
             )
             slots = slots.masked_fill(below, -1)
+        return slots
+
+    def write_global_slots(
+        self, owner, main_kv, index_k, positions, slots, main_rope_cache
+    ):
+        from tokenspeed_kernel.ops.attention import deepseek_v41
+
         if main_rope_cache is None:
-            dsv41.cache_scatter(
+            deepseek_v41.cache_scatter(
                 main_kv, self.cache_pool.global_kv(owner), slots, self.global_format
             )
         else:
@@ -1378,16 +1793,17 @@ class DeepseekV41AttentionBackend(AttentionBackend):
                 raise ValueError(
                     "Fused global RoPE requires the global FP4 cache format"
                 )
-            dsv41.global_rope_scatter(
+            deepseek_v41.global_rope_scatter(
                 main_kv,
                 positions,
                 main_rope_cache,
                 self.cache_pool.global_kv(owner),
                 slots,
             )
-        if isinstance(index_k, dsv41.IndexKeyInput):
+        key_types, _, _ = _deepseek_v41_input_types()
+        if isinstance(index_k, key_types):
             if self.index_format == "index":
-                dsv41.index_key_norm_rope_scatter(
+                deepseek_v41.index_key_norm_rope_scatter(
                     index_k.values,
                     index_k.norm_weight,
                     positions,
@@ -1397,14 +1813,14 @@ class DeepseekV41AttentionBackend(AttentionBackend):
                     slots,
                 )
                 return
-            index_k = dsv41.index_key_norm_rope(
+            index_k = deepseek_v41.index_key_norm_rope(
                 index_k.values,
                 index_k.norm_weight,
                 positions,
                 index_k.cos_sin_cache,
                 index_k.norm_eps,
             )
-        dsv41.cache_scatter(
+        deepseek_v41.cache_scatter(
             index_k, self.cache_pool.index_k(owner), slots, self.index_format
         )
 
@@ -1469,7 +1885,7 @@ class DeepseekV41AttentionBackend(AttentionBackend):
     ):
         """Select/reuse request-local global rows; return (physical slots, lengths).
 
-        Index Q is post-RoPE BF16 [T,Hindex,128] with already-scaled weights,
+        Index Q is post-RoPE BF16 [T,Hindex,128] or packed MXFP4 with scaled weights,
         or IndexQueryInput containing pre-RoPE BF16 values, paired with
         unscaled BF16 weights. Preprocessing applies its weight_scale once.
         Sources may omit both when indexer_needs_scores is false; Reuse layers
@@ -1489,7 +1905,7 @@ class DeepseekV41AttentionBackend(AttentionBackend):
         prefill batches request windows into one index_topk call within the
         index_logit_rows budget. TP gathers Q/weight once per call.
         """
-        from tokenspeed_kernel.ops.attention import dsv41
+        from tokenspeed_kernel.ops.attention import deepseek_v41
 
         if (
             positions.numel() > self.spec.max_query_tokens
@@ -1630,9 +2046,13 @@ class DeepseekV41AttentionBackend(AttentionBackend):
         expected_rows = (
             projected_partition.local_rows if projected_partition is not None else n
         )
-        index_values = (
-            index_q.values if isinstance(index_q, dsv41.IndexQueryInput) else index_q
-        )
+        _, query_types, prepared_types = _deepseek_v41_input_types()
+        if isinstance(index_q, prepared_types):
+            index_values = index_q.data
+        else:
+            index_values = (
+                index_q.values if isinstance(index_q, query_types) else index_q
+            )
         if index_values is not None and (
             index_values.shape[0] != expected_rows
             or index_weights.shape[0] != expected_rows
@@ -1718,10 +2138,61 @@ class DeepseekV41AttentionBackend(AttentionBackend):
             and not produce_candidates
             and (not reindex or candidate_capacity == self.spec.candidate_topk)
             and index_process_group is None
-            and dsv41.local_index_supported(
+            and deepseek_v41.local_index_supported(
                 index_q, index_cache, candidates.block_ids if reindex else None
             )
         )
+        # When one index_topk call selects every query row (replicated-cache
+        # decode), it also resolves their physical slots, replacing
+        # global_read_slots below; the native selection does it in the kernel
+        # that finishes the picks.
+        slot_request = None
+        if (
+            forward_mode.is_decode()
+            and self.kvp_size == 1
+            and partition is None
+            and windows == [(0, n, None)]
+        ):
+            if positions.device.type == "npu":
+                from uni_ops.ops.deepseek.v41.baseline.attention import (
+                    SelectionSlots as UniSelectionSlots,
+                )
+
+                slot_cls = UniSelectionSlots
+            else:
+                slot_cls = deepseek_v41.SelectionSlots
+            slot_request = slot_cls(
+                torch.empty(
+                    (n, self.spec.index_topk), dtype=torch.int32, device=self.device
+                ),
+                positions,
+                request_indices,
+                *self._global_slot_table(owner, forward_mode),
+            )
+        selected_slots = None
+        kvp_visible = kvp_requests = kvp_columns = None
+        if self.kvp_size > 1:
+            # KVP scores one request per window; its windows slice row metadata
+            # built once for every query row.
+            kvp_visible = (
+                ((scoring_positions + 1) // ratio).clamp_min(0).to(torch.int32)
+            )
+            kvp_requests = scoring_requests.to(torch.int32)
+            kvp_width = max(
+                (
+                    (
+                        table.shape[1]
+                        if kvp_decode
+                        else max(1, ((span.prefix + span.count) // ratio + 63) // 64)
+                    )
+                    for start, stop, span in windows
+                    if start < stop
+                ),
+                default=0,
+            )
+            kvp_columns = torch.arange(
+                1, kvp_width + 1, device=self.device, dtype=table.dtype
+            )[None, :]
         for start, stop, span in windows:
             members = self._index_window_members(span)
             window_history = (
@@ -1755,11 +2226,7 @@ class DeepseekV41AttentionBackend(AttentionBackend):
                 del scoring_cache
                 continue
             if self.kvp_size > 1:
-                visible = (
-                    ((scoring_positions[start:stop] + 1) // ratio)
-                    .clamp_min(0)
-                    .to(torch.int32)
-                )
+                visible = kvp_visible[start:stop]
                 width = (
                     table.shape[1]
                     if kvp_decode
@@ -1772,9 +2239,7 @@ class DeepseekV41AttentionBackend(AttentionBackend):
                     )
                     row = (slots // 64).to(torch.int32).masked_fill(~owned, -1)
                 else:
-                    row = torch.arange(
-                        1, width + 1, device=self.device, dtype=table.dtype
-                    )[None, :]
+                    row = kvp_columns[:, :width]
                 tile_table = row.expand(stop - start, -1)
                 if kvp_decode:
                     # Decode/verify needs paged Full and candidate-only sparse
@@ -1786,10 +2251,10 @@ class DeepseekV41AttentionBackend(AttentionBackend):
                     source_table,
                     tile_table,
                     visible,
-                    dsv41.new_index_metadata(
+                    deepseek_v41.new_index_metadata(
                         tile_table,
                         visible,
-                        scoring_requests[start:stop].to(torch.int32).contiguous(),
+                        kvp_requests[start:stop],
                         history_rows=None if kvp_decode else (stop - start,),
                     ),
                 )
@@ -1821,7 +2286,7 @@ class DeepseekV41AttentionBackend(AttentionBackend):
                 block_lens[start:stop],
             )
             if selection_kind == "all":
-                dsv41.index_select_all(
+                deepseek_v41.index_select_all(
                     geometry.table,
                     geometry.lengths,
                     scoring_cache.shape[0],
@@ -1830,7 +2295,7 @@ class DeepseekV41AttentionBackend(AttentionBackend):
                 )
                 continue
             if local_index:
-                packed = dsv41.index_candidates(
+                packed = deepseek_v41.index_candidates(
                     index_q[start:stop],
                     index_weights[start:stop],
                     index_cache,
@@ -1840,9 +2305,9 @@ class DeepseekV41AttentionBackend(AttentionBackend):
                     self.spec.index_topk,
                 )
                 packed = all_gather(packed, self.kvp_group, dim=1)
-                dsv41.merge_index_candidates(packed, rows[start:stop], lens[start:stop])
+                deepseek_v41.merge_index_candidates(packed, rows[start:stop], lens[start:stop])
                 continue
-            dsv41.index_topk(
+            topk_args = (
                 index_q[start:stop],
                 index_weights[start:stop],
                 scoring_cache,
@@ -1852,21 +2317,28 @@ class DeepseekV41AttentionBackend(AttentionBackend):
                 self.spec.index_topk,
                 candidate_capacity if produce_candidates else 0,
                 self.spec.candidate_block_size,
-                max(1, stop - start),
+                _indexer_query_chunk_size(stop - start),
                 256,
                 index_process_group,
                 outputs,
                 None,
                 geometry.kernel_metadata,
             )
+            if slot_request is None:
+                deepseek_v41.index_topk(*topk_args)
+            else:
+                deepseek_v41.index_topk(*topk_args, slots=slot_request)
+                selected_slots = slot_request.out
             del scoring_cache
         if partition is not None:
             rows, lens = partition.gather_selection(rows, lens, query_group)
         if produce_candidates:
             candidates = V41Candidates(positions, request_indices, blocks, block_lens)
-        slots = self.global_read_slots(
-            owner, rows, positions, request_indices, forward_mode
-        )
+        slots = selected_slots
+        if slots is None:
+            slots = self.global_read_slots(
+                owner, rows, positions, request_indices, forward_mode
+            )
         record = V41Selection(
             owner,
             source,
@@ -1911,6 +2383,240 @@ class DeepseekV41AttentionBackend(AttentionBackend):
         self._prepared_selections[key] = (positions, requests, result)
         return result
 
+    def prepare_decode_index_geometry(
+        self, forward_mode: ForwardMode, *, index_heads: int
+    ) -> None:
+        """Build the decode Full sources' index geometry, on the caller's stream.
+
+        Builds, ahead of the layers, the selection tables and the scorer's
+        tile geometry (paged schedules) select_global builds inside the first
+        Full source of each owner group (L2 for ratio 2, L20 for ratio 1),
+        from the same kernels on the same per-forward metadata, under the
+        keys select_global and index_topk look up. Call it after
+        begin_indexer_forward, before those layers run; consumers on other
+        streams wait for it. index_heads is the indexer's head count.
+        A no-op outside replicated-cache decode.
+        """
+        for layer_id in range(len(self.spec.kv_owners)):
+            owner = self.spec.kv_owners[layer_id]
+            if self.spec.index_sources[layer_id] == layer_id == owner:
+                self._prepare_decode_index(layer_id, forward_mode, None, index_heads)
+
+    def prepare_reindex_index_geometry(
+        self, forward_mode: ForwardMode, *, index_heads: int
+    ) -> None:
+        """Build the Reindex sources' sparse scoring geometry, on the caller's stream.
+
+        Call it after the candidate source's selection, before the first
+        Reindex layer: it builds the normalized candidates and the sparse
+        schedule that layer would build, from the candidate source's
+        published blocks, which every Reindex layer of the forward shares.
+        A no-op outside replicated-cache decode or without candidates.
+        """
+        record = self.sparse_topk.decode
+        if record is None or record.candidates is None:
+            return
+        for layer_id in range(len(self.spec.kv_owners)):
+            owner = self.spec.kv_owners[layer_id]
+            if (
+                self.spec.index_sources[layer_id] == layer_id != owner
+                and record.owner == owner
+            ):
+                self._prepare_decode_index(
+                    layer_id, forward_mode, record.candidates, index_heads
+                )
+
+    def _prepare_decode_index(self, layer_id, forward_mode, candidates, index_heads):
+        """select_global's decode geometry and index_topk preparation for a source.
+
+        Mirrors select_global for replicated-cache decode over the refreshed
+        query window: one query tile, no history bound, the table trimmed to
+        the index field's pages.
+        """
+        from tokenspeed_kernel.ops.attention import deepseek_v41
+
+        if not forward_mode.is_decode() or self.kvp_size > 1:
+            return
+        metadata = self.query_metadata(forward_mode)
+        positions, requests = metadata.positions, metadata.request_indices
+        n = positions.numel()
+        if n == 0 or self._index_selection_kind(layer_id, None) == "all":
+            return
+        if candidates is not None and not (
+            positions is candidates.positions and requests is candidates.request_indices
+        ):
+            return
+        owner = self.spec.kv_owners[layer_id]
+        source_table = metadata.block_tables[self._owner_group(owner)]
+        index_cache = self.cache_pool.index_k(owner)
+        table = source_table[:, : max(0, index_cache.shape[0] - 1)]
+        geometry = self._selection_geometry(
+            positions,
+            requests,
+            source_table,
+            table,
+            self.spec.compress_ratios[owner],
+            0,
+            n,
+            None,
+            forward_mode,
+        )
+        produce_candidates = layer_id == self.spec.candidate_source
+        deepseek_v41.prepare_index_topk(
+            index_cache,
+            geometry.table,
+            geometry.lengths,
+            None if candidates is None else candidates.block_ids[0:n],
+            self.spec.index_topk,
+            (
+                min(self.spec.candidate_topk, table.shape[1] * 8)
+                if produce_candidates
+                else 0
+            ),
+            index_heads,
+            torch.bfloat16,
+            _indexer_query_chunk_size(n),
+            geometry.kernel_metadata,
+        )
+
+    def write_decode_swa(
+        self,
+        layer_id: int,
+        swa_kv: torch.Tensor,
+        positions: torch.Tensor,
+        request_indices: torch.Tensor,
+        forward_mode: ForwardMode,
+        *,
+        swa_rope_cache: torch.Tensor | None,
+        swa_norm_weight: torch.Tensor | None,
+        swa_norm_eps: float,
+    ) -> bool:
+        """Publish a decode layer's SWA rows on the caller's stream, before
+        its forward_v41.
+
+        This is forward_v41's own decode SWA write (same rows, slots, RoPE,
+        deferred norm and cache format), issued early: an index-source layer
+        can write while its index branch still runs instead of after the
+        join. forward_v41 for the same layer, mode, positions and request
+        tensors then skips its write; it must receive the same ``swa_kv``.
+        Only rows of the refreshed decode window are written early; for any
+        other rows this writes nothing and returns False, and forward_v41
+        writes them as before. The arguments follow forward_v41's.
+        """
+        if not forward_mode.is_decode():
+            raise ValueError("write_decode_swa takes decode rows only")
+        n = positions.numel()
+        if (
+            not 0 <= layer_id < len(self.spec.kv_owners)
+            or request_indices.shape != positions.shape
+            or swa_kv.ndim != 2
+            or swa_kv.shape[0] != n
+        ):
+            raise ValueError("V4.1 SWA rows disagree with the decode window")
+        if swa_norm_weight is not None and swa_rope_cache is None:
+            raise ValueError("A deferred SWA norm requires the SWA RoPE cache")
+        window = self._window(positions, request_indices, forward_mode)
+        if window is None or n == 0:
+            return False
+        key = (layer_id, forward_mode, id(positions), id(request_indices))
+        if key in self._prepared_swa_writes:
+            raise RuntimeError(f"V4.1 layer {layer_id} already wrote its SWA rows")
+        self._scatter_decode_swa(
+            swa_kv,
+            positions,
+            self.cache_pool.swa(layer_id),
+            window[0].swa_write_slots,
+            swa_rope_cache,
+            swa_norm_weight,
+            swa_norm_eps,
+        )
+        self._prepared_swa_writes[key] = (positions, request_indices, swa_kv)
+        return True
+
+    def write_decode_swa_with_query(
+        self,
+        layer_id: int,
+        swa_kv: torch.Tensor,
+        q: torch.Tensor,
+        positions: torch.Tensor,
+        request_indices: torch.Tensor,
+        forward_mode: ForwardMode,
+        *,
+        swa_rope_cache: torch.Tensor,
+        swa_norm_weight: torch.Tensor,
+        swa_norm_eps: float,
+        heads_out: int | None,
+    ) -> torch.Tensor | None:
+        """:meth:`write_decode_swa` (with the deferred norm) and the decode
+        query's ``rope_pad_query`` (to ``heads_out`` heads, see
+        ``deepseek_v41.rope_pad_query_swa_scatter``) in one launch. Returns the query, or
+        None when the rows are not the refreshed decode window: then it wrote
+        nothing, and the caller pads the query and forward_v41 writes the
+        rows as before."""
+        from tokenspeed_kernel.ops.attention import deepseek_v41
+
+        if not forward_mode.is_decode():
+            raise ValueError("write_decode_swa_with_query takes decode rows only")
+        n = positions.numel()
+        if (
+            not 0 <= layer_id < len(self.spec.kv_owners)
+            or request_indices.shape != positions.shape
+            or swa_kv.ndim != 2
+            or swa_kv.shape[0] != n
+            or q.shape[0] != n
+        ):
+            raise ValueError("V4.1 SWA rows disagree with the decode window")
+        window = self._window(positions, request_indices, forward_mode)
+        if window is None or n == 0:
+            return None
+        key = (layer_id, forward_mode, id(positions), id(request_indices))
+        if key in self._prepared_swa_writes:
+            raise RuntimeError(f"V4.1 layer {layer_id} already wrote its SWA rows")
+        padded = deepseek_v41.rope_pad_query_swa_scatter(
+            q,
+            positions,
+            swa_rope_cache,
+            swa_kv,
+            positions,
+            swa_rope_cache,
+            self.cache_pool.swa(layer_id),
+            window[0].swa_write_slots,
+            self.swa_format,
+            swa_norm_weight,
+            swa_norm_eps,
+            heads_out,
+            None,
+        )
+        self._prepared_swa_writes[key] = (positions, request_indices, swa_kv)
+        return padded
+
+    def _scatter_decode_swa(
+        self,
+        swa_kv,
+        positions,
+        cache,
+        locations,
+        swa_rope_cache,
+        swa_norm_weight,
+        swa_norm_eps,
+    ) -> None:
+        from tokenspeed_kernel.ops.attention import deepseek_v41
+
+        if swa_rope_cache is None:
+            deepseek_v41.cache_scatter(swa_kv, cache, locations, self.swa_format)
+        else:
+            deepseek_v41.swa_rope_scatter(
+                swa_kv,
+                positions,
+                swa_rope_cache,
+                cache,
+                locations,
+                self.swa_format,
+                None,
+                swa_norm_weight,
+                swa_norm_eps,
+            )
+
     def _swa_query_plan(
         self,
         positions,
@@ -1921,10 +2627,12 @@ class DeepseekV41AttentionBackend(AttentionBackend):
     ) -> V41SWAQueryPlan:
         """Validate one prefill query window and retain only address scratch.
 
-        Canonical spans reuse the scheduler's CPU lengths. Arbitrary reordered
-        or subset windows take one host metadata snapshot. Strong references
-        distinguish equal-sized windows; only the latest plan per mode is held.
-        Every metadata refresh invalidates these plans. No KV payload is cached.
+        Canonical spans reuse the scheduler's CPU lengths: one slot lookup
+        covers every request's old SWA prefix, and each query's window rows
+        follow from its position. Arbitrary reordered or subset windows take
+        one host metadata snapshot. Strong references distinguish equal-sized
+        windows; only the latest plan per mode is held. Every metadata refresh
+        invalidates these plans. No KV payload is cached.
         """
 
         if query_shard is not None:
@@ -1960,6 +2668,8 @@ class DeepseekV41AttentionBackend(AttentionBackend):
                 positions[query_shard.local_row_ids],
                 requests[query_shard.local_row_ids],
                 tuple(plans),
+                source.prefix_slots,
+                source.clamped_positions_i32[query_shard.local_row_ids],
             )
         key = (forward_mode, id(positions))
         plan = self._swa_plans.get(key)
@@ -1970,50 +2680,96 @@ class DeepseekV41AttentionBackend(AttentionBackend):
         ):
             return plan
         window = self._window(positions, requests, forward_mode)
-        groups = []
         if window is not None:
-            for span in window[1]:
-                if span.count:
-                    groups.append(
-                        (
+            # A span holds positions [prefix, prefix + count) in consecutive
+            # rows after its old SWA prefix [swa_prefix_begin, prefix). Keys
+            # before swa_prefix_begin are outside the window: a replayed or CED
+            # decoder row sees only [max(begin, i - 127), i].
+            spans = [span for span in window[1] if span.count]
+            prefix_counts = [span.prefix - span.swa_prefix_begin for span in spans]
+            first_row = spans[0].offset if spans else 0
+            stop_row = first_row
+            begins = {}
+            prefix_positions, prefix_requests = [], []
+            for span, prefix_count in zip(spans, prefix_counts, strict=True):
+                if (
+                    span.offset != stop_row
+                    or prefix_count < 0
+                    or span.request in begins
+                ):
+                    raise ValueError("V4.1 canonical spans must be consecutive")
+                begins[span.request] = span.swa_prefix_begin
+                prefix_positions.extend(range(span.swa_prefix_begin, span.prefix))
+                prefix_requests.extend([span.request] * prefix_count)
+                stop_row += span.count
+            # One lookup resolves every request's old prefix, in request order.
+            prefix_slots = (
+                self.cache_slots(
+                    V41_SWA_GROUP_ID,
+                    self._upload_int64(prefix_positions),
+                    self._upload_int64(prefix_requests),
+                    forward_mode,
+                )
+                if prefix_positions
+                else torch.empty(0, dtype=torch.int64, device=self.device)
+            )
+            plans = []
+            if spans:
+                rows = slice(first_row, stop_row)
+                first_keys = self._upload_int64(
+                    [begins.get(request, 0) for request in range(max(begins) + 1)]
+                )
+                # Row r of a request's [old prefix | step rows] holds position
+                # swa_prefix_begin + r; a query at i reads rows of i - 127 .. i.
+                indices = (positions[rows] - first_keys[requests[rows]]).to(
+                    torch.int32
+                )[:, None] + torch.arange(
+                    -127, 1, dtype=torch.int32, device=self.device
+                )
+                if min(prefix_counts) < 127:
+                    indices.masked_fill_(indices < 0, -1)
+                for span, request_prefix_slots, request_indices in zip(
+                    spans,
+                    prefix_slots.split(prefix_counts),
+                    indices.split([span.count for span in spans]),
+                    strict=True,
+                ):
+                    plans.append(
+                        V41PrefillRequestPlan(
                             span.request,
                             slice(span.offset, span.offset + span.count),
-                            span.prefix,
-                            span.count,
-                            span.swa_prefix_begin,
+                            span.prefix + span.count - 1,
+                            request_prefix_slots,
+                            request_indices,
+                            {},
                         )
                     )
-        else:
-            # This is prefill-only control metadata. All layer consumers share
-            # the resulting plan; decode/capture never reads device values here.
-            with allow_host_sync("prefill-only SWA plan grouping"):
-                snapshot = torch.stack((requests, positions), dim=-1).cpu().tolist()
-            grouped = {}
-            for row, (request, position) in enumerate(snapshot):
-                if request >= 0 and position >= 0:
-                    grouped.setdefault(request, []).append((row, position))
-            for request, entries in grouped.items():
-                rows = self._upload_int64([row for row, _ in entries])
-                groups.append(
-                    (request, rows, [position for _, position in entries], None, 0)
-                )
+            plan = V41SWAQueryPlan(
+                positions,
+                requests,
+                tuple(plans),
+                prefix_slots,
+                positions.clamp_min(0).to(torch.int32),
+            )
+            self._swa_plans[key] = plan
+            return plan
+        # This is prefill-only control metadata. All layer consumers share
+        # the resulting plan; decode/capture never reads device values here.
+        with allow_host_sync("prefill-only SWA plan grouping"):
+            snapshot = torch.stack((requests, positions), dim=-1).cpu().tolist()
+        grouped = {}
+        for row, (request, position) in enumerate(snapshot):
+            if request >= 0 and position >= 0:
+                grouped.setdefault(request, []).append((row, position))
         plans = []
-        for request, rows, prefix, count, swa_prefix_begin in groups:
+        for request, entries in grouped.items():
+            rows = self._upload_int64([row for row, _ in entries])
             current_positions = positions[rows]
-            if count is not None:
-                # Keys before swa_prefix_begin are outside the window: a replayed
-                # or CED decoder row sees only [max(begin, i - 127), i].
-                prefix_positions = torch.arange(
-                    swa_prefix_begin, prefix, device=self.device
-                )
-                last_position = prefix + count - 1
-            else:
-                current = set(prefix)
-                needed = set()
-                for position in current:
-                    needed.update(range(max(0, position - 127), position + 1))
-                prefix_positions = self._upload_int64(sorted(needed - current))
-                last_position = max(prefix)
+            current = {position for _, position in entries}
+            needed = set()
+            for position in current:
+                needed.update(range(max(0, position - 127), position + 1))
+            prefix_positions = self._upload_int64(sorted(needed - current))
             prefix_slots = self.cache_slots(
                 V41_SWA_GROUP_ID,
                 prefix_positions,
@@ -2035,10 +2791,21 @@ class DeepseekV41AttentionBackend(AttentionBackend):
             )
             plans.append(
                 V41PrefillRequestPlan(
-                    request, rows, last_position, prefix_slots, indices, {}
+                    request, rows, max(current), prefix_slots, indices, {}
                 )
             )
-        plan = V41SWAQueryPlan(positions, requests, tuple(plans))
+        prefix_slots = (
+            torch.cat([request.prefix_slots for request in plans])
+            if plans
+            else torch.empty(0, dtype=torch.int64, device=self.device)
+        )
+        plan = V41SWAQueryPlan(
+            positions,
+            requests,
+            tuple(plans),
+            prefix_slots,
+            positions.clamp_min(0).to(torch.int32),
+        )
         self._swa_plans[key] = plan
         return plan
 
@@ -2048,24 +2815,25 @@ class DeepseekV41AttentionBackend(AttentionBackend):
         Requests fill a batch in plan order, each taking its owner history and
         its SWA keys (old prefix plus step rows); one that does not fit starts
         the next batch. The workspace holds several worst-case requests, so any
-        one request fits. Layers sharing the plan and owner reuse the result.
+        one request fits. Layers sharing the plan and the owner's compression
+        ratio reuse the result.
         """
-        key = (id(plan), owner)
+        ratio = self.spec.compress_ratios[owner] if owner >= 0 else 0
+        key = (id(plan), ratio)
         layout = self._prefill_layouts.get(key)
         if layout is not None and layout.plan is plan:
             return layout
-        ratio = self.spec.compress_ratios[owner] if owner >= 0 else 0
         groups, pending, rows = [], [], 0
         prefix_offset = 0
         for request_plan in plan.requests:
             prefix_count = request_plan.prefix_slots.numel()
-            current = self._prefill_rows(
+            current = (
                 request_plan.current_rows
                 if request_plan.current_rows is not None
                 else request_plan.rows
             )
             history = (request_plan.last_position + 1) // ratio if owner >= 0 else 0
-            need = history + prefix_count + current.numel()
+            need = history + prefix_count + self._row_count(current)
             if need > self._prefill_kv_rows:
                 raise RuntimeError("V4.1 prefill request exceeds the KV workspace")
             if pending and rows + need > self._prefill_kv_rows:
@@ -2076,90 +2844,146 @@ class DeepseekV41AttentionBackend(AttentionBackend):
             prefix_offset += prefix_count
         if pending:
             groups.append(pending)
-        batches = tuple(self._prefill_batch(group) for group in groups)
-        history_slots = tuple(
-            (
-                torch.cat(
-                    [
-                        self._prefill_global_history(request, owner, forward_mode)
-                        for request, _, _ in batch.histories
-                    ]
+        with self.cache_pool.arena.memory_saver_adapter.named_region("attention_state"):
+            batches = tuple(self._prefill_batch(group) for group in groups)
+            history_slots = tuple(
+                (
+                    self._prefill_history_slots(batch, owner, forward_mode)
+                    if owner >= 0 and self.kvp_size == 1 and batch.histories
+                    else None
                 )
-                if owner >= 0 and self.kvp_size == 1 and batch.histories
-                else None
+                for batch in batches
             )
-            for batch in batches
-        )
-        prefix_slots = (
-            torch.cat([request.prefix_slots for request in plan.requests])
-            if plan.requests
-            else torch.empty(0, dtype=torch.int64, device=self.device)
-        )
-        layout = V41PrefillLayout(plan, prefix_slots, batches, history_slots)
+        layout = V41PrefillLayout(plan, batches, history_slots)
         self._prefill_layouts[key] = layout
         return layout
+
+    def _prefill_history_slots(self, batch, owner, forward_mode) -> torch.Tensor:
+        """Owner history slots of a batch's requests, in workspace order.
+
+        One lookup resolves every request still missing slots for the owner's
+        ratio; the request plans keep them for other layouts of the ratio.
+        """
+        ratio = self.spec.compress_ratios[owner]
+        missing = [
+            request
+            for request, _, _ in batch.histories
+            if ratio not in request.history_slots
+        ]
+        if len(missing) == 1:
+            self._prefill_global_history(missing[0], owner, forward_mode)
+        elif missing:
+            counts = [(request.last_position + 1) // ratio for request in missing]
+            total = sum(counts)
+            slots = torch.empty(0, dtype=torch.int64, device=self.device)
+            if total:
+                host = self._upload_int64(
+                    counts + [request.request for request in missing]
+                )
+                counts_t, requests_t = host[: len(missing)], host[len(missing) :]
+                members = torch.repeat_interleave(counts_t, output_size=total)
+                starts = counts_t.cumsum(0) - counts_t
+                positions = torch.arange(total, device=self.device) - starts[members]
+                slots = self.cache_slots(
+                    self._owner_group(owner),
+                    positions * ratio,
+                    requests_t[members],
+                    forward_mode,
+                )
+            for request, request_slots in zip(
+                missing, slots.split(counts), strict=True
+            ):
+                request.history_slots[ratio] = request_slots
+            if len(missing) == len(batch.histories):
+                return slots
+        parts = [request.history_slots[ratio] for request, _, _ in batch.histories]
+        return parts[0] if len(parts) == 1 else torch.cat(parts)
 
     def _prefill_batch(self, entries) -> V41PrefillBatch:
         device = self.device
         history_rows = sum(history for _, _, _, history in entries)
         histories = []
-        query_parts, swa_parts, base_parts = [], [], []
+        query_parts, swa_parts = [], []
+        query_counts, swa_shifts, history_bases = [], [], []
         prefix_source, prefix_target = [], []
         current_source, current_target = [], []
         history_start, swa_start = 0, history_rows
+        prefix_spans = []
         for request_plan, prefix_offset, current, history in entries:
             histories.append((request_plan, history_start, history))
             prefix_count = request_plan.prefix_slots.numel()
-            swa_count = prefix_count + current.numel()
-            queries = self._prefill_rows(request_plan.rows).numel()
+            current_count = self._row_count(current)
+            swa_count = prefix_count + current_count
+            queries = self._row_count(request_plan.rows)
             if queries:
                 # Requests without local queries only join history gathers.
-                prefix_source.append(
-                    torch.arange(
-                        prefix_offset, prefix_offset + prefix_count, device=device
+                if prefix_count:
+                    prefix_spans.append(
+                        (
+                            request_plan.prefix_slots,
+                            swa_start,
+                            swa_start + prefix_count,
+                        )
                     )
-                )
-                prefix_target.append(
-                    torch.arange(swa_start, swa_start + prefix_count, device=device)
-                )
+                prefix_source.append(slice(prefix_offset, prefix_offset + prefix_count))
+                prefix_target.append(slice(swa_start, swa_start + prefix_count))
                 current_source.append(current)
                 current_target.append(
-                    torch.arange(
-                        swa_start + prefix_count, swa_start + swa_count, device=device
-                    )
+                    slice(swa_start + prefix_count, swa_start + swa_count)
                 )
                 query_parts.append(request_plan.rows)
                 # Local SWA indices address [old prefix | step rows].
-                local = request_plan.swa_indices
-                swa_parts.append(torch.where(local >= 0, local + swa_start, local))
-                base_parts.append(
-                    torch.full(
-                        (queries,), history_start, dtype=torch.int32, device=device
-                    )
-                )
+                swa_parts.append(request_plan.swa_indices)
+                query_counts.append(queries)
+                swa_shifts.append(swa_start)
+                history_bases.append(history_start)
                 swa_start += swa_count
             history_start += history
-        empty = torch.empty(0, dtype=torch.int64, device=device)
-
-        def joined(parts):
-            return torch.cat(parts) if parts else empty
-
+        if not swa_parts:
+            swa_indices = torch.empty(
+                (0, V41_WINDOW_SIZE), dtype=torch.int32, device=device
+            )
+            history_base = torch.empty(0, dtype=torch.int32, device=device)
+        elif len(swa_parts) == 1:
+            local, shift = swa_parts[0], swa_shifts[0]
+            swa_indices = (
+                local if shift == 0 else torch.where(local >= 0, local + shift, local)
+            )
+            history_base = torch.full(
+                (query_counts[0],), history_bases[0], dtype=torch.int32, device=device
+            )
+        else:
+            local = torch.cat(swa_parts)
+            requests = len(swa_parts)
+            host = self._upload_int64(query_counts + swa_shifts + history_bases)
+            # [queries, 2]: each query's request (SWA shift, history base).
+            per_query = torch.repeat_interleave(
+                host[requests:].view(2, requests).t(),
+                host[:requests],
+                dim=0,
+                output_size=local.shape[0],
+            ).to(torch.int32)
+            swa_indices = torch.where(local >= 0, local + per_query[:, :1], local)
+            history_base = per_query[:, 1].contiguous()
         return V41PrefillBatch(
             swa_start,
             history_rows,
             tuple(histories),
             self._joined_prefill_rows(query_parts),
-            joined(prefix_source),
-            joined(prefix_target),
-            joined(current_source),
-            joined(current_target),
-            (
-                torch.cat(swa_parts)
-                if swa_parts
-                else torch.empty((0, V41_WINDOW_SIZE), dtype=torch.int32, device=device)
-            ),
-            joined(base_parts),
+            self._joined_prefill_rows(prefix_source),
+            self._joined_prefill_rows(prefix_target),
+            self._joined_prefill_rows(current_source),
+            self._joined_prefill_rows(current_target),
+            swa_indices,
+            history_base,
+            tuple(prefix_spans),
         )
+
+    @staticmethod
+    def _row_count(rows: slice | torch.Tensor) -> int:
+        if isinstance(rows, slice):
+            return rows.stop - rows.start
+        return rows.numel()
 
     def _prefill_rows(self, rows) -> torch.Tensor:
         if isinstance(rows, slice):
@@ -2184,10 +3008,8 @@ class DeepseekV41AttentionBackend(AttentionBackend):
     def _prefill_global_history(self, plan, owner, forward_mode):
         ratio = self.spec.compress_ratios[owner]
         if ratio not in plan.history_slots:
-            positions = (
-                torch.arange((plan.last_position + 1) // ratio, device=self.device)
-                * ratio
-            )
+            count = (plan.last_position + 1) // ratio
+            positions = torch.arange(0, count * ratio, ratio, device=self.device)
             plan.history_slots[ratio] = self.cache_slots(
                 self._owner_group(owner),
                 positions,
@@ -2196,8 +3018,55 @@ class DeepseekV41AttentionBackend(AttentionBackend):
             )
         return plan.history_slots[ratio]
 
+    def _holds_prefill_histories(self, owner: int, batch: V41PrefillBatch) -> bool:
+        """Whether the prefill workspace holds this owner's batch histories."""
+        held = self._prefill_kv_batch
+        return owner >= 0 and held is not None and held[0] == owner and held[1] is batch
+
+    def _prefill_attention_indices(
+        self,
+        batch: V41PrefillBatch,
+        logical_rows: torch.Tensor,
+        global_slots: torch.Tensor,
+    ) -> torch.Tensor:
+        """Workspace attention indices of a batch's queries.
+
+        Each query reads its SWA rows, then its selected history rows shifted
+        to its request's history in the workspace, as int32 built in one
+        kernel. Reuse layers pass their source's selection tensors, so they
+        share one build until the index scratch is cleared.
+
+        Args:
+            batch: The batch whose query_rows select the queries.
+            logical_rows: [T, K] selected request-local history rows.
+            global_slots: [T, K] physical slots of logical_rows.
+
+        Returns:
+            Contiguous int32 [queries, WINDOW + K] workspace rows, -1 for none.
+        """
+        from tokenspeed_kernel.ops.attention import deepseek_v41
+
+        entry = self._prefill_indices.get(id(batch))
+        if (
+            entry is not None
+            and entry[0] is batch
+            and entry[1] is logical_rows
+            and entry[2] is global_slots
+        ):
+            return entry[3]
+        indices = deepseek_v41.prefill_indices(
+            batch.swa_indices,
+            logical_rows,
+            global_slots,
+            batch.query_rows,
+            batch.history_base,
+        )
+        # The entry pins batch, so its id cannot name another batch meanwhile.
+        self._prefill_indices[id(batch)] = (batch, logical_rows, global_slots, indices)
+        return indices
+
     def _local_decode_selection(self, owner, slots, lengths, swa_lengths):
-        from tokenspeed_kernel.ops.attention import dsv41
+        from tokenspeed_kernel.ops.attention import deepseek_v41
 
         # Reuse only identical selection tensors within this forward. Subset
         # windows and Reindex results have their own tensors and cannot alias.
@@ -2208,7 +3077,7 @@ class DeepseekV41AttentionBackend(AttentionBackend):
         local_slots, owned = resolve_cache_slots(
             slots, self._kvp_placement(self._owner_group(owner))
         )
-        local_slots, local_counts = dsv41.compact_slots(
+        local_slots, local_counts = deepseek_v41.compact_slots(
             local_slots.masked_fill(~owned, -1), lengths
         )
         local_swa_lengths = (
@@ -2227,7 +3096,9 @@ class DeepseekV41AttentionBackend(AttentionBackend):
         return entry[3:]
 
     def _decode_schedule(self, swa_lens, global_lens):
-        from tokenspeed_kernel.ops.attention import dsv41
+        from tokenspeed_kernel.ops.attention import deepseek_v41
+
+        from tokenspeed.runtime.utils.device_stream import is_current_stream_capturing
 
         # The native schedule is a function of the per-request lengths, so
         # layers that read the same length tensors within one forward share
@@ -2238,10 +3109,10 @@ class DeepseekV41AttentionBackend(AttentionBackend):
         entry = self._decode_schedules.get(key)
         if entry is not None and entry[0] is swa_lens and entry[1] is global_lens:
             return entry[2]
-        schedule = dsv41.new_attention_schedule()
+        schedule = deepseek_v41.new_attention_schedule()
         if schedule is not None:
             self._decode_schedules[key] = (swa_lens, global_lens, schedule)
-            if torch.cuda.is_current_stream_capturing():
+            if is_current_stream_capturing(swa_lens.device):
                 self._decode_schedule_keepalive.append(schedule)
         return schedule
 
@@ -2279,6 +3150,8 @@ class DeepseekV41AttentionBackend(AttentionBackend):
         fused_decode_groups: int | None,
         out_rope_cache=None,
         key_rows: QueryShardGather | None,
+        fp8_out: tuple[torch.Tensor, torch.Tensor] | None = None,
+        swa_prefix_snapshot: torch.Tensor | None = None,
     ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
         """Joint SWA/global attention; returns BF16 [T,Hlocal,512].
 
@@ -2286,11 +3159,12 @@ class DeepseekV41AttentionBackend(AttentionBackend):
         FP32 [positions,64] table) is given; then it is rotated with it.
 
         With fused_decode_groups, q instead uses the prepared weight's unrotated
-        layout. Local decode and pure prefill return grouped FP8 codes/scales
-        after inverse RoPE, for the matching prepared output projection; prefill
-        runs one fused call per workspace batch and the batches fill zeroed
-        codes and scales in the kernel's own layout. SWA uses the same RoPE
-        table. A mixed batch and the operator's query context parallelism keep
+        layout. Local decode, prefill and mixed batches return grouped FP8
+        codes/scales after inverse RoPE for one matching prepared output
+        projection. Prefill batches and the mixed decode suffix fill disjoint
+        rows. fp8_out optionally supplies the writable destination, including
+        a row view of a graph bucket. Skipped rows of arbitrary maps get zeros.
+        SWA uses the same RoPE table. Operator query context parallelism keeps
         the BF16 return.
 
         q and swa_kv are [T,Hlocal,512] / [T,512]. q is post-RoPE; SWA can
@@ -2301,36 +3175,39 @@ class DeepseekV41AttentionBackend(AttentionBackend):
         Prefill SWA writes follow all old-prefix reads, using only LCM-retained
         pages. Decode publishes the current row before its paged read; it cannot
         alias the preceding 127 logical rows. CED callers supply the required SWA
-        activation range, not only the final output position.
+        activation range, not only the final output position. Supplying
+        swa_prefix_snapshot means the cache write is complete. It holds the
+        old prefix and swa_kv contains the restored current rows.
 
         With key_rows, q and swa_kv hold local query rows while positions and
         request_indices describe the complete canonical source window. The
         source SWA is gathered before reading/writing cache; only local queries
         are evaluated. Global selections and Reindex candidates remain query-local.
         """
-        from tokenspeed_kernel.ops.attention import dsv41
+        from tokenspeed_kernel.ops.attention import deepseek_v41
 
+        if fp8_out is not None and fused_decode_groups is None:
+            raise ValueError("An FP8 destination requires fused V4.1 attention")
         if fused_decode_groups is not None and (
             q.shape[1] not in (64, 128) or q.shape[1] != 8 * fused_decode_groups
         ):
             raise ValueError("Fused V4.1 output requires 8 heads per group")
         if fused_decode_groups is not None and (
-            not (forward_mode.is_decode() or forward_mode.is_extend())
+            not (forward_mode.is_decode() or forward_mode.is_extend_or_mixed())
             or not self.supports_fused_attention
             or swa_rope_cache is None
             or out_rope_cache is not None
         ):
             raise ValueError(
-                "Fused V4.1 attention requires local decode or extend with its "
-                "RoPE table"
+                "Fused V4.1 attention requires local decode, extend or mixed "
+                "with its RoPE table"
             )
-        # MIXED is excluded above: is_extend() is EXTEND alone. Two prefill
-        # shapes also keep the regular path. The operator's query group
+        # Two prefill shapes keep the regular path. The operator's query group
         # exchanges BF16 partial heads and merges them, which the permuted,
         # grouped and cast rows cannot serve. A model query shard hands this
         # call the shard's query rows, whereas the caller rotates Q from its
         # own source rows, so the fused Q RoPE would use other positions.
-        if fused_decode_groups is not None and forward_mode.is_extend():
+        if fused_decode_groups is not None and forward_mode.is_extend_or_mixed():
             if len(self.spec.attention_query_group) > 1:
                 raise ValueError(
                     "Fused V4.1 prefill does not serve operator query context "
@@ -2395,7 +3272,16 @@ class DeepseekV41AttentionBackend(AttentionBackend):
             canonical = extend_window is not None
             boundary = meta.num_extends
             extend_tokens = extend_window.positions.numel() if canonical else 0
-            out = torch.empty_like(q)
+            # The two windows cover every parent row, including holes that the
+            # prefill child fills with zeros.
+            if fp8_out is not None:
+                out = fp8_out
+            elif fused_decode_groups is not None:
+                out = deepseek_v41.allocate_fp8_output(
+                    q.device, fused_decode_groups, n, zeroed=False
+                )
+            else:
+                out = torch.empty_like(q)
             for mode, rows in (
                 (
                     ForwardMode.EXTEND,
@@ -2417,7 +3303,12 @@ class DeepseekV41AttentionBackend(AttentionBackend):
                 window = (
                     extend_window if mode.is_extend() else self.query_metadata(mode)
                 )
-                out[rows] = self.forward_v41(
+                child_out = (
+                    (out[0][rows], out[1][rows])
+                    if fused_decode_groups is not None and isinstance(rows, slice)
+                    else None
+                )
+                result = self.forward_v41(
                     q[rows],
                     swa_kv[rows],
                     layer_id=layer_id,
@@ -2436,18 +3327,26 @@ class DeepseekV41AttentionBackend(AttentionBackend):
                     swa_rope_cache=swa_rope_cache,
                     swa_norm_weight=swa_norm_weight,
                     swa_norm_eps=swa_norm_eps,
-                    fused_decode_groups=None,
+                    fused_decode_groups=fused_decode_groups,
                     out_rope_cache=out_rope_cache,
                     key_rows=None,
+                    fp8_out=child_out,
+                    swa_prefix_snapshot=swa_prefix_snapshot,
                 )
+                if fused_decode_groups is not None:
+                    if child_out is None:
+                        deepseek_v41.scatter_attention_output_fp8(out, rows, result)
+                else:
+                    out[rows] = result
             return out
         if n == 0 and key_rows is None:
             if fused_decode_groups is not None:
-                groups = fused_decode_groups
-                width = q.shape[1] * q.shape[2] // groups
                 return (
-                    q.new_empty((0, groups, width), dtype=torch.float8_e4m3fn),
-                    q.new_empty((0, groups, width // 128), dtype=torch.int32),
+                    fp8_out
+                    if fp8_out is not None
+                    else deepseek_v41.allocate_fp8_output(
+                        q.device, fused_decode_groups, 0, zeroed=True
+                    )
                 )
             return torch.empty_like(q)
         prepared = self._prepared_selections.pop(
@@ -2493,19 +3392,23 @@ class DeepseekV41AttentionBackend(AttentionBackend):
         if forward_mode.is_decode():
             # The current position cannot alias one of its previous 127 logical
             # rows. Ordinary retained-page writes therefore precede paged decode.
-            if swa_rope_cache is None:
-                dsv41.cache_scatter(swa_kv, cache, locations, self.swa_format)
-            else:
-                dsv41.swa_rope_scatter(
+            # The layer may have written them already (write_decode_swa).
+            written = self._prepared_swa_writes.pop(
+                (layer_id, forward_mode, id(positions), id(request_indices)), None
+            )
+            if written is None and swa_prefix_snapshot is None:
+                self._scatter_decode_swa(
                     swa_kv,
                     positions,
-                    swa_rope_cache,
                     cache,
                     locations,
-                    self.swa_format,
-                    None,
+                    swa_rope_cache,
                     swa_norm_weight,
                     swa_norm_eps,
+                )
+            elif written is not None and written[2] is not swa_kv:
+                raise RuntimeError(
+                    f"V4.1 layer {layer_id} wrote other SWA rows than it attends"
                 )
             swa_slots, swa_lens = (
                 (metadata.swa_read_slots, metadata.swa_read_lens)
@@ -2513,7 +3416,7 @@ class DeepseekV41AttentionBackend(AttentionBackend):
                 else self.window_slots(V41_SWA_GROUP_ID, positions, request_indices)
             )
             if fused_decode_groups is not None:
-                return dsv41.selected_attention_fp8(
+                return deepseek_v41.selected_attention_fp8(
                     q,
                     cache,
                     swa_slots,
@@ -2528,6 +3431,8 @@ class DeepseekV41AttentionBackend(AttentionBackend):
                     fused_decode_groups,
                     None,
                     None,
+                    positions_nonnegative=False,
+                    out=fp8_out,
                 )
             if self.kvp_size > 1 and owner >= 0:
                 # Indexer selections remain global; only KV reads are owner-local.
@@ -2540,7 +3445,7 @@ class DeepseekV41AttentionBackend(AttentionBackend):
                 heads = self.spec.num_attention_heads // self.spec.attn_tp_size
                 query = gather_query_heads(q[:, :heads], self.kvp_group)
                 lse = torch.empty(query.shape[:2], dtype=torch.float32, device=q.device)
-                partial = dsv41.selected_attention(
+                partial = deepseek_v41.selected_attention(
                     query,
                     cache,
                     swa_slots,
@@ -2569,10 +3474,10 @@ class DeepseekV41AttentionBackend(AttentionBackend):
                     keep_all_heads=False,
                 )
                 if out_rope_cache is not None:
-                    dsv41.rope_inplace(out, positions, out_rope_cache, None)
+                    deepseek_v41.rope_inplace(out, positions, out_rope_cache, None)
                 return out
             if out_rope_cache is not None:
-                return dsv41.selected_attention_rope(
+                return deepseek_v41.selected_attention_rope(
                     q,
                     cache,
                     swa_slots,
@@ -2586,7 +3491,7 @@ class DeepseekV41AttentionBackend(AttentionBackend):
                     positions,
                     out_rope_cache,
                 )
-            return dsv41.selected_attention(
+            return deepseek_v41.selected_attention(
                 q,
                 cache,
                 swa_slots,
@@ -2615,27 +3520,63 @@ class DeepseekV41AttentionBackend(AttentionBackend):
             forward_mode,
             query_shard=key_rows.plan if key_rows is not None else None,
         )
-        # Quantize current rows exactly as cache storage, without publishing them
+        # Quantize current rows exactly as cache storage without publishing them
         # until every request has read its old sliding prefix.
         layout = self._prefill_layout(plan, owner, forward_mode)
-        prefixes = dsv41.cache_gather(cache, layout.prefix_slots, self.swa_format, None)
-        if swa_rope_cache is None:
-            current = dsv41.cache_unpack(
-                dsv41.cache_pack(swa_kv, self.swa_format, None), self.swa_format, None
-            )
+        # A single batch taking all of swa_kv contiguously in workspace order
+        # receives those step rows straight from the writer.
+        direct = None
+        only = layout.batches[0] if len(layout.batches) == 1 else None
+        if (
+            swa_prefix_snapshot is None
+            and only is not None
+            and isinstance(only.current_source, slice)
+            and isinstance(only.current_target, slice)
+            and only.current_source == slice(0, swa_kv.shape[0])
+            and swa_kv.dtype == self._prefill_kv.dtype
+        ):
+            direct = self._prefill_kv[only.current_target]
+        if swa_prefix_snapshot is not None:
+            if swa_prefix_snapshot.shape != (plan.prefix_slots.numel(), V41_HEAD_DIM):
+                raise ValueError("SWA snapshot disagrees with the live prefill prefix")
+            prefixes, current = swa_prefix_snapshot, swa_kv
         else:
-            current = torch.empty_like(swa_kv)
-            dsv41.swa_rope_scatter(
-                swa_kv,
-                source_positions,
-                swa_rope_cache,
-                cache,
-                locations,
-                self.swa_format,
-                current,
-                swa_norm_weight,
-                swa_norm_eps,
-            )
+            # Read old prefixes directly into workspace before swa_rope_scatter
+            # when one batch holds the step and few requests carry prefixes.
+            if plan.prefix_slots.numel() == 0:
+                prefixes = None
+            elif only is not None and len(only.prefix_spans) <= 4:
+                for prefix_slots, dst_start, dst_stop in only.prefix_spans:
+                    deepseek_v41.cache_gather(
+                        cache,
+                        prefix_slots,
+                        self.swa_format,
+                        self._prefill_kv[dst_start:dst_stop],
+                    )
+                prefixes = None
+            else:
+                prefixes = deepseek_v41.cache_gather(
+                    cache, plan.prefix_slots, self.swa_format, None
+                )
+            if swa_rope_cache is None:
+                current = deepseek_v41.cache_unpack(
+                    deepseek_v41.cache_pack(swa_kv, self.swa_format, None),
+                    self.swa_format,
+                    direct,
+                )
+            else:
+                current = torch.empty_like(swa_kv) if direct is None else direct
+                deepseek_v41.swa_rope_scatter(
+                    swa_kv,
+                    source_positions,
+                    swa_rope_cache,
+                    cache,
+                    locations,
+                    self.swa_format,
+                    current,
+                    swa_norm_weight,
+                    swa_norm_eps,
+                )
         logical_rows = None
         if owner >= 0:
             record = self.sparse_topk.prefill
@@ -2658,10 +3599,17 @@ class DeepseekV41AttentionBackend(AttentionBackend):
             and isinstance(layout.batches[0].query_rows, slice)
             and layout.batches[0].query_rows == slice(0, q.shape[0])
         )
-        if whole:
+        if fp8_out is not None:
+            out = fp8_out
+            if not canonical and not whole:
+                out[0].zero_()
+                out[1].zero_()
+        elif whole:
             out = None
         elif fused_decode_groups is not None:
-            out = zeroed_fused_output(q, fused_decode_groups, q.shape[0])
+            out = deepseek_v41.allocate_fp8_output(
+                q.device, fused_decode_groups, n, zeroed=True
+            )
         else:
             out = torch.zeros_like(q)
         batches = list(zip(layout.batches, layout.history_slots, strict=True))
@@ -2670,32 +3618,33 @@ class DeepseekV41AttentionBackend(AttentionBackend):
         # batches. Batches write disjoint output rows; the order is the same
         # on every rank, so KVP and QCP collectives stay matched.
         held = next(
-            (i for i, (b, _) in enumerate(batches) if b is self._prefill_kv_batch), 0
+            (
+                i
+                for i, (batch, _) in enumerate(batches)
+                if self._holds_prefill_histories(owner, batch)
+            ),
+            0,
         )
         batches = batches[held:] + batches[:held]
         for batch, history_slots in batches:
             # Workspace rows: [owner histories | SWA keys]. SWA keys are
             # rewritten per layer; histories only when the workspace holds
-            # another batch or the owner has written new global rows.
+            # another owner or batch, or the owner has written new global rows.
             workspace = self._prefill_kv[: batch.kv_rows]
-            reuse = owner >= 0 and batch is self._prefill_kv_batch
+            reuse = self._holds_prefill_histories(owner, batch)
             # Mark the workspace as holding this batch only once its histories
             # are complete.
             self._prefill_kv_batch = None
-            if batch.prefix_target.numel():
-                workspace.index_copy_(
-                    0,
-                    batch.prefix_target,
-                    prefixes.index_select(0, batch.prefix_source),
+            if prefixes is not None:
+                _copy_rows(
+                    workspace, batch.prefix_target, prefixes, batch.prefix_source
                 )
-            if batch.current_target.numel():
-                workspace.index_copy_(
-                    0,
-                    batch.current_target,
-                    current.index_select(0, batch.current_source),
+            if direct is None:
+                _copy_rows(
+                    workspace, batch.current_target, current, batch.current_source
                 )
             if history_slots is not None and not reuse:
-                dsv41.cache_gather(
+                deepseek_v41.cache_gather(
                     global_cache,
                     history_slots,
                     self.global_format,
@@ -2714,34 +3663,24 @@ class DeepseekV41AttentionBackend(AttentionBackend):
                     compact_slots = torch.arange(
                         64, 64 + history_count, device=self.device, dtype=torch.int64
                     )
-                    dsv41.cache_gather(
+                    deepseek_v41.cache_gather(
                         packed,
                         compact_slots,
                         self.global_format,
                         workspace[start : start + history_count],
                     )
                     del packed, compact_slots
-            self._prefill_kv_batch = batch
+            # Owners of one ratio share batches, so record the owner too.
+            self._prefill_kv_batch = (owner, batch)
             rows = batch.query_rows
             if rows is None:
                 # Only empty query shards: they joined the history gathers.
                 continue
-            # [SWA rows | selected history rows shifted to the request's
-            # history in the workspace], built as int32 in one kernel.
             indices = (
-                dsv41.prefill_indices(
-                    batch.swa_indices,
-                    logical_rows,
-                    global_slots,
-                    rows,
-                    batch.history_base,
-                )
+                self._prefill_attention_indices(batch, logical_rows, global_slots)
                 if owner >= 0
                 else batch.swa_indices
             )
-            # Row subsets do not provide a writable output view; copy their
-            # compact result back explicitly after native execution. The fused
-            # kernel takes no destination, so its result always copies back.
             output = (
                 out[rows]
                 if out is not None
@@ -2764,7 +3703,7 @@ class DeepseekV41AttentionBackend(AttentionBackend):
                 # the rows it returns are already the output projection's
                 # grouped FP8 input. Checked first: the guards above leave the
                 # head exchange and this path mutually exclusive.
-                result = dsv41.selected_attention_fp8(
+                result = deepseek_v41.selected_attention_fp8(
                     batch_q,
                     None,
                     None,
@@ -2774,11 +3713,12 @@ class DeepseekV41AttentionBackend(AttentionBackend):
                     None,
                     attn_sink,
                     softmax_scale,
-                    positions[rows],
+                    plan.clamped_positions_i32[rows],
                     swa_rope_cache,
                     fused_decode_groups,
                     workspace[:, None, :],
                     indices.contiguous(),
+                    positions_nonnegative=True,
                 )
             elif (
                 canonical
@@ -2813,7 +3753,7 @@ class DeepseekV41AttentionBackend(AttentionBackend):
                 if output is not None:
                     output.copy_(result)
             else:
-                result = dsv41.selected_attention(
+                result = deepseek_v41.selected_attention(
                     batch_q,
                     cache,
                     None,
@@ -2833,15 +3773,14 @@ class DeepseekV41AttentionBackend(AttentionBackend):
             if out is None:
                 out = result
             elif fused_decode_groups is not None:
-                out[0][rows] = result[0]
-                out[1][rows] = result[1]
+                deepseek_v41.scatter_attention_output_fp8(out, rows, result)
             elif output is None:
                 out[rows] = result
             del workspace, indices
         if swa_rope_cache is None:
-            dsv41.cache_scatter(swa_kv, cache, locations, self.swa_format)
+            deepseek_v41.cache_scatter(swa_kv, cache, locations, self.swa_format)
         if out_rope_cache is not None:
-            dsv41.rope_inplace(out, positions, out_rope_cache, None)
+            deepseek_v41.rope_inplace(out, positions, out_rope_cache, None)
         return out
 
     def forward_decode(self, *args, **kwargs):
@@ -2898,23 +3837,54 @@ class DeepseekV41AttentionBackend(AttentionBackend):
             != "all"
         )
 
+    def prepare_index_query(self, layer_id, query, weights):
+        """Prepare a deferred index query for the scorer bound to the current cache."""
+        from tokenspeed_kernel.ops.attention import deepseek_v41
+
+        _, query_types, _ = _deepseek_v41_input_types()
+        if not isinstance(query, query_types):
+            return query, weights
+        owner = self.spec.kv_owners[layer_id]
+        stage = self.prefill_stage
+        return deepseek_v41.prepare_index_query(
+            query,
+            weights,
+            self.cache_pool.index_k(owner),
+            candidate_consumer=self.kvp_size == 1
+            and layer_id != owner
+            and self.spec.candidate_topk > 0,
+            num_live_rows=None if stage is None else stage.live_rows,
+        )
+
+    @contextmanager
+    def prefill_graph_scope(self):
+        """Use the eager forward's indexer scratch lifetime across graph stages."""
+        self.begin_indexer_forward()
+        try:
+            yield
+        finally:
+            self.end_indexer_forward()
+
     def begin_indexer_forward(self) -> None:
         """Start fresh geometry shared across this forward's stages.
 
         Successful calls pair with end_indexer_forward; failures stop the engine.
         """
         self._index_geometry.clear()
+        self._prefill_indices.clear()
         self._in_model_forward = True
 
     def end_indexer_forward(self) -> None:
         """Release shared scratch when the full model forward finishes."""
         self._in_model_forward = False
         self._index_geometry.clear()
+        self._prefill_indices.clear()
 
     def begin_indexer_stage(self) -> None:
         """Clear scratch only when the stage runs outside a full model forward."""
         if not self._in_model_forward:
             self._index_geometry.clear()
+            self._prefill_indices.clear()
 
     @staticmethod
     def _index_columns(span, ratio):
@@ -2928,14 +3898,14 @@ class DeepseekV41AttentionBackend(AttentionBackend):
         rows * columns BF16 logits within index_logit_rows. Empty and spanless
         windows pass through unchanged.
         """
-        from tokenspeed_kernel.ops.attention import dsv41
+        from tokenspeed_kernel.ops.attention import deepseek_v41
 
         pieces = []
         for start, stop, span in windows:
             if span is None or start >= stop:
                 pieces.append((start, stop, span))
                 continue
-            limit = dsv41.index_logit_rows(self._index_columns(span, ratio))
+            limit = deepseek_v41.index_logit_rows(self._index_columns(span, ratio))
             pieces.extend(
                 (cursor, min(cursor + limit, stop), span)
                 for cursor in range(start, stop, limit)
@@ -2944,7 +3914,14 @@ class DeepseekV41AttentionBackend(AttentionBackend):
 
     def _merge_index_windows(self, windows, ratio, reindex):
         """Merge request windows, splitting a request whose own Q×K exceeds one call."""
-        from tokenspeed_kernel.ops.attention import dsv41
+        from tokenspeed_kernel.ops.attention import deepseek_v41
+
+        # Hopper and portable scorers tile each request internally; merging
+        # histories would turn their broadcast dense tables into paged tables.
+        if not deepseek_v41.prefill_indexer_batching_supported(
+            self.spec.row_layout().index_row_bytes
+        ):
+            return windows
 
         active = [
             (start, stop, span)
@@ -2985,7 +3962,7 @@ class DeepseekV41AttentionBackend(AttentionBackend):
         for start, stop, span, columns in pieces:
             next_rows = rows + (stop - start)
             next_k = max(max_k, columns)
-            if batch and next_rows > dsv41.index_logit_rows(next_k):
+            if batch and next_rows > deepseek_v41.index_logit_rows(next_k):
                 flush()
                 next_rows = stop - start
                 next_k = columns
@@ -3011,7 +3988,7 @@ class DeepseekV41AttentionBackend(AttentionBackend):
     def _selection_geometry(
         self, positions, requests, source_table, table, ratio, start, stop, span, mode
     ):
-        from tokenspeed_kernel.ops.attention import dsv41
+        from tokenspeed_kernel.ops.attention import deepseek_v41
 
         key = (
             mode,
@@ -3040,20 +4017,26 @@ class DeepseekV41AttentionBackend(AttentionBackend):
                     max((item.prefix + item.count) // ratio + 63 for item, _ in members)
                     // 64,
                 )
-                parts = []
-                for item, local in members:
-                    row = table[item.request : item.request + 1, :width]
-                    row = row.masked_fill(row <= 0, -1)
-                    if local:
-                        parts.append((row, local))
-                history_rows = tuple(local for _, local in parts) or None
-                if not parts:
+                active = [(item, local) for item, local in members if local]
+                history_rows = tuple(local for _, local in active) or None
+                if not active:
                     tile_table = table[:0, :width]
-                elif len(parts) == 1:
-                    tile_table = parts[0][0].expand(parts[0][1], -1)
+                elif len(active) == 1:
+                    item, local = active[0]
+                    row = table[item.request : item.request + 1, :width]
+                    tile_table = row.masked_fill(row <= 0, -1).expand(local, -1)
                 else:
-                    tile_table = torch.cat(
-                        [row.expand(local, -1) for row, local in parts], dim=0
+                    # One gather of the members' page rows, each repeated for
+                    # its query rows.
+                    host = self._upload_int64(
+                        [item.request for item, _ in active] + list(history_rows)
+                    )
+                    rows = table[host[: len(active)], :width]
+                    tile_table = torch.repeat_interleave(
+                        rows.masked_fill(rows <= 0, -1),
+                        host[len(active) :],
+                        dim=0,
+                        output_size=sum(history_rows),
                     )
             elif span is not None:
                 visible = (
@@ -3065,7 +4048,7 @@ class DeepseekV41AttentionBackend(AttentionBackend):
                 tile_table = row.expand(stop - start, -1)
                 history_rows = (stop - start,) if stop > start else None
             else:
-                tile_table, visible = dsv41.selection_table(
+                tile_table, visible = deepseek_v41.selection_table(
                     positions[start:stop], requests[start:stop], table, ratio
                 )
             # Arbitrary prefill windows may cover a whole prompt. Retaining
@@ -3086,7 +4069,7 @@ class DeepseekV41AttentionBackend(AttentionBackend):
                 tile_table,
                 visible,
                 (
-                    dsv41.new_index_metadata(
+                    deepseek_v41.new_index_metadata(
                         tile_table,
                         visible,
                         (
@@ -3104,5 +4087,91 @@ class DeepseekV41AttentionBackend(AttentionBackend):
                 self._index_geometry[key] = geometry
         return geometry
 
+    def warmup_prefill_kernels(self) -> None:
+        """Compile the cache reads and index selections that dummy extends miss.
 
-register_backend("deepseek_v41", {AttentionArch.MLA}, DeepseekV41AttentionBackend)
+        Those extends carry no prefix, and top-k covers their whole history,
+        so they never gather old SWA or global rows nor score an index. Each
+        read here addresses invalid slots or zeroed scratch pages shaped like
+        the owner's index field, so the cache and request state stay as they
+        are. Selection runs with the arguments select_global passes.
+        """
+        from tokenspeed_kernel.ops.attention import deepseek_v41
+
+        if torch.device(self.device).type != "cuda":
+            return
+        device = self.device
+        invalid_slots = torch.full((1,), -1, dtype=torch.int64, device=device)
+        deepseek_v41.cache_gather(self.cache_pool.swa(0), invalid_slots, self.swa_format, None)
+        owner = next((owner for owner in self.spec.kv_owners if owner >= 0), None)
+        if owner is None:
+            return
+        deepseek_v41.cache_gather(
+            self.cache_pool.global_kv(owner),
+            invalid_slots,
+            self.global_format,
+            torch.empty((1, V41_HEAD_DIM), dtype=torch.bfloat16, device=device),
+        )
+
+        # Scoring reads two zeroed pages with the index field's strides: the
+        # scorer chooses its sparse path from the page stride.
+        index_cache = self.cache_pool.index_k(owner)
+        scratch_cache = torch.zeros(
+            2 * index_cache.stride(0), dtype=torch.uint8, device=device
+        ).as_strided((2, *index_cache.shape[1:]), index_cache.stride())
+        # 65 candidate blocks of 8 rows: 520 visible rows in a 9-page table.
+        table = torch.zeros((1, 9), dtype=torch.int32, device=device)
+        visible_lens = torch.full((1,), 520, dtype=torch.int32, device=device)
+        candidates = torch.arange(65, dtype=torch.int32, device=device).unsqueeze(0)
+        positions = torch.full((1,), 1023, dtype=torch.int64, device=device)
+        index_heads = self.spec.index_n_heads
+        index_q = deepseek_v41.IndexQueryInput(
+            values=torch.zeros(
+                (1, index_heads, 128), dtype=torch.bfloat16, device=device
+            ),
+            positions=positions,
+            cos_sin_cache=torch.zeros((1024, 64), dtype=torch.float32, device=device),
+            weight_scale=1.0,
+        )
+        weights = torch.zeros((1, index_heads), dtype=torch.bfloat16, device=device)
+        slots = deepseek_v41.SelectionSlots(
+            out=torch.empty(
+                (1, self.spec.index_topk), dtype=torch.int32, device=device
+            ),
+            positions=positions,
+            requests=torch.zeros((1,), dtype=torch.int64, device=device),
+            table=table,
+            ratio=self.spec.compress_ratios[owner],
+            pages=2,
+        )
+        # (candidates, candidate capacity, metadata, slots): sparse Reindex,
+        # dense prefill Full sourcing candidates, paged decode Full. Long
+        # histories source the full candidate capacity.
+        for blocks, capacity, metadata, selection_slots in (
+            (candidates, 0, None, slots),
+            (
+                None,
+                self.spec.candidate_topk,
+                deepseek_v41.new_index_metadata(table, visible_lens, None, history_rows=(1,)),
+                None,
+            ),
+            (None, self.spec.candidate_topk, None, slots),
+        ):
+            deepseek_v41.index_topk(
+                index_q,
+                weights,
+                scratch_cache,
+                table,
+                visible_lens,
+                blocks,
+                self.spec.index_topk,
+                capacity,
+                self.spec.candidate_block_size,
+                1,
+                256,
+                None,
+                None,
+                None,
+                index_metadata=metadata,
+                slots=selection_slots,
+            )

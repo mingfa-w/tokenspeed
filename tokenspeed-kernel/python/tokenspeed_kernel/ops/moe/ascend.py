@@ -21,14 +21,13 @@
 """Ascend MoE kernel registrations."""
 
 import torch
+from tokenspeed_kernel._optional import has_optional_package
+from tokenspeed_kernel.import_ref import ImportRef
 from tokenspeed_kernel.platform import CapabilityRequirement, current_platform
 from tokenspeed_kernel.registry import Priority, register_kernel
 from tokenspeed_kernel.signature import format_signatures
 
 if current_platform().is_npu:
-    from tokenspeed_kernel_npu.ops.moe import (
-        ascend_bf16_distributed_precomputed_moe_apply as _distributed_moe_apply,
-    )
     from tokenspeed_kernel_npu.ops.moe import (
         ascend_bf16_precomputed_moe_apply as _moe_apply,
     )
@@ -44,14 +43,58 @@ if current_platform().is_npu:
     from tokenspeed_kernel_npu.ops.moe import (
         ascend_softmax_bias_topk as _softmax_bias_topk,
     )
-    from tokenspeed_kernel_npu.ops.w4a4 import (
-        ascend_int4_precomputed_moe_apply as _int4_moe_apply,
-    )
-    from tokenspeed_kernel_npu.ops.w4a4 import (
-        ascend_int4_process_moe_weights as _int4_process_weights,
-    )
 
     _CAPABILITY = CapabilityRequirement(vendors=frozenset({"ascend"}))
+
+    if current_platform().is_ascend_950 and has_optional_package("deep_gemm"):
+        module = "tokenspeed_kernel_npu.ops.mega_moe"
+        register_kernel(
+            "moe",
+            "router_topk",
+            name="ascend_bf16_mega_gate",
+            solution="deepgemm",
+            capability=_CAPABILITY,
+            signatures=format_signatures(
+                ("hidden_states", "gate_weight"), "dense", {torch.bfloat16}
+            ),
+            traits={
+                "score_function": frozenset({"sqrt_softplus"}),
+                "routing_kind": frozenset({"plain", "bias"}),
+                "renormalize": frozenset({True}),
+                "mega_gate_geometry": frozenset({True}),
+                "supports_image_bias": frozenset({False}),
+                "supports_out": frozenset({False}),
+            },
+            priority=Priority.PERFORMANT,
+        )(ImportRef(module, "ascend_bf16_mega_gate"))
+
+        register_kernel(
+            "moe",
+            "apply",
+            name="ascend_deep_gemm_mxfp4_mega_moe_apply",
+            solution="mega_moe",
+            capability=_CAPABILITY,
+            signatures=format_signatures("x", "dense", {torch.bfloat16}),
+            traits={
+                "weight_dtype": frozenset({"mxfp4"}),
+                "activation": frozenset({"silu", "swiglu"}),
+                "routing_mode": frozenset({"precomputed_topk"}),
+                "supports_deferred_finalize": frozenset({False}),
+                "supports_ep": frozenset({True}),
+                "supports_all_to_all_ep": frozenset({False}),
+                "persistent_workspace": frozenset({True}),
+                "swiglu_form": frozenset({"standard"}),
+                "activation_clamped": frozenset({False, True}),
+                "internal_activation_dtype": frozenset({"input"}),
+                "ispp_alignment": frozenset({256}),
+                "ispp_min": frozenset({512}),
+                "hidden_alignment": frozenset({512}),
+                "supports_bias": frozenset({False}),
+                "combine_order": frozenset({"rank"}),
+            },
+            priority=Priority.SPECIALIZED,
+            weight_preprocessor=ImportRef(module, "process_weights"),
+        )(ImportRef(module, "ascend_deep_gemm_mxfp4_mega_moe_apply"))
 
     @register_kernel(
         "moe",
@@ -117,56 +160,6 @@ if current_platform().is_npu:
     )
     def int8_moe_apply(**kwargs):
         return _int8_moe_apply(**kwargs)
-
-    @register_kernel(
-        "moe",
-        "apply",
-        name="ascend_int4_precomputed_moe_apply",
-        solution="flash_npu_chain",
-        capability=_CAPABILITY,
-        signatures=format_signatures("x", "dense", {torch.bfloat16}),
-        traits={
-            "weight_dtype": frozenset({"int4"}),
-            "activation": frozenset({"silu", "swiglu"}),
-            "routing_mode": frozenset({"precomputed_topk"}),
-            "supports_deferred_finalize": frozenset({False}),
-            "supports_ep": frozenset({True}),
-            "supports_all_to_all_ep": frozenset({False}),
-            "ispp_alignment": frozenset({64}),
-            "internal_activation_dtype": frozenset({"int4"}),
-            "supports_bias": frozenset({False}),
-        },
-        priority=Priority.SPECIALIZED,
-        features={"ascend", "npu_graph", "w4a4", "flatquant", "nz"},
-        weight_preprocessor=_int4_process_weights,
-    )
-    def int4_moe_apply(**kwargs):
-        return _int4_moe_apply(**kwargs)
-
-    @register_kernel(
-        "moe",
-        "apply",
-        name="ascend_bf16_distributed_precomputed_moe_apply",
-        solution="torch_npu",
-        capability=_CAPABILITY,
-        signatures=format_signatures("x", "dense", {torch.bfloat16}),
-        traits={
-            "weight_dtype": frozenset({"unquant"}),
-            "activation": frozenset({"silu", "swiglu"}),
-            "routing_mode": frozenset({"precomputed_topk"}),
-            "supports_deferred_finalize": frozenset({False}),
-            "supports_ep": frozenset({True}),
-            "supports_all_to_all_ep": frozenset({True}),
-            "ispp_alignment": frozenset({32}),
-            "internal_activation_dtype": frozenset({"input"}),
-            "supports_bias": frozenset({False}),
-        },
-        priority=Priority.SPECIALIZED,
-        features={"ascend", "npu_graph", "all_to_all"},
-        weight_preprocessor=_process_weights,
-    )
-    def distributed_moe_apply(**kwargs):
-        return _distributed_moe_apply(**kwargs)
 
 
 __all__ = ["moe_apply", "softmax_bias_topk"]

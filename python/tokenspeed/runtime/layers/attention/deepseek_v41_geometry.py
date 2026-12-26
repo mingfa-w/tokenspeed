@@ -72,9 +72,9 @@ class V41CacheFormat:
     so the parent grows and the other groups repack.
 
     Attributes:
-        swa_kernel_format: ``dsv41`` kernel format name for the SWA rows.
-        global_kernel_format: ``dsv41`` kernel format name for the global rows.
-        index_kernel_format: ``dsv41`` kernel format name for the index rows.
+        swa_kernel_format: ``deepseek_v41`` kernel format name for the SWA rows.
+        global_kernel_format: ``deepseek_v41`` kernel format name for the global rows.
+        index_kernel_format: ``deepseek_v41`` kernel format name for the index rows.
         swa_row_bytes: Packed bytes of one SWA row.
         global_row_bytes: Packed bytes of one global KV row.
         index_row_bytes: Packed bytes of one index-K row.

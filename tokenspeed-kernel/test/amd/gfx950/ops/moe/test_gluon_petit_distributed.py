@@ -18,10 +18,10 @@
 # OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 # SOFTWARE.
 
-"""Eight-rank numerical checks for the registered Petit
+"""Four- and eight-rank numerical checks for the registered Petit
 
-Run with torchrun --standalone --nproc_per_node=8 -m pytest --import-mode=importlib
-<path-to-this-file>. Optional PETIT_OUTPUT_DIR saves outputs for an exact
+Run with torchrun --standalone --nproc_per_node=<4 or 8> -m pytest
+--import-mode=importlib <path-to-this-file>. Optional PETIT_OUTPUT_DIR saves outputs for an exact
 before/after comparison. Local fixtures are independent of benchmark timing
 scope. Normal single-process pytest skips the GPU test.
 """
@@ -38,9 +38,13 @@ import pytest
 import tokenspeed_kernel
 import torch
 import torch.distributed as dist
+from tokenspeed_kernel._triton import triton
+from tokenspeed_kernel.ops.moe import gluon as petit
 from tokenspeed_kernel.ops.moe import moe_apply as kernel_moe_apply
 from tokenspeed_kernel.ops.moe import moe_plan as kernel_moe_plan
 from tokenspeed_kernel.ops.moe import moe_process_weights as kernel_moe_process_weights
+from tokenspeed_kernel.ops.moe.gluon import gluon_petit_capacity
+from tokenspeed_kernel.ops.tuning import kernel_warmup
 from utils import is_cdna4
 
 
@@ -54,6 +58,8 @@ class _BenchmarkProfile:
     compute_intermediate: int
     activation: str
     has_bias: bool
+    clamp: float | None = None
+    world_sizes: tuple[int, ...] = (8,)
 
 
 _PROFILES = {
@@ -97,6 +103,24 @@ _PROFILES = {
         activation="silu",
         has_bias=False,
     ),
+    **{
+        name: _BenchmarkProfile(
+            name=name,
+            experts=experts,
+            top_k=top_k,
+            hidden=5120,
+            logical_intermediate=2304,
+            compute_intermediate=2560,
+            activation="swiglu",
+            has_bias=False,
+            clamp=10.0,
+            world_sizes=(4, 8),
+        )
+        for name, experts, top_k in (
+            ("deepseek_v41_flash", 384, 6),
+            ("deepseek_v41_flash_dspark", 128, 3),
+        )
+    },
 }
 
 
@@ -108,15 +132,17 @@ def _parameter(shape: tuple[int, ...], device: torch.device) -> torch.nn.Paramet
 
 
 class _TestMoeLayer(torch.nn.Module):
-    def __init__(self, profile: _BenchmarkProfile, device: torch.device) -> None:
+    def __init__(
+        self, profile: _BenchmarkProfile, ep_size: int, device: torch.device
+    ) -> None:
         super().__init__()
-        local_experts = profile.experts // 8
+        local_experts = profile.experts // ep_size
         self.num_experts = profile.experts
         self.top_k = profile.top_k
         self.hidden_size = profile.hidden
         self.intermediate_size = profile.logical_intermediate
         self.num_local_experts = local_experts
-        self.ep_size = 8
+        self.ep_size = ep_size
         self.tp_size = 1
         self.activation = profile.activation
         self.activation_situ_beta = 4.0 if profile.activation == "situ" else None
@@ -124,9 +150,12 @@ class _TestMoeLayer(torch.nn.Module):
             25.0 if profile.activation == "situ" else None
         )
         self.swiglu_beta = 1.0 if profile.has_bias else None
-        self.swiglu_arg = (
-            argparse.Namespace(alpha=1.702, limit=7.0) if profile.has_bias else None
-        )
+        if profile.has_bias:
+            self.swiglu_arg = argparse.Namespace(alpha=1.702, limit=7.0)
+        elif profile.clamp is not None:
+            self.swiglu_arg = argparse.Namespace(alpha=None, limit=profile.clamp)
+        else:
+            self.swiglu_arg = None
         self.w13_input_layout = "interleaved" if profile.has_bias else "concatenated"
         self.register_parameter(
             "w13_weight",
@@ -200,7 +229,18 @@ class _TestMoeLayer(torch.nn.Module):
             self.register_parameter("w2_weight_bias", None)
 
 
-def _make_plan(profile: _BenchmarkProfile) -> dict:
+def _capacity(profile: _BenchmarkProfile, ep_size: int) -> int:
+    """The per-rank token capacity a server sizes this profile's workspace to."""
+    return gluon_petit_capacity(
+        profile.experts,
+        profile.top_k,
+        profile.hidden,
+        profile.logical_intermediate,
+        ep_size,
+    ).max_tokens_per_rank
+
+
+def _make_plan(profile: _BenchmarkProfile, ep_size: int) -> dict:
     return kernel_moe_plan(
         "mxfp4",
         input_dtype=torch.bfloat16,
@@ -208,7 +248,7 @@ def _make_plan(profile: _BenchmarkProfile) -> dict:
         requires_deferred_finalize=False,
         routing_mode="precomputed_topk",
         a2a_backend="gluon_petit",
-        ep_size=8,
+        ep_size=ep_size,
         ispp=profile.logical_intermediate,
         fp8_scale_block_shape=None,
         internal_activation_dtype="mxfp4",
@@ -220,13 +260,14 @@ def _make_plan(profile: _BenchmarkProfile) -> dict:
             if profile.has_bias
             else "standard" if profile.activation == "swiglu" else None
         ),
-        activation_clamped=profile.has_bias,
+        activation_clamped=profile.has_bias or profile.clamp is not None,
         expert_id_repeats=False,
         fast_math=True,
         combine_order="rank",
         features=frozenset(),
         deepep_mode=None,
         deepep_low_latency_max_num_tokens_per_gpu=None,
+        persistent_max_num_tokens_per_gpu=_capacity(profile, ep_size),
         solution="gluon",
     )
 
@@ -235,12 +276,13 @@ def _routing(
     tokens: int,
     rank: int,
     profile: _BenchmarkProfile,
+    world_size: int,
     device: torch.device,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     token = torch.arange(tokens, dtype=torch.int32, device=device)[:, None]
     route = torch.arange(profile.top_k, dtype=torch.int32, device=device)[None, :]
-    local_experts = profile.experts // 8
-    destination = (rank + token + token // 16 + route) % 8
+    local_experts = profile.experts // world_size
+    destination = (rank + token + token // 16 + route) % world_size
     local = (token * profile.top_k + route) % local_experts
     ids = (destination * local_experts + local).to(torch.int32).contiguous()
     raw_weights = 1.0 + ((token + 2 * route) % 7).to(torch.float32)
@@ -271,7 +313,7 @@ def _quantized_reference(
     return (levels[closest] * blocks.sign() * scale).reshape(shape)
 
 
-def _weights(layer, profile, rank: int) -> None:
+def _weights(layer, profile, rank: int, world_size: int) -> None:
     """Sparse nonzero weights give an independent, inexpensive exact matmul oracle."""
     device = layer.w13_weight.device
     inter = profile.logical_intermediate
@@ -280,8 +322,8 @@ def _weights(layer, profile, rank: int) -> None:
     gate = rows % 2 == 0 if profile.has_bias else rows < inter
     channel = rows // 2 if profile.has_bias else rows % inter
     cols = (channel * 7 + torch.where(gate, 0, 3)) % hidden
-    for local in range(profile.experts // 8):
-        expert = rank * (profile.experts // 8) + local
+    for local in range(profile.experts // world_size):
+        expert = rank * (profile.experts // world_size) + local
         codes = torch.where(gate, 2 + expert % 3, 2 + (expert + 1) % 3).to(torch.uint8)
         layer.w13_weight[local, rows, cols // 2] = (codes << ((cols % 2) * 4)).to(
             torch.uint8
@@ -327,6 +369,10 @@ def _route_reference(x, ids, profile):
             up -= 0.03125
             gate = gate.clamp(max=7)
             hidden = gate * torch.sigmoid(1.702 * gate) * (up.clamp(-7, 7) + 1)
+        elif profile.clamp is not None:
+            hidden = torch.nn.functional.silu(gate.clamp(max=profile.clamp)) * (
+                up.clamp(-profile.clamp, profile.clamp)
+            )
         elif profile.activation == "situ":
             hidden = (4.0 * torch.tanh(gate / 4.0) * torch.sigmoid(gate)) * (
                 25.0 * torch.tanh(up / 25.0)
@@ -350,14 +396,19 @@ def _reference(x, ids, weights, profile):
     return routed.sum(dim=1).to(torch.bfloat16)
 
 
+_WORLD_SIZE = int(os.environ.get("WORLD_SIZE", "1"))
+
+
 @pytest.mark.skipif(
-    int(os.environ.get("WORLD_SIZE", "1")) != 8 or not is_cdna4(),
-    reason="requires torchrun with eight gfx950 GPUs",
+    _WORLD_SIZE not in (4, 8) or not is_cdna4(),
+    reason="requires torchrun with four or eight gfx950 GPUs",
 )
-@pytest.mark.parametrize(
-    "profile_name", ("gpt_oss_120b", "dsv4", "kimi_k3", "muse_spark")
-)
+@pytest.mark.parametrize("profile_name", tuple(_PROFILES))
 def test_distributed_petit_reference(profile_name):
+    profile = _PROFILES[profile_name]
+    if _WORLD_SIZE not in profile.world_sizes:
+        sizes = "/".join(map(str, profile.world_sizes))
+        pytest.skip(f"{profile_name} is registered for EP{sizes} only")
     expected_root = os.environ.get("PETIT_EXPECTED_RUNTIME_ROOT")
     if expected_root is not None:
         assert (
@@ -371,36 +422,52 @@ def test_distributed_petit_reference(profile_name):
         dist.init_process_group("nccl", timeout=timedelta(minutes=5))
     rank = dist.get_rank()
     device = torch.device("cuda", local_rank)
-    profile = _PROFILES[profile_name]
-    layer = _TestMoeLayer(profile, device)
-    _weights(layer, profile, rank)
-    plan = _make_plan(profile)
+    ws = _WORLD_SIZE
+    layer = _TestMoeLayer(profile, ws, device)
+    capacity = _capacity(profile, ws)
+    _weights(layer, profile, rank, ws)
+    plan = _make_plan(profile, ws)
     kernel_moe_process_weights(plan, layer)
     output_dir = os.environ.get("PETIT_OUTPUT_DIR")
     # Exercise empty source ranks, padding/tile boundaries and capacity, then
     # refresh both hidden states and destinations within the same captured graph.
+    # Petit picks its producer geometry per rank from the token count; for the
+    # DSpark draft it switches at 12 and 24 tokens. EP4 keeps the empty and
+    # single-token ranks and starts one rank at each switch, so one call still
+    # mixes all three geometries, as the EP8 counts do.
     for case, counts in (
-        ("balanced", [16] * 8),
-        ("uneven", [0, 1, 15, 16, 31, 32, 63, 64]),
-        ("partial_scales", [256] * 8),
-        ("capacity", [1024] + [1] * 7),
+        ("balanced", [16] * ws),
+        ("uneven", {8: [0, 1, 15, 16, 31, 32, 63, 64], 4: [0, 1, 12, 24]}[ws]),
+        ("partial_scales", [256] * ws),
+        # For both DSv4.1 profiles, 640 tokens take the 4-warp 64-row stage-1 tile
+        # (Flash 480-1,007 tokens, DSpark 352-703).
+        ("stage1_m64_w4", [640] * ws),
+        ("capacity", [capacity] + [1] * (ws - 1)),
+        # Refreshed steps route every rank's tokens to one destination, which
+        # fills its worst-case receive pool.
+        ("full", [capacity] * ws),
     ):
         count = counts[rank]
         x = torch.empty((count, profile.hidden), device=device, dtype=torch.bfloat16)
-        ids, weights = _routing(count, rank, profile, device)
+        ids, weights = _routing(count, rank, profile, ws, device)
 
         def refresh(step):
             values = torch.arange(x.numel(), device=device).reshape(x.shape)
-            input_scale = 4.0 if profile.activation == "situ" else 1.0 / 32
+            # Clamped profiles need inputs large enough to cross the clamp.
+            input_scale = (
+                4.0
+                if profile.activation == "situ" or profile.clamp is not None
+                else 1.0 / 32
+            )
             x.copy_(
                 (((values * 13 + rank * 7 + step * 17) % 127) - 63).float()
                 * input_scale
             )
-            new_ids, new_weights = _routing(count, rank + step, profile, device)
+            new_ids, new_weights = _routing(count, rank + step, profile, ws, device)
             if step:
                 # Concentrate routes on one destination without duplicate experts.
-                new_ids = (new_ids % (profile.experts // 8)) + (step % 8) * (
-                    profile.experts // 8
+                new_ids = (new_ids % (profile.experts // ws)) + (step % ws) * (
+                    profile.experts // ws
                 )
             ids.copy_(new_ids)
             weights.copy_(new_weights)
@@ -421,6 +488,7 @@ def test_distributed_petit_reference(profile_name):
                 shared_input=None,
                 shared_weight=None,
                 shared_out=None,
+                routing_staged=False,
             )
 
         refresh(0)
@@ -452,6 +520,99 @@ def test_distributed_petit_reference(profile_name):
             dist.barrier()
 
 
+_PETIT_KERNELS = frozenset({"MegaMoEStage1", "MegaMoEStage2", "MegaMoECombine"})
+
+
+@pytest.mark.skipif(
+    _WORLD_SIZE != 4 or not is_cdna4(),
+    reason="requires torchrun with four gfx950 GPUs",
+)
+@pytest.mark.parametrize("profile_name", ("deepseek_v41_flash", "deepseek_v41_flash_dspark"))
+def test_distributed_petit_startup_warmup_compiles_every_variant(profile_name):
+    """After one Petit call under startup warmup, no serving count compiles.
+
+    The warmup call compiles (without launching) every kernel variant a rank
+    can launch at this capacity; afterwards Triton's in-process cache must
+    hit for every count, including the 848-row tail of a 50,000-token prompt
+    that once compiled for 27-28 s inside a serving step.
+    """
+    profile = _PROFILES[profile_name]
+    local_rank = int(os.environ["LOCAL_RANK"])
+    torch.cuda.set_device(local_rank)
+    if not dist.is_initialized():
+        dist.init_process_group("nccl", timeout=timedelta(minutes=5))
+    rank = dist.get_rank()
+    device = torch.device("cuda", local_rank)
+    ws = _WORLD_SIZE
+    layer = _TestMoeLayer(profile, ws, device)
+    _weights(layer, profile, rank, ws)
+    capacity = _capacity(profile, ws)
+    plan = _make_plan(profile, ws)
+    kernel_moe_process_weights(plan, layer)
+    state = layer._moe_backend_state
+    workspace = petit._get_workspace(device, state.profile)
+    # Another test in this process may have compiled this workspace already.
+    workspace.variants_compiled = False
+
+    def run(counts, do_finalize):
+        count = counts[rank]
+        x = torch.zeros((count, profile.hidden), device=device, dtype=torch.bfloat16)
+        ids, weights = _routing(count, rank, profile, ws, device)
+        out = kernel_moe_apply(
+            plan,
+            x,
+            layer,
+            x.new_empty((count, 0)),
+            topk_weights=weights,
+            topk_ids=ids,
+            num_tokens_global=sum(counts),
+            max_num_tokens_per_gpu=max(counts),
+            do_finalize=do_finalize,
+            low_latency=None,
+            overlap_fn=None,
+            shared_input=None,
+            shared_weight=None,
+            shared_out=None,
+        )
+        torch.cuda.synchronize()
+        dist.barrier()
+        return out
+
+    run([16] * ws, do_finalize=True)
+    assert not workspace.variants_compiled, "compiled outside startup warmup"
+    with kernel_warmup(enabled=True):
+        run([16] * ws, do_finalize=True)
+    assert workspace.variants_compiled
+    counts = workspace.config.variant_token_counts()
+    expected = {
+        "deepseek_v41_flash": (0, 1, 2, 480, 481, 512, 513, 1008, 1009),
+        "deepseek_v41_flash_dspark": (0, 1, 2, 12, 16, 24, 32, 352, 353, 704, 705),
+    }
+    assert counts == expected[profile_name]
+
+    compiled = []
+    previous = triton.knobs.runtime.jit_cache_hook
+
+    def cache_hook(**kwargs):
+        # Triton calls this on every in-process cache miss, before it compiles
+        # or loads a kernel from its disk cache.
+        if kwargs["fn"].name in _PETIT_KERNELS:
+            compiled.append((kwargs["fn"].name, kwargs["key"]))
+        return previous(**kwargs) if previous is not None else None
+
+    triton.knobs.runtime.jit_cache_hook = cache_hook
+    try:
+        for count in sorted({*counts, 848, 849, 1023, 1024, capacity - 1, capacity}):
+            for do_finalize in (True, False):
+                run([count] * ws, do_finalize=do_finalize)
+        # Uneven ranks, as data-parallel attention produces them.
+        run([848, 0, 1, capacity], do_finalize=True)
+        run([3, 848, 1009, 0], do_finalize=False)
+    finally:
+        triton.knobs.runtime.jit_cache_hook = previous
+    assert not compiled, f"rank {rank} compiled Petit kernels in serving: {compiled}"
+
+
 @pytest.mark.skipif(
     int(os.environ.get("WORLD_SIZE", "1")) != 8 or not is_cdna4(),
     reason="requires torchrun with eight gfx950 GPUs",
@@ -471,19 +632,19 @@ def test_distributed_petit_deferred_routes(profile_name):
     rank = dist.get_rank()
     device = torch.device("cuda", local_rank)
     profile = _PROFILES[profile_name]
-    layer = _TestMoeLayer(profile, device)
-    _weights(layer, profile, rank)
-    plan = _make_plan(profile)
+    layer = _TestMoeLayer(profile, 8, device)
+    _weights(layer, profile, rank, 8)
+    plan = _make_plan(profile, 8)
     assert plan["supports_deferred_finalize"]
     kernel_moe_process_weights(plan, layer)
     for counts in (
         [0, 1, 15, 16, 31, 32, 63, 64],
         [128] * 8,
-        [1024] + [0] * 7,
+        [_capacity(profile, 8)] + [0] * 7,
     ):
         count = counts[rank]
         x = torch.empty((count, profile.hidden), device=device, dtype=torch.bfloat16)
-        ids, weights = _routing(count, rank, profile, device)
+        ids, weights = _routing(count, rank, profile, 8, device)
 
         def refresh(step):
             values = torch.arange(x.numel(), device=device).reshape(x.shape)
@@ -492,7 +653,7 @@ def test_distributed_petit_deferred_routes(profile_name):
                 (((values * 13 + rank * 7 + step * 17) % 127) - 63).float()
                 * input_scale
             )
-            new_ids, new_weights = _routing(count, rank + step, profile, device)
+            new_ids, new_weights = _routing(count, rank + step, profile, 8, device)
             if step:
                 new_ids = (new_ids % (profile.experts // 8)) + (step % 8) * (
                     profile.experts // 8
@@ -516,6 +677,7 @@ def test_distributed_petit_deferred_routes(profile_name):
                 shared_input=None,
                 shared_weight=None,
                 shared_out=None,
+                routing_staged=False,
             )
 
         refresh(0)
@@ -571,9 +733,9 @@ def test_distributed_petit_routes_follow_back_to_back_launches():
     rank = dist.get_rank()
     device = torch.device("cuda", local_rank)
     profile = _PROFILES["muse_spark"]
-    layer = _TestMoeLayer(profile, device)
-    _weights(layer, profile, rank)
-    plan = _make_plan(profile)
+    layer = _TestMoeLayer(profile, 8, device)
+    _weights(layer, profile, rank, 8)
+    plan = _make_plan(profile, 8)
     kernel_moe_process_weights(plan, layer)
     counts = [1, 2, 3, 4, 1, 2, 3, 4]
     count = counts[rank]
@@ -586,7 +748,7 @@ def test_distributed_petit_routes_follow_back_to_back_launches():
         x = ((((values * 13 + rank * 7 + step * 29) % 127) - 63).float() / 32).to(
             torch.bfloat16
         )
-        ids, weights = _routing(count, rank + step, profile, device)
+        ids, weights = _routing(count, rank + step, profile, 8, device)
         inputs.append((x, ids, weights))
     x = torch.empty_like(inputs[0][0])
     ids = torch.empty_like(inputs[0][1])
@@ -613,6 +775,7 @@ def test_distributed_petit_routes_follow_back_to_back_launches():
                 shared_input=None,
                 shared_weight=None,
                 shared_out=None,
+                routing_staged=False,
             )
             sums[step].copy_(routes.float().sum(-1))
 

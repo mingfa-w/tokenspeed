@@ -35,9 +35,9 @@ record a one-hot ``q``, so their verify stays exactly greedy. Everything here
 is tensor-only (``torch.where`` over rows, pool-indexed gathers), so the
 captured decode graph records one path for every request mix.
 
-The proposal is drawn with the in-tree Triton Gumbel-max kernel keyed per
-request by the verifier's seed pool and a salted position, so the draft
-stream is run- and batch-invariant like the per-slot verify coins.
+The proposal is drawn with the in-tree Triton Gumbel-max kernel from the
+request's seed and a salted round offset. Per-request sampling keys the
+round by the accepted frontier the next draft extends.
 
 When ``draft_probs`` holds each rank's vocabulary columns only (the target's
 rows stay sharded and the verifier reads q per shard), the draft head hands
@@ -55,31 +55,19 @@ from __future__ import annotations
 from typing import TYPE_CHECKING
 
 import torch
-from tokenspeed_kernel.ops.sampling import argmax as sampling_argmax
 from tokenspeed_kernel.ops.sampling import (
+    DraftSampleWorkspace,
+    draft_sample_and_record,
+    draft_sample_workspace,
     vocab_shard_draft_record,
     vocab_shard_draft_stats,
     vocab_shard_draft_stats_width,
 )
 from tokenspeed_kernel.ops.sampling.triton import (
     DRAFT_SAMPLE_OFFSET_SALT,
-    gumbel_sample_from_pools,
-    gumbel_scratch_shape,
 )
-from tokenspeed_kernel.platform import current_platform
 
 from tokenspeed.runtime.layers.sampled_vocab_shard import gather_topk_pairs
-
-# Bypasses the registry: tokenspeed-kernel has no family-level softmax op, and
-# the recorded q must be fp32 softmax(logits / T) on every platform.
-if current_platform().is_nvidia:
-    from tokenspeed_kernel.ops.sampling.flashinfer import softmax
-else:
-
-    def softmax(logits: torch.Tensor, temperature: torch.Tensor) -> torch.Tensor:
-        """``softmax(logits / temperature)`` in fp32, off NVIDIA (no FlashInfer)."""
-        return torch.softmax(torch.div(logits.float(), temperature), dim=-1)
-
 
 if TYPE_CHECKING:
     from tokenspeed.runtime.execution.input_buffer import InputBuffers
@@ -98,6 +86,7 @@ class DraftProposalSampler:
         runtime_states: RuntimeStates,
         input_buffers: InputBuffers,
         spec_num_tokens: int,
+        sampling_stream: str,
         vocab_map: torch.Tensor | None,
         device: torch.device | str,
     ) -> None:
@@ -109,6 +98,8 @@ class DraftProposalSampler:
                 ``draft_probs_vocab_start``) and ``valid_cache_lengths``.
             input_buffers: The executor's batch-ordered pool index buffers.
             spec_num_tokens: Verify chain width N; steps ``0..N-2`` record.
+            sampling_stream: The backend's stream policy. ``per-request``
+                anchors proposals to the round's accepted frontier.
             vocab_map: ``[V_draft]`` full-vocab id of each draft logit column
                 (Eagle3 hot tokens), or None when the draft vocab is the
                 target's. Bound once: the recorded rows scatter through it,
@@ -130,24 +121,22 @@ class DraftProposalSampler:
         )
         self._spec_num_tokens = spec_num_tokens
         max_bs = input_buffers.max_bs
+        self._round_offsets: torch.Tensor | None = None
+        self._seq_lens_buf: torch.Tensor | None = None
+        if sampling_stream == "per-request":
+            self._round_offsets = torch.zeros(max_bs, dtype=torch.int64, device=device)
+            self._seq_lens_buf = input_buffers.seq_lens_buf
         pool_rows = self._valid_cache_lengths.shape[0]
         vocab_size = self._draft_probs.shape[2]
-        # Per-slot Philox offsets for this step, refreshed in place.
-        self._offsets_pool = torch.zeros((pool_rows,), dtype=torch.int64, device=device)
-        self._pool_indices_i32 = torch.empty(
-            (max_bs,), dtype=torch.int32, device=device
-        )
+        # The sharded sampler stages per-slot offsets; whole rows read positions directly.
+        self._offsets_pool: torch.Tensor | None = None
         self._gumbel_out = torch.empty((max_bs,), dtype=torch.int32, device=device)
         # Shard scratch when the draft head samples this rank's columns of q, else the whole-row scratch; the other stays None.
         self._shard_ranks: int | None = None
         self._shard_stats: torch.Tensor | None = None
         self._shard_landing: torch.Tensor | None = None
-        self._gumbel_local_ids: torch.Tensor | None = None
-        self._gumbel_local_scores: torch.Tensor | None = None
-        # Hot-token heads scatter q into a full-vocab row, or this rank's columns of one; unmapped columns stay zero from allocation.
-        self._vocab_map: torch.Tensor | None = None
-        self._vocab_select: torch.Tensor | None = None
-        self._full_q: torch.Tensor | None = None
+        self._sample_workspace: DraftSampleWorkspace | None = None
+        self._inverse_vocab_map: torch.Tensor | None = None
         shard_table = vocab_size != runtime_states.vocab_size
         if shard_table and runtime_states.vocab_size % vocab_size:
             raise ValueError(
@@ -155,8 +144,12 @@ class DraftProposalSampler:
                 "columns must be one of equal vocabulary shards"
             )
         if shard_table and vocab_map is None:
+            self._offsets_pool = torch.zeros(
+                (pool_rows,), dtype=torch.int64, device=device
+            )
             self._shard_ranks = runtime_states.vocab_size // vocab_size
-            width = vocab_shard_draft_stats_width(vocab_size)
+            # Rows of whole 64-float groups (128 16-bit words) ride the lamport gather.
+            width = -(-vocab_shard_draft_stats_width(vocab_size) // 64) * 64
             self._shard_stats = torch.empty(
                 (max_bs, width), dtype=torch.float32, device=device
             )
@@ -169,12 +162,8 @@ class DraftProposalSampler:
             # Sized by the draft head's width: the Gumbel draw runs over the draft
             # logits, which a hot-token head keeps narrower than the full vocab.
             draft_vocab_size = vocab_size if vocab_map is None else vocab_map.shape[0]
-            scratch_shape = gumbel_scratch_shape(max_bs, draft_vocab_size)
-            self._gumbel_local_ids = torch.empty(
-                scratch_shape, dtype=torch.int32, device=device
-            )
-            self._gumbel_local_scores = torch.empty(
-                scratch_shape, dtype=torch.float32, device=device
+            self._sample_workspace = draft_sample_workspace(
+                max_bs, draft_vocab_size, device
             )
             if vocab_map is not None:
                 if (
@@ -185,18 +174,19 @@ class DraftProposalSampler:
                         f"vocab_map must be a [V_draft <= {runtime_states.vocab_size}] "
                         f"vector, got {tuple(vocab_map.shape)}"
                     )
-                self._vocab_map = vocab_map.to(device=device, dtype=torch.int64)
-                if shard_table:
-                    # This rank's columns: the draft columns whose tokens fall in its shard.
-                    start = runtime_states.draft_probs_vocab_start
-                    mine = (self._vocab_map >= start) & (
-                        self._vocab_map < start + vocab_size
-                    )
-                    self._vocab_select = mine.nonzero().view(-1)
-                    self._vocab_map = self._vocab_map[mine] - start
-                self._full_q = torch.zeros(
-                    (max_bs, vocab_size), dtype=torch.float32, device=device
+                mapped = vocab_map.to(device=device, dtype=torch.int64)
+                draft_columns = torch.arange(
+                    draft_vocab_size, device=device, dtype=torch.int32
                 )
+                if shard_table:
+                    start = runtime_states.draft_probs_vocab_start
+                    mine = (mapped >= start) & (mapped < start + vocab_size)
+                    mapped = mapped[mine] - start
+                    draft_columns = draft_columns[mine]
+                self._inverse_vocab_map = torch.full(
+                    (vocab_size,), -1, dtype=torch.int32, device=device
+                )
+                self._inverse_vocab_map.scatter_(0, mapped, draft_columns)
 
     def _check_step(self, step: int) -> None:
         """Refuse a draft step without a verify column."""
@@ -206,15 +196,53 @@ class DraftProposalSampler:
                 f"{self._spec_num_tokens} tokens"
             )
 
-    def _refresh_offsets(self, step: int) -> None:
+    def prepare_round(self, accept_lengths: torch.Tensor, *, num_extends: int) -> None:
+        """Key drafts by the accepted frontier after the target forward.
+
+        For leading extend rows this is the end of the chunk, including the
+        cached prefix. For decode it's the previous frontier plus the accepted
+        length. The executor publishes that new frontier after drafting.
+        """
+        round_offsets = self._round_offsets
+        if round_offsets is None:
+            return
+        seq_lens = self._seq_lens_buf
+        assert seq_lens is not None
+        bs = accept_lengths.numel()
+        offsets = round_offsets[:bs]
+        offsets[:num_extends].copy_(seq_lens[:num_extends])
+        decode_slots = self._req_pool_indices_buf[num_extends:bs]
+        offsets[num_extends:].copy_(self._valid_cache_lengths[decode_slots])
+        offsets[num_extends:].add_(accept_lengths[num_extends:])
+        offsets.mul_(self._spec_num_tokens).add_(DRAFT_SAMPLE_OFFSET_SALT)
+
+    def _refresh_offsets(self, step: int, bs: int) -> None:
         """This step's Philox offset per slot: its round's position and the salted step."""
+        offsets_pool = self._offsets_pool
+        assert offsets_pool is not None
+        if self._round_offsets is not None:
+            # The write indices send padded rows to a separate sink. Readers
+            # of the padding slot (0) see its fixed offset.
+            offsets_pool.index_copy_(
+                0,
+                self._state_write_req_pool_indices_buf[:bs],
+                self._round_offsets[:bs] + step,
+            )
+            return
         torch.add(
             self._valid_cache_lengths.to(torch.int64) * self._spec_num_tokens,
             DRAFT_SAMPLE_OFFSET_SALT + step,
-            out=self._offsets_pool,
+            out=offsets_pool,
         )
 
-    def propose(self, logits: torch.Tensor, *, step: int) -> torch.Tensor:
+    def propose(
+        self,
+        logits: torch.Tensor,
+        *,
+        step: int,
+        bias: torch.Tensor | None = None,
+        out: torch.Tensor | None = None,
+    ) -> torch.Tensor:
         """Sample this step's draft tokens and record their distribution.
 
         Args:
@@ -223,6 +251,8 @@ class DraftProposalSampler:
                 graph batch under replay).
             step: Draft step index; the token lands in verify candidate
                 column ``step + 1`` and ``q`` in ``draft_probs[:, step]``.
+            bias: Optional Markov correction added in the sampling kernel.
+            out: Optional strided destination for the sampled token IDs.
 
         Returns:
             ``[bs]`` int32 draft-vocab token ids.
@@ -232,69 +262,31 @@ class DraftProposalSampler:
         if self._shard_ranks is not None:
             # A forward without logits rows (a cache-only chunk) hands over no shard and proposes nothing.
             if bs == 0:
-                return self._gumbel_out[:0]
+                return self._gumbel_out[:0] if out is None else out
             raise RuntimeError(
                 "draft_probs hold this rank's vocabulary columns: propose from "
                 "the draft head's shard (propose_vocab_shard)"
             )
-        pool_indices = self._req_pool_indices_buf[:bs]
-        pool_indices_i32 = self._pool_indices_i32[:bs]
-        pool_indices_i32.copy_(pool_indices)
-        temperature = self._pools.temperature.index_select(0, pool_indices)
-        greedy_rows = (self._pools.top_k.index_select(0, pool_indices) == 1).view(-1, 1)
-
-        # q at the request's temperature, fp32 like the verifier's target probs.
-        q = softmax(logits, temperature=temperature.view(-1, 1))
-        # A row whose logits give no finite distribution (all NaN, or an
-        # overflow) proposes nothing: it is recorded as the sentinel below.
-        no_proposal = ~torch.isfinite(q).all(dim=1, keepdim=True)
-        # The argmax kernel marks an all-NaN row with -1; clamp it to a real
-        # column so the one-hot scatter below stays in bounds.
-        canonical = sampling_argmax(logits).to(torch.int64).clamp_min_(0).view(-1, 1)
-        # Greedy rows: one-hot at the canonical argmax, so verify stays exact.
-        # masked_fill_, not a multiply by 0: NaN * 0 is NaN.
-        q.masked_fill_(greedy_rows, 0.0)
-        q.scatter_add_(1, canonical, greedy_rows.to(q.dtype))
-        # Verify reads the sentinel as "no proposal": it rejects the token
-        # and samples from the full target, as for an unrecorded slot. A NaN
-        # q would also fail coin * q < p, but then poison the residual
-        # relu(p - q) the replacement token is drawn from.
-        q.masked_fill_(no_proposal, self._sentinel)
-
-        # Gumbel-max over logits / T draws exactly Categorical(q); the noise is
-        # keyed by the request's seed and this (round, step) offset.
-        self._refresh_offsets(step)
-        sampled = gumbel_sample_from_pools(
+        workspace = self._sample_workspace
+        assert workspace is not None
+        return draft_sample_and_record(
             logits,
-            pool_indices_i32,
+            self._req_pool_indices_buf[:bs],
+            self._state_write_req_pool_indices_buf[:bs],
             self._pools.temperature,
+            self._pools.top_k,
             self._pools.seed,
-            self._offsets_pool,
-            self._gumbel_local_ids[:bs],
-            self._gumbel_local_scores[:bs],
-            self._gumbel_out[:bs],
+            self._valid_cache_lengths,
+            self._round_offsets,
+            self._draft_probs,
+            workspace,
+            step=step,
+            offset_scale=self._spec_num_tokens,
+            sentinel=self._sentinel,
+            inverse_vocab_map=self._inverse_vocab_map,
+            bias=bias,
+            out=self._gumbel_out[:bs] if out is None else out,
         )
-        # An all-NaN row has no maximum; the kernel resolves it to the first
-        # masked column (vocab_size). Keep the id a real column so the hot-token
-        # map and the verify gather stay in bounds; its sentinel q rejects it.
-        sampled.clamp_(0, logits.shape[1] - 1)
-        tokens = torch.where(
-            greedy_rows.view(-1), canonical.view(-1).to(sampled.dtype), sampled
-        )
-
-        if self._vocab_map is not None:
-            assert self._full_q is not None
-            full = self._full_q[:bs]
-            if self._vocab_select is not None:
-                q = q.index_select(1, self._vocab_select)
-            full.index_copy_(1, self._vocab_map, q)
-            q = full
-        # Padding rows resolve to the reserved last slot, which verify never
-        # gathers.
-        self._draft_probs[:, step, :].index_copy_(
-            0, self._state_write_req_pool_indices_buf[:bs], q
-        )
-        return tokens
 
     def propose_vocab_shard(
         self, shard: SampledVocabShard, *, step: int
@@ -327,7 +319,7 @@ class DraftProposalSampler:
         bs = logits.shape[0]
         slots = self._req_pool_indices_buf[:bs]
         stats = self._shard_stats[:bs]
-        self._refresh_offsets(step)
+        self._refresh_offsets(step, bs)
         vocab_shard_draft_stats(
             logits,
             shard.vocab_start,

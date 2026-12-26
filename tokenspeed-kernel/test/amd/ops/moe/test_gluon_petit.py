@@ -18,6 +18,7 @@
 # OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 # SOFTWARE.
 
+from functools import partial
 from types import SimpleNamespace
 from unittest import mock
 
@@ -26,10 +27,16 @@ import torch
 from tokenspeed_kernel.ops.moe import moe_plan
 from tokenspeed_kernel.ops.moe.gluon import (
     _DSV4_PROFILE,
+    _DEEPSEEK_V41_FLASH_DSPARK_PROFILE,
+    _DEEPSEEK_V41_FLASH_PROFILE,
     _GPT_OSS_120B_PROFILE,
     _KIMI_K3_PROFILE,
     _MUSE_SPARK_PROFILE,
+    _build_workspace,
     _GluonPetitState,
+    _import_petit_kernel,
+    _largest_max_tokens_per_rank,
+    _megamoe_config,
     _Profile,
     _validate_layer,
     gluon_petit_mxfp4_megamoe_apply,
@@ -54,6 +61,7 @@ def test_petit_plan_selects_gluon_registration(profile, mi350_platform) -> None:
             routing_mode="precomputed_topk",
             a2a_backend="gluon_petit",
             ep_size=8,
+            persistent_max_num_tokens_per_gpu=8192,
             ispp=profile.logical_intermediate,
             hidden=profile.model_dim,
             swiglu_form="generalized" if profile.has_bias else None,
@@ -100,15 +108,47 @@ def test_petit_cannot_replace_explicit_deepep(mi350_platform) -> None:
         )
 
 
-def _gpt_oss_layer() -> SimpleNamespace:
+@pytest.mark.parametrize("ep_size,selected", [(4, True), (8, True), (2, False)])
+def test_petit_plan_ep_sizes(ep_size, selected, mi350_platform) -> None:
+    profile = _DEEPSEEK_V41_FLASH_PROFILE
+    with mock.patch(
+        "tokenspeed_kernel.selection.current_platform", return_value=mi350_platform
+    ):
+        try:
+            plan = moe_plan(
+                "mxfp4",
+                input_dtype=torch.bfloat16,
+                activation="swiglu",
+                routing_mode="precomputed_topk",
+                a2a_backend="gluon_petit",
+                ep_size=ep_size,
+                persistent_max_num_tokens_per_gpu=8192,
+                ispp=profile.logical_intermediate,
+                hidden=profile.model_dim,
+                swiglu_form="standard",
+                activation_clamped=True,
+                expert_id_repeats=False,
+                internal_activation_dtype="mxfp4",
+                with_bias=False,
+                fast_math=True,
+                combine_order="rank",
+                features=frozenset(),
+                solution="gluon",
+            )
+        except NoKernelFoundError:
+            plan = None
+    assert (plan is not None) == selected
+
+
+def _gpt_oss_layer(ep_size: int = 8) -> SimpleNamespace:
     return SimpleNamespace(
         num_experts=128,
         top_k=4,
         hidden_size=2880,
         intermediate_size=2880,
-        ep_size=8,
+        ep_size=ep_size,
         tp_size=1,
-        num_local_experts=16,
+        num_local_experts=128 // ep_size,
         activation="swiglu",
         swiglu_beta=1.0,
         swiglu_arg=SimpleNamespace(alpha=1.702, limit=7.0),
@@ -118,15 +158,15 @@ def _gpt_oss_layer() -> SimpleNamespace:
     )
 
 
-def _dsv4_layer(limit: float | None) -> SimpleNamespace:
+def _dsv4_layer(limit: float | None, ep_size: int = 8) -> SimpleNamespace:
     return SimpleNamespace(
         num_experts=384,
         top_k=6,
         hidden_size=7168,
         intermediate_size=3072,
-        ep_size=8,
+        ep_size=ep_size,
         tp_size=1,
-        num_local_experts=48,
+        num_local_experts=384 // ep_size,
         activation="swiglu",
         swiglu_beta=None,
         swiglu_arg=SimpleNamespace(alpha=None, limit=limit),
@@ -136,15 +176,15 @@ def _dsv4_layer(limit: float | None) -> SimpleNamespace:
     )
 
 
-def _muse_spark_layer() -> SimpleNamespace:
+def _muse_spark_layer(ep_size: int = 8) -> SimpleNamespace:
     return SimpleNamespace(
         num_experts=256,
         top_k=8,
         hidden_size=4096,
         intermediate_size=4096,
-        ep_size=8,
+        ep_size=ep_size,
         tp_size=1,
-        num_local_experts=32,
+        num_local_experts=256 // ep_size,
         activation="silu",
         swiglu_beta=None,
         swiglu_arg=None,
@@ -168,6 +208,185 @@ def test_validate_layer_preserves_dsv4_activation_contract() -> None:
         _validate_layer(_dsv4_layer(10.0))
 
 
+def _deepseek_v41_layer(profile: _Profile, ep_size: int = 8) -> SimpleNamespace:
+    return SimpleNamespace(
+        num_experts=profile.num_experts,
+        top_k=profile.top_k,
+        hidden_size=profile.model_dim,
+        intermediate_size=profile.logical_intermediate,
+        ep_size=ep_size,
+        tp_size=1,
+        num_local_experts=profile.num_experts // ep_size,
+        activation="swiglu",
+        swiglu_beta=None,
+        swiglu_arg=SimpleNamespace(alpha=None, limit=10.0),
+        w13_input_layout="concatenated",
+        w13_weight_bias=None,
+        w2_weight_bias=None,
+    )
+
+
+def _kimi_k3_layer(ep_size: int = 8) -> SimpleNamespace:
+    return SimpleNamespace(
+        num_experts=896,
+        top_k=16,
+        hidden_size=3584,
+        intermediate_size=3072,
+        ep_size=ep_size,
+        tp_size=1,
+        num_local_experts=896 // ep_size,
+        activation="situ",
+        activation_situ_beta=4.0,
+        activation_situ_linear_beta=25.0,
+        swiglu_beta=None,
+        swiglu_arg=None,
+        w13_input_layout="concatenated",
+        w13_weight_bias=None,
+        w2_weight_bias=None,
+    )
+
+
+@pytest.mark.parametrize(
+    "profile", [_DEEPSEEK_V41_FLASH_PROFILE, _DEEPSEEK_V41_FLASH_DSPARK_PROFILE], ids=lambda p: p.name
+)
+@pytest.mark.parametrize("ep_size", [4, 8])
+def test_validate_layer_accepts_deepseek_v41_at_ep4_and_ep8(profile, ep_size) -> None:
+    layer = _deepseek_v41_layer(profile, ep_size)
+    assert _validate_layer(layer) == profile
+
+
+# One profile that supports only EP8 and one that also supports EP4.
+@pytest.mark.parametrize(
+    "build,ep_size,error",
+    [
+        (_gpt_oss_layer, 4, "supports EP8 for gpt_oss_120b; got EP4"),
+        (
+            partial(_deepseek_v41_layer, _DEEPSEEK_V41_FLASH_PROFILE),
+            2,
+            "supports EP4/8 for deepseek_v41_flash; got EP2",
+        ),
+    ],
+    ids=["gpt_oss_120b-ep4", "deepseek_v41_flash-ep2"],
+)
+def test_validate_layer_rejects_ep_sizes_outside_the_profile(
+    build, ep_size, error
+) -> None:
+    # Each layer is valid at the default EP8, so only the EP size can trigger the error.
+    _validate_layer(build())
+    with pytest.raises(ValueError, match=error):
+        _validate_layer(build(ep_size=ep_size))
+
+
+@pytest.mark.parametrize(
+    "profile,world_size,error",
+    [
+        (_DSV4_PROFILE, 4, "world size of 8 for dsv4; got 4"),
+        (_DEEPSEEK_V41_FLASH_PROFILE, 2, "world size of 4/8 for deepseek_v41_flash; got 2"),
+    ],
+    ids=["dsv4-ws4", "deepseek_v41_flash-ws2"],
+)
+def test_workspace_rejects_world_size_outside_the_profile(
+    profile, world_size, error
+) -> None:
+    # The workspace is sized from the process group, which _validate_layer never
+    # sees; only the missing process group is faked.
+    with (
+        mock.patch(
+            "tokenspeed_kernel.ops.moe.gluon.dist.is_initialized", return_value=True
+        ),
+        mock.patch(
+            "tokenspeed_kernel.ops.moe.gluon.dist.get_world_size",
+            return_value=world_size,
+        ),
+        pytest.raises(RuntimeError, match=error),
+    ):
+        _build_workspace(torch.device("cuda", 0), profile, 8192)
+
+
+def test_megamoe_config_sizes_the_workspace_for_its_capacity() -> None:
+    # 7808 is the largest DSv4.1 Flash capacity at EP4.
+    config = _megamoe_config(_DEEPSEEK_V41_FLASH_PROFILE, 4, 7808)
+    info = _import_petit_kernel().ops.mega_moe_workspace_info(0, config._solution_id)
+    assert config.max_tokens_per_rank == info.max_tokens_per_rank == 7808
+
+
+def test_megamoe_config_rejects_a_partial_token_block() -> None:
+    with pytest.raises(ValueError, match="positive multiple of 32"):
+        _megamoe_config(_DEEPSEEK_V41_FLASH_PROFILE, 4, 1000)
+
+
+def test_workspace_names_the_largest_capacity_that_fits() -> None:
+    # The DSv4.1 Flash heap at EP4 passes 32-bit offsets above 7808 rows.
+    with (
+        mock.patch(
+            "tokenspeed_kernel.ops.moe.gluon.dist.is_initialized", return_value=True
+        ),
+        mock.patch(
+            "tokenspeed_kernel.ops.moe.gluon.dist.get_world_size", return_value=4
+        ),
+        pytest.raises(
+            ValueError,
+            match="fits at most 7808 tokens per rank for deepseek_v41_flash at EP4; got 8192",
+        ),
+    ):
+        _build_workspace(torch.device("cuda", 0), _DEEPSEEK_V41_FLASH_PROFILE, 8192)
+
+
+def test_capacity_search_propagates_errors_other_than_the_heap_size() -> None:
+    # Only a workspace past 32-bit offsets means "does not fit".
+    with (
+        mock.patch(
+            "tokenspeed_kernel.ops.moe.gluon._megamoe_config",
+            side_effect=ValueError("unsupported activation"),
+        ),
+        pytest.raises(ValueError, match="unsupported activation"),
+    ):
+        _largest_max_tokens_per_rank.__wrapped__(_DEEPSEEK_V41_FLASH_PROFILE, 4)
+
+
+def test_apply_refuses_more_rows_than_the_workspace_holds() -> None:
+    profile = _DEEPSEEK_V41_FLASH_PROFILE
+    config = mock.Mock(max_tokens_per_rank=4)
+    workspace = SimpleNamespace(config=config, heap=object(), inputs=None)
+    state = _GluonPetitState(
+        profile=profile,
+        w13_weight=torch.empty(0),
+        w2_weight=torch.empty(0),
+        w13_scale=torch.empty(0),
+        w2_scale=torch.empty(0),
+        w13_bias=None,
+        w2_bias=None,
+    )
+    with (
+        mock.patch(
+            "tokenspeed_kernel.ops.moe.gluon._get_workspace", return_value=workspace
+        ),
+        pytest.raises(
+            ValueError, match="received 5 tokens on one rank; its workspace holds 4"
+        ),
+    ):
+        gluon_petit_mxfp4_megamoe_apply(
+            plan={},
+            x=torch.empty((5, profile.model_dim), dtype=torch.bfloat16),
+            w=SimpleNamespace(_moe_backend_state=state),
+            router_logits=torch.empty((0, 0), dtype=torch.bfloat16),
+            topk_weights=torch.empty((5, profile.top_k), dtype=torch.float32),
+            topk_ids=torch.empty((5, profile.top_k), dtype=torch.int32),
+            num_tokens_global=5,
+            max_num_tokens_per_gpu=5,
+            do_finalize=True,
+            enable_pdl=False,
+            low_latency=None,
+            overlap_fn=None,
+        )
+    config.quantize.assert_not_called()
+
+
+def test_weight_preprocessor_requires_a_capacity() -> None:
+    with pytest.raises(ValueError, match="persistent_max_num_tokens_per_gpu"):
+        gluon_petit_mxfp4_megamoe_weights(plan={}, w=torch.nn.Module())
+
+
 @pytest.mark.parametrize(
     "overrides,error",
     [
@@ -183,25 +402,7 @@ def test_validate_layer_preserves_dsv4_activation_contract() -> None:
     ],
 )
 def test_validate_layer_preserves_kimi_k3_activation_contract(overrides, error):
-    values = dict(
-        num_experts=896,
-        top_k=16,
-        hidden_size=3584,
-        intermediate_size=3072,
-        ep_size=8,
-        tp_size=1,
-        num_local_experts=112,
-        activation="situ",
-        activation_situ_beta=4.0,
-        activation_situ_linear_beta=25.0,
-        swiglu_beta=None,
-        swiglu_arg=None,
-        w13_input_layout="concatenated",
-        w13_weight_bias=None,
-        w2_weight_bias=None,
-    )
-    values.update(overrides)
-    layer = SimpleNamespace(**values)
+    layer = SimpleNamespace(**{**vars(_kimi_k3_layer()), **overrides})
     if error:
         with pytest.raises(ValueError, match=error):
             _validate_layer(layer)
@@ -254,8 +455,10 @@ def test_weight_preprocessor_repacks_and_releases_source_parameters() -> None:
             return data
         return data, scales
 
+    workspace = mock.Mock()
     native_layout = object()
     petit_kernel = SimpleNamespace(
+        MEGA_MOE_SORTED_TOKEN_BLOCK=32,
         MoeKernelLayout=SimpleNamespace(native_mxfp4=native_layout),
         repack_moe_kernel_layout=repack,
     )
@@ -264,17 +467,21 @@ def test_weight_preprocessor_repacks_and_releases_source_parameters() -> None:
             "tokenspeed_kernel.ops.moe.gluon._validate_layer",
             return_value=profile,
         ),
-        mock.patch("tokenspeed_kernel.ops.moe.gluon._get_workspace"),
+        mock.patch("tokenspeed_kernel.ops.moe.gluon._build_workspace", workspace),
         mock.patch(
             "tokenspeed_kernel.ops.moe.gluon._import_petit_kernel",
             return_value=petit_kernel,
         ),
         mock.patch("tokenspeed_kernel.ops.moe.gluon.torch.cuda.empty_cache"),
     ):
-        gluon_petit_mxfp4_megamoe_weights(plan={}, w=module)
+        gluon_petit_mxfp4_megamoe_weights(
+            plan={"persistent_max_num_tokens_per_gpu": 1000}, w=module
+        )
 
     state = module._moe_backend_state
     assert state.profile == profile
+    # The capacity rounds up to Petit's 32-row sorted-token block.
+    assert workspace.call_args.args[1:] == (profile, 1024)
     assert state.w13_weight.shape == (2, 64, 256)
     assert state.w13_scale.shape == (2, 64, 16)
     assert state.w2_weight.shape == (2, 512, 16)
@@ -306,7 +513,7 @@ def test_apply_keeps_zero_token_rank_in_collective() -> None:
         expert_ids=torch.empty((4, 1), dtype=torch.int32),
         expert_weights=torch.empty((4, 1), dtype=torch.float32),
     )
-    config = mock.Mock()
+    config = mock.Mock(max_tokens_per_rank=4)
     config.run.side_effect = lambda *args, **kwargs: kwargs["out"]
     workspace = SimpleNamespace(config=config, heap=object(), inputs=inputs)
     layer = SimpleNamespace(

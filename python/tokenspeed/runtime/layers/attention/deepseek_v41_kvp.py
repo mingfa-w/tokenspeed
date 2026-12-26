@@ -103,7 +103,7 @@ def gather_decode_history(
     ):
         raise ValueError("V4.1 decode history requires a page table and scalar length")
     if cache.is_cuda:
-        from tokenspeed_kernel.ops.attention.dsv41 import history_pack
+        from tokenspeed_kernel.ops.attention.deepseek_v41 import history_pack
 
         result = history_pack(
             cache,

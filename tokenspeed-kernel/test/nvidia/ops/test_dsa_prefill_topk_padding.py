@@ -23,12 +23,9 @@
 DeepGEMM's ``fp8_fp4_mqa_logits`` family allocates ``[rows, aligned_cols]``
 and writes only the leading scores of each row; the leaf widens the returned
 slice back to the padded rows so the TRT-LLM top-k takes it without a copy.
-The padding columns keep whatever the caching allocator last held, finite
-values that ``nan_to_num_`` does not scrub, and the TRT-LLM top-k reads
-whole padded rows for some launch shapes. These tests fill the caching
-allocator with a huge finite score first, so a selection that so much as
-reads one padding column stands out: the value outranks every real
-candidate.
+The padding columns keep whatever the caching allocator last held. These tests
+fill it with a huge finite score first, so selecting a padding column is
+visible: the value outranks every real candidate.
 """
 
 from __future__ import annotations
@@ -41,14 +38,11 @@ platform = current_platform()
 if not (torch.cuda.is_available() and platform.is_nvidia and platform.is_hopper_plus):
     pytest.skip("the DeepGEMM DSA top-k needs a Hopper+ GPU", allow_module_level=True)
 
-from tokenspeed_kernel._optional import (  # noqa: E402
-    has_optional_package,
-    has_trtllm_kernel,
-)
+from tokenspeed_kernel._optional import has_optional_package  # noqa: E402
 
-if not has_optional_package("deep_gemm") or not has_trtllm_kernel():
+if not has_optional_package("deep_gemm"):
     pytest.skip(
-        "the default DSA prefill top-k needs deep_gemm and trtllm_kernel",
+        "the default DSA prefill top-k needs deep_gemm",
         allow_module_level=True,
     )
 
@@ -65,8 +59,7 @@ _ROWS = 300
 _TOPK = 2048
 _INITIAL = 16
 _LOCAL = 128
-# Finite, so nan_to_num_ keeps it, and far above any score a relu dot over
-# FP8 queries and keys can reach.
+# Far above any score these FP8 queries and keys can produce.
 _POISON = 3.0e38
 
 
@@ -121,6 +114,7 @@ def _prefill(lengths: list[int], *, batch_invariant: bool) -> torch.Tensor:
         local_tokens=_LOCAL,
         slot_order="selection",
         solution="deep_gemm",
+        logits_dtype=torch.float32,
     )
     return rows.cpu()
 

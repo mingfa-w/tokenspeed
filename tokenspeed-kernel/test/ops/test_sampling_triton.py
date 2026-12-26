@@ -31,6 +31,7 @@ from tokenspeed_kernel.ops.sampling.triton import (
     dspark_block_candidate_tiles,
     dspark_block_greedy_resolve,
     dspark_block_greedy_step,
+    dspark_markov_shard_logits,
     gumbel_sample_from_pools,
     gumbel_sample_from_pools_compact,
     gumbel_sample_from_pools_generic,
@@ -61,6 +62,129 @@ def test_gumbel_scratch_shape_covers_the_kernel_blocks() -> None:
     assert gumbel_scratch_shape(0, 129280) == (0, 127)
     with pytest.raises(ValueError, match="vocab_size > 0"):
         gumbel_scratch_shape(4, 0)
+
+
+@pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16, torch.float32])
+def test_draft_sample_records_biased_rows_without_recompiling(device, dtype):
+    from tokenspeed_kernel.ops.sampling import (
+        draft_sample_and_record,
+        draft_sample_workspace,
+    )
+    from tokenspeed_kernel.ops.sampling.triton import DRAFT_SAMPLE_OFFSET_SALT
+    from tokenspeed_kernel.ops.sampling.triton.draft import (
+        _draft_sample_partials,
+        _draft_sample_record,
+        _draft_sample_reduce,
+    )
+    from utils import assert_no_triton_compile
+
+    rows, vocab, width, pool = 5, 2051, 5, 7
+    torch.manual_seed(37)
+    logits = torch.randn(rows, vocab * 2, dtype=dtype, device=device)[:, ::2]
+    bias = torch.randn_like(logits) * 0.1
+    logits[1, 31] = logits[1, 99] = 50
+    bias[1].zero_()
+    logits[2].fill_(-torch.inf)
+    logits[3, 5] = torch.nan
+    slots = torch.tensor([1, 4, 2, 3, 5], device=device)
+    write_slots = torch.tensor([1, 4, 2, 3, 6], device=device)
+    temperatures = torch.linspace(0.7, 1.3, pool, device=device)
+    top_k = torch.full((pool,), -1, dtype=torch.int32, device=device)
+    top_k[4] = 1
+    seeds = torch.arange(pool, device=device, dtype=torch.int64) * 37
+    positions = torch.arange(pool, device=device, dtype=torch.int32) * 13
+    q = torch.full((pool, width, vocab), -7.0, device=device)
+    tokens = torch.full((rows, width), -1, dtype=torch.int32, device=device)
+    workspace = draft_sample_workspace(rows, vocab, device)
+
+    def run(count, step):
+        return draft_sample_and_record(
+            logits[:count],
+            slots[:count],
+            write_slots[:count],
+            temperatures,
+            top_k,
+            seeds,
+            positions,
+            None,
+            q,
+            workspace,
+            step=step,
+            offset_scale=width,
+            sentinel=3.0,
+            inverse_vocab_map=None,
+            bias=bias[:count],
+            out=tokens[:count, step + 1],
+        )
+
+    run(rows, 0)
+    with assert_no_triton_compile(
+        _draft_sample_partials, _draft_sample_reduce, _draft_sample_record
+    ):
+        for count in (1, 3, rows):
+            run(count, 1)
+    combined = logits + bias.to(dtype)
+    expected = torch.softmax(combined.float() / temperatures[slots, None], -1)
+    expected[1].zero_()
+    expected[1, 31] = 1
+    expected[2:4].fill_(3.0)
+    torch.testing.assert_close(q[write_slots, 1], expected, rtol=2e-6, atol=2e-7)
+    offsets = positions.long() * width + DRAFT_SAMPLE_OFFSET_SALT + 1
+    ids, scores, reference = _gumbel_scratch(rows, vocab, device)
+    gumbel_sample_from_pools(
+        combined.contiguous(),
+        slots.int(),
+        temperatures,
+        seeds,
+        offsets,
+        ids,
+        scores,
+        reference,
+    )
+    assert torch.equal(tokens[[0, 4], 2], reference[[0, 4]])
+    assert tokens[1, 2] == 31
+    assert ((tokens[:, 2] >= 0) & (tokens[:, 2] < vocab)).all()
+    assert (q[:, 2:] == -7).all()
+    assert (q[0] == -7).all()
+
+
+def test_draft_sample_records_a_pool_slot_beyond_int32_offsets(device):
+    from tokenspeed_kernel.ops.sampling import (
+        draft_sample_and_record,
+        draft_sample_workspace,
+    )
+
+    vocab = 33
+    logits = torch.zeros((1, vocab), device=device)
+    logits[0, -1] = 20
+    slots = torch.ones(1, dtype=torch.int64, device=device)
+    temperatures = torch.ones(2, device=device)
+    top_k = torch.ones(2, dtype=torch.int32, device=device)
+    seeds = torch.zeros(2, dtype=torch.int64, device=device)
+    positions = torch.zeros(2, dtype=torch.int32, device=device)
+    q = torch.empty_strided((2, 2, vocab), (2**31 + 256, vocab, 1), device=device)
+    out = torch.empty(1, dtype=torch.int32, device=device)
+    draft_sample_and_record(
+        logits,
+        slots,
+        slots,
+        temperatures,
+        top_k,
+        seeds,
+        positions,
+        None,
+        q,
+        draft_sample_workspace(1, vocab, device),
+        step=0,
+        offset_scale=2,
+        sentinel=3.0,
+        inverse_vocab_map=None,
+        bias=None,
+        out=out,
+    )
+    assert out.item() == vocab - 1
+    assert q[1, 0, -1].item() == 1
+    assert q[1, 0, :-1].count_nonzero().item() == 0
 
 
 def _top_k_top_p_gumbel_scratch(
@@ -904,6 +1028,46 @@ def test_dspark_block_greedy_reads_strided_anchors(device: str) -> None:
     assert torch.equal(out.long(), expected)
 
 
+def test_dspark_block_greedy_reads_rank_strided_candidates(device: str) -> None:
+    """A gather padded to an even row count leaves a padding row after each
+    rank's rows; the kernels must step over it, not read it as a candidate."""
+    torch.manual_seed(5)
+    rows, block, vocab, rank, tp = 3, 4, 4 * 1000, 32, 4
+    local = vocab // tp
+    tiles = dspark_block_candidate_tiles(local)
+    embedding = torch.randn(vocab, rank, device=device).to(torch.bfloat16)
+    projection = torch.randn(vocab, rank, device=device).to(torch.bfloat16)
+    base = torch.randn(rows, block, vocab, device=device) * 4
+    anchors = torch.randint(0, vocab, (rows,), device=device, dtype=torch.int32)
+    # The padding row holds a key above every real candidate.
+    padded = torch.full(
+        (tp, rows + 1, tiles), (1 << 63) - 1, dtype=torch.int64, device=device
+    )
+    candidates = padded[:, :rows]
+    partials = torch.empty(tp, rows, tiles, dtype=torch.int64, device=device)
+    out = torch.empty(rows, block, dtype=torch.int32, device=device)
+    for step in range(block):
+        for shard_rank in range(tp):
+            shard = slice(shard_rank * local, (shard_rank + 1) * local)
+            dspark_block_greedy_step(
+                base[:, :, shard].contiguous(),
+                step,
+                anchors,
+                candidates,
+                embedding,
+                projection[shard].contiguous(),
+                shard_rank * local,
+                local,
+                partials[shard_rank],
+                out,
+            )
+        candidates.copy_(partials)
+    dspark_block_greedy_resolve(candidates, out, block - 1)
+
+    expected = torch_dspark_block_greedy(base, anchors, embedding, projection)
+    assert torch.equal(out.long(), expected)
+
+
 def test_dspark_block_greedy_breaks_ties_toward_the_lowest_token(device: str) -> None:
     """Rounded logits tie constantly; the winner must be the first maximum."""
     torch.manual_seed(1)
@@ -1027,6 +1191,78 @@ def test_dspark_block_greedy_rejects_mismatched_workspaces(device: str) -> None:
         dspark_block_greedy_step(
             base, 1, anchors, single, embedding, projection, 0, vocab, single[0], out
         )
+
+
+def _eighths(*shape: int, device: str) -> torch.Tensor:
+    """BF16 multiples of 1/8 in [-1, 1]: their products and sums stay exact in FP32."""
+    return (torch.randint(-8, 9, shape, device=device).float() / 8).to(torch.bfloat16)
+
+
+def _markov_shard_logits_reference(base, previous, embedding, projection):
+    previous = previous.long().clamp(0, embedding.shape[0] - 1)
+    bias = torch.matmul(embedding[previous].float(), projection.float().T)
+    return base + bias.to(base.dtype)
+
+
+@pytest.mark.parametrize(
+    ("rows", "columns", "rank"), ((5, 300, 512), (27, 2048, 64), (70, 448, 512))
+)
+def test_dspark_markov_shard_logits_matches_the_unfused_rounding(
+    rows: int, columns: int, rank: int, device: str
+) -> None:
+    torch.manual_seed(rows)
+    vocab = 1000
+    embedding = _eighths(vocab, rank, device=device)
+    projection = _eighths(columns, rank, device=device)
+    base = _eighths(3, rows, columns, device=device)[1]
+    table = torch.randint(0, vocab, (rows, 4), device=device, dtype=torch.int32)
+    # Graph padding rows carry out-of-range tokens: both ends clamp.
+    table[0, 2] = -5
+    table[-1, 2] = vocab + 7
+    out = torch.empty_like(base)
+
+    dspark_markov_shard_logits(base, table[:, 2], embedding, projection, out)
+
+    expected = _markov_shard_logits_reference(base, table[:, 2], embedding, projection)
+    assert torch.equal(out, expected)
+
+
+def test_dspark_markov_shard_logits_rounds_the_bias_before_the_add(
+    device: str,
+) -> None:
+    # Random BF16 weights: only the FP32 accumulation order may differ, so
+    # every logit lies within one BF16 rounding of the unfused one.
+    torch.manual_seed(3)
+    rows, columns, rank, vocab = 16, 640, 512, 4096
+    embedding = (torch.randn(vocab, rank, device=device) * 0.05).to(torch.bfloat16)
+    projection = (torch.randn(columns, rank, device=device) * 0.05).to(torch.bfloat16)
+    base = torch.randn(rows, columns, device=device).to(torch.bfloat16)
+    previous = torch.randint(0, vocab, (rows,), device=device)
+    out = torch.empty_like(base)
+
+    dspark_markov_shard_logits(base, previous, embedding, projection, out)
+
+    expected = _markov_shard_logits_reference(base, previous, embedding, projection)
+    torch.testing.assert_close(out, expected, rtol=2**-7, atol=2**-14)
+
+
+def test_dspark_markov_shard_logits_rejects_mismatched_tensors(device: str) -> None:
+    rows, columns, rank = 4, 256, 64
+    embedding = _eighths(100, rank, device=device)
+    projection = _eighths(columns, rank, device=device)
+    base = _eighths(rows, columns, device=device)
+    previous = torch.zeros(rows, dtype=torch.int32, device=device)
+    out = torch.empty_like(base)
+    with pytest.raises(ValueError, match="same 2D shape"):
+        dspark_markov_shard_logits(base, previous, embedding, projection, out[:, 1:])
+    with pytest.raises(ValueError, match="must be BF16"):
+        dspark_markov_shard_logits(
+            base.float(), previous, embedding, projection, out.float()
+        )
+    with pytest.raises(ValueError, match="projection must be"):
+        dspark_markov_shard_logits(base, previous, embedding, projection[1:], out)
+    with pytest.raises(ValueError, match="previous must be"):
+        dspark_markov_shard_logits(base, previous[1:], embedding, projection, out)
 
 
 def test_gumbel_generic_keeps_the_top_k_across_vocab_blocks(device: str) -> None:

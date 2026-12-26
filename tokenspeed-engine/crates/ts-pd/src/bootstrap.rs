@@ -37,10 +37,7 @@ use std::{
     collections::HashMap,
     io::{BufRead, BufReader, Read, Write},
     net::{SocketAddr, TcpListener, TcpStream},
-    sync::{
-        atomic::{AtomicBool, Ordering},
-        Arc, Mutex,
-    },
+    sync::{Arc, Mutex},
     thread,
     time::Duration,
 };
@@ -55,8 +52,8 @@ const MAX_REQUEST_BYTES: usize = 4 << 20;
 /// How long one connection may take to send its request.
 const READ_TIMEOUT: Duration = Duration::from_secs(10);
 
-/// How often the accept loop checks for shutdown.
-const ACCEPT_POLL: Duration = Duration::from_millis(50);
+/// Avoid spinning on repeated accept failures (e.g. file descriptor exhaustion).
+const ACCEPT_BACKOFF: Duration = Duration::from_millis(50);
 
 /// What a source node registers besides its ranks' addresses.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -73,6 +70,7 @@ pub enum Registry {
 struct RankAddress {
     ip: Value,
     port: i64,
+    readiness: Option<(String, String)>,
 }
 
 /// What the source ranks registered.
@@ -84,6 +82,9 @@ struct Table {
     dp_size: Option<Value>,
     tp_size_per_dp_rank: Option<i64>,
     pp_size: Option<i64>,
+    /// The Prefill node's decode allocation policy, as its ranks registered
+    /// it; a node that registers none allocates early.
+    decode_allocation_policy: Option<Value>,
     /// DP group -> TP rank within it -> address.
     ranks: HashMap<i64, HashMap<i64, RankAddress>>,
     /// The first registered layout's wire form, and the layout.
@@ -193,6 +194,10 @@ impl Table {
         if let Some(pp_size) = data.get("pp_size") {
             self.pp_size = Some(integer(Some(pp_size), "pp_size")?);
         }
+        // What the Decode ranks must do before they allocate; absent, early.
+        if let Some(policy) = data.get("decode_allocation_policy") {
+            self.decode_allocation_policy = Some(policy.clone());
+        }
         // With PP the per-DP world spans the stages; the table keys by the
         // dense stage-major rank.
         let world = integer(Some(&world_size), "world_size")?;
@@ -208,18 +213,61 @@ impl Table {
             }
             let dp_group = engine_rank.div_euclid(tp_size_per_dp_rank);
             let tp_rank = engine_rank.rem_euclid(tp_size_per_dp_rank);
-            self.ranks
-                .entry(dp_group)
-                .or_default()
-                .insert(tp_rank, RankAddress { ip, port });
+            self.ranks.entry(dp_group).or_default().insert(
+                tp_rank,
+                RankAddress {
+                    readiness: data
+                        .get("epd_readiness")
+                        .map(|v| serde_json::from_value(v.clone()))
+                        .transpose()
+                        .map_err(|_| internal("invalid EPD readiness endpoint"))?,
+                    ip,
+                    port,
+                },
+            );
             self.revision += 1;
             tracing::debug!(engine_rank, port, "a source rank registered");
         }
         Ok(())
     }
 
+    fn epd_route(&self) -> Result<Value, Refusal> {
+        let Some(size) = self.tp_size_per_dp_rank else {
+            return Err(Refusal(503, "starting".into()));
+        };
+        let groups = integer(self.dp_size.as_ref(), "dp_size")?;
+        let groups = (0..groups)
+            .map(|dp| {
+                (0..size)
+                    .map(|rank| {
+                        let address = self
+                            .ranks
+                            .get(&dp)
+                            .and_then(|group| group.get(&rank))
+                            .ok_or_else(|| Refusal(503, "incomplete PD route".into()))?;
+                        address.readiness.as_ref().ok_or_else(|| {
+                            Refusal(409, "P rank does not support EPD admission".into())
+                        })
+                    })
+                    .collect::<Result<Vec<_>, _>>()
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(json!([
+            format!("{}:{}", self.instance_id, self.revision),
+            groups
+        ]))
+    }
+
     /// `GET /route`: the node's parallel sizes, or one rank's address.
     fn route(&self, registry: Registry, query: &HashMap<String, String>) -> Result<Value, Refusal> {
+        if let Some(expected) = query.get("route_version") {
+            if *expected != format!("{}:{}", self.instance_id, self.revision) {
+                return Err(Refusal(
+                    409,
+                    "the requested P route has been replaced".into(),
+                ));
+            }
+        }
         let (Some(engine_rank), Some(dp_group)) = (
             query.get("engine_rank").filter(|value| !value.is_empty()),
             query
@@ -246,6 +294,9 @@ impl Table {
                 "prefill_dp_size": self.dp_size.clone().unwrap_or(Value::Null),
                 "prefill_pp_size": self.pp_size.unwrap_or(1),
             });
+            if let Some(policy) = &self.decode_allocation_policy {
+                info["prefill_decode_allocation_policy"] = policy.clone();
+            }
             if registry == Registry::CacheLayouts {
                 info["cache_layout"] = self
                     .cache_layout
@@ -268,10 +319,10 @@ impl Table {
 }
 
 /// One parsed request.
-struct Request {
-    method: String,
-    path: String,
-    query: HashMap<String, String>,
+pub(crate) struct Request {
+    pub(crate) method: String,
+    pub(crate) path: String,
+    pub(crate) query: HashMap<String, String>,
     body: Vec<u8>,
 }
 
@@ -300,7 +351,7 @@ fn percent_decode(text: &str) -> String {
     String::from_utf8_lossy(&out).into_owned()
 }
 
-fn read_request(stream: &TcpStream) -> Option<Request> {
+pub(crate) fn read_request(stream: &TcpStream) -> Option<Request> {
     let mut reader = BufReader::new(stream.take(MAX_REQUEST_BYTES as u64));
     let mut line = String::new();
     reader.read_line(&mut line).ok()?;
@@ -345,7 +396,7 @@ fn read_request(stream: &TcpStream) -> Option<Request> {
     })
 }
 
-fn reply(mut stream: &TcpStream, status: u16, content_type: &str, body: &str) {
+pub(crate) fn reply(mut stream: &TcpStream, status: u16, content_type: &str, body: &str) {
     let reason = match status {
         200 => "OK",
         400 => "Bad Request",
@@ -369,6 +420,11 @@ fn serve(stream: TcpStream, registry: Registry, table: &Mutex<Table>) {
         return;
     };
     let answer = match (request.path.as_str(), request.method.as_str()) {
+        ("/epd-route", "GET") if registry == Registry::CacheLayouts => table
+            .lock()
+            .expect("the bootstrap table lock is poisoned")
+            .epd_route()
+            .map(Some),
         ("/health", "GET") => Ok(None),
         ("/route", "PUT") => table
             .lock()
@@ -401,7 +457,7 @@ fn serve(stream: TcpStream, registry: Registry, table: &Mutex<Table>) {
 
 /// Bind `port` on every interface: IPv6 and IPv4 where the host has IPv6,
 /// else IPv4.
-fn bind(port: u16) -> std::io::Result<TcpListener> {
+pub(crate) fn bind(port: u16) -> std::io::Result<TcpListener> {
     TcpListener::bind(SocketAddr::from(([0u16; 8], port)))
         .or_else(|_| TcpListener::bind(SocketAddr::from(([0u8; 4], port))))
 }
@@ -409,7 +465,7 @@ fn bind(port: u16) -> std::io::Result<TcpListener> {
 /// A running bootstrap server.
 pub struct BootstrapServer {
     port: u16,
-    stop: Arc<AtomicBool>,
+    stop: Option<tokio::sync::oneshot::Sender<()>>,
     thread: Option<thread::JoinHandle<()>>,
 }
 
@@ -419,43 +475,59 @@ impl BootstrapServer {
         let listener = bind(port)?;
         let port = listener.local_addr()?.port();
         listener.set_nonblocking(true)?;
-        let stop = Arc::new(AtomicBool::new(false));
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_io()
+            .enable_time()
+            .build()?;
+        let listener = {
+            let _guard = runtime.enter();
+            tokio::net::TcpListener::from_std(listener)?
+        };
+        let (stop, mut shutdown) = tokio::sync::oneshot::channel();
         let table = Arc::new(Mutex::new(Table {
             instance_id: crate::new_instance_id()?,
             ..Table::default()
         }));
-        let thread = {
-            let stop = stop.clone();
-            thread::Builder::new()
-                .name("ts-bootstrap".to_owned())
-                .spawn(move || {
-                    while !stop.load(Ordering::Relaxed) {
-                        match listener.accept() {
-                            Ok((stream, _)) => {
-                                let table = table.clone();
-                                let _ = stream.set_nonblocking(false);
-                                let spawned = thread::Builder::new()
-                                    .name("ts-bootstrap-conn".to_owned())
-                                    .spawn(move || serve(stream, registry, &table));
-                                if let Err(error) = spawned {
-                                    tracing::error!(%error, "cannot serve a bootstrap connection");
-                                }
-                            }
-                            Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
-                                thread::sleep(ACCEPT_POLL);
-                            }
+        let thread = thread::Builder::new()
+            .name("ts-bootstrap".to_owned())
+            .spawn(move || {
+                runtime.block_on(async move {
+                    loop {
+                        // Each Decode lookup checks the route version. Wake on arrival
+                        // even after an idle period, and let close interrupt the wait.
+                        let incoming = tokio::select! {
+                            biased;
+                            _ = &mut shutdown => break,
+                            accepted = listener.accept() => accepted,
+                        };
+                        let stream = match incoming.and_then(|(stream, _)| stream.into_std()) {
+                            Ok(stream) => stream,
                             Err(error) => {
                                 tracing::warn!(%error, "the bootstrap server failed to accept");
-                                thread::sleep(ACCEPT_POLL);
+                                tokio::select! {
+                                    _ = &mut shutdown => break,
+                                    _ = tokio::time::sleep(ACCEPT_BACKOFF) => continue,
+                                }
                             }
+                        };
+                        if let Err(error) = stream.set_nonblocking(false) {
+                            tracing::warn!(%error, "cannot set blocking mode on bootstrap socket");
+                            continue;
+                        }
+                        let table = table.clone();
+                        let spawned = thread::Builder::new()
+                            .name("ts-bootstrap-conn".to_owned())
+                            .spawn(move || serve(stream, registry, &table));
+                        if let Err(error) = spawned {
+                            tracing::error!(%error, "cannot serve a bootstrap connection");
                         }
                     }
-                })?
-        };
+                });
+            })?;
         tracing::info!(port, ?registry, "bootstrap server up");
         Ok(Self {
             port,
-            stop,
+            stop: Some(stop),
             thread: Some(thread),
         })
     }
@@ -467,7 +539,9 @@ impl BootstrapServer {
 
     /// Stop serving and release the port; idempotent.
     pub fn close(&mut self) {
-        self.stop.store(true, Ordering::Relaxed);
+        if let Some(stop) = self.stop.take() {
+            let _ = stop.send(());
+        }
         if let Some(thread) = self.thread.take() {
             let _ = thread.join();
         }
@@ -484,6 +558,7 @@ impl Drop for BootstrapServer {
 mod tests {
     use super::*;
     use crate::http;
+    use std::sync::atomic::{AtomicBool, Ordering};
 
     const TIMEOUT: Duration = Duration::from_secs(5);
 
@@ -500,6 +575,19 @@ mod tests {
             "rank_port": port,
             "engine_rank": engine_rank,
         })
+    }
+
+    #[test]
+    fn partial_client_does_not_block_lookups_or_close() {
+        let mut server = BootstrapServer::start(0, Registry::Addresses).unwrap();
+        let port = server.port();
+        let mut client = TcpStream::connect(("127.0.0.1", port)).unwrap();
+        client.write_all(b"GET /health HTTP/1.1\r\n").unwrap();
+        assert!(http::healthy(&url(&server, "/health"), TIMEOUT, TIMEOUT));
+        server.close();
+        server.close();
+        let replacement = BootstrapServer::start(port, Registry::Addresses).unwrap();
+        assert!(http::healthy(&url(&replacement, "/health"), TIMEOUT, TIMEOUT));
     }
 
     #[test]
@@ -607,6 +695,78 @@ mod tests {
         data["cache_layout"] = json!(layout);
         data["cache_fields_by_stage"] = stages;
         data
+    }
+
+    #[test]
+    fn embedding_queries_agree_across_the_selected_group_and_fence_route_replacement() {
+        use crate::readiness::{serve, Queries};
+        use crate::BootstrapInfo;
+        use std::sync::atomic::AtomicI8;
+        use std::time::Instant;
+        let server = BootstrapServer::start(0, Registry::CacheLayouts).unwrap();
+        let stop = Arc::new(AtomicBool::new(false));
+        let delayed = Arc::new(AtomicI8::new(0));
+        let probes = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let mut registrations = Vec::new();
+        for rank in 0..4 {
+            let delayed = delayed.clone();
+            let probes = probes.clone();
+            let endpoint = serve("127.0.0.1", stop.clone(), move |rooms| {
+                probes.fetch_add(1, Ordering::Relaxed);
+                rooms
+                    .iter()
+                    .map(|room| match (*room, rank) {
+                        (2, 1) => delayed.load(Ordering::Relaxed),
+                        (4, 1) => -1,
+                        (6, _) => 0,
+                        (_, 0 | 1) => 1,
+                        _ => -1,
+                    })
+                    .collect()
+            })
+            .unwrap();
+            let mut r = cache_registration(rank, &layout(8), json!([["layer.0.kv", "layer.1.kv"]]));
+            r["epd_readiness"] = json!(endpoint);
+            http::put_json(&url(&server, "/route"), &r, TIMEOUT).unwrap();
+            registrations.push(r);
+        }
+        let q = Queries::start(8).unwrap();
+        let watch = |room| {
+            q.watch(
+                room,
+                BootstrapInfo {
+                    host: "127.0.0.1".into(),
+                    port: server.port(),
+                    room,
+                },
+                Instant::now() + TIMEOUT,
+            )
+            .unwrap()
+        };
+        let _tickets = [watch(2), watch(4), watch(6)];
+        let next = || {
+            let start = Instant::now();
+            loop {
+                if let Some(d) = q.decisions().next() {
+                    return d;
+                }
+                assert!(start.elapsed() < TIMEOUT, "query did not finish");
+                thread::sleep(Duration::from_millis(5));
+            }
+        };
+        let (id, _, status) = next();
+        assert_eq!(id, 4);
+        assert!(status.is_err());
+        assert!(probes.load(Ordering::Relaxed) > 1);
+        delayed.store(1, Ordering::Relaxed);
+        let (id, _, status) = next();
+        assert_eq!(id, 2);
+        assert!(status.is_ok());
+        http::put_json(&url(&server, "/route"), &registrations[1], TIMEOUT).unwrap();
+        let (id, _, status) = next();
+        assert_eq!(id, 6);
+        assert!(status.unwrap_err().contains("route changed"));
+        stop.store(true, Ordering::Relaxed);
     }
 
     #[test]

@@ -52,6 +52,8 @@ from typing import TYPE_CHECKING
 
 import torch
 
+from tokenspeed.runtime.utils.common import copy_to_cpu_non_blocking
+
 if TYPE_CHECKING:
     from tokenspeed.runtime.execution.forward_context import ForwardContext
     from tokenspeed.runtime.layers.logits_processor import LogitsProcessorOutput
@@ -101,7 +103,24 @@ class NanGuard:
         if logits.shape[0] == 0:
             return
         if logits_output.logits_layout_plan is None:
-            self._or_per_request(torch.isnan(logits.amax(dim=-1)), ctx)
+            rows = torch.isnan(logits.amax(dim=-1))
+            if ctx.decode_query_indptr is None:
+                self._or_per_request(rows, ctx)
+            else:
+                if ctx.num_extends or ctx.bs == 0:
+                    raise ValueError("packed NaN audit requires pure decode requests")
+                requests = torch.searchsorted(
+                    ctx.decode_query_indptr[1:],
+                    torch.arange(rows.numel(), device=rows.device),
+                    right=True,
+                )
+                hits = torch.zeros(ctx.bs, dtype=torch.int32, device=rows.device)
+                hits.scatter_add_(
+                    0,
+                    requests.clamp_max(ctx.bs - 1),
+                    (rows & (requests < ctx.bs)).to(torch.int32),
+                )
+                self.flags[: ctx.bs] |= (hits > 0).to(torch.int32)
         torch.nan_to_num_(
             logits, nan=_NEG_SANITIZED, posinf=_POS_SANITIZED, neginf=_NEG_SANITIZED
         )
@@ -164,7 +183,7 @@ class NanGuard:
     @property
     def flags_cpu(self) -> torch.Tensor | None:
         """Async D2H of this step's flags (order with the copy event)."""
-        return self.flags[: self._bs].to("cpu", non_blocking=True)
+        return copy_to_cpu_non_blocking(self.flags[: self._bs])
 
     def _or_per_request(self, rows: torch.Tensor, ctx: ForwardContext) -> None:
         """OR a per-row bool vector into per-request flags.

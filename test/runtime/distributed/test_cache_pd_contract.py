@@ -381,6 +381,7 @@ def test_pd_derives_ordinary_transfer_metadata_from_physical_plan(
             index_head_dim=128,
             index_n_heads=1,
             index_k_format="fp8_scaled",
+            indexer_logits_dtype=torch.float32,
         )
     spec = classes[family](
         **common,
@@ -393,6 +394,7 @@ def test_pd_derives_ordinary_transfer_metadata_from_physical_plan(
         kv_cache_dtype=torch.bfloat16,
         context_len=256,
         max_bs=4,
+        max_resident_requests=4,
         kv_cache_quant_method="none",
         pd_disaggregation_enabled=True,
         components=(spec,),
@@ -543,6 +545,62 @@ def test_cache_readiness_rejects_missing_resident_fields():
         build_cache_fields_by_producer_step(
             plan, producer_fields_by_step=(("layer.0.kv",),)
         )
+
+
+def test_registration_regions_preserve_legacy_bootstrap_and_endpoint_bounds():
+    logical = _layout()
+    assert "registration_regions" not in json.loads(logical.to_wire_bytes())
+    addresses = {
+        field.field_id: 4096 + i for i, field in enumerate(logical.plan.fields)
+    }
+    endpoint = replace(
+        logical, field_addresses=addresses, registration_regions=((4096, 8192),)
+    )
+    assert json.loads(endpoint.to_wire_bytes())["registration_regions"] == [
+        [4096, 8192]
+    ]
+    for regions in (
+        (),
+        ((4096, 1),),
+        ((4096, 8192), (8192, 4096)),
+        ((2**64 - 1, 2),),
+        ((0, 8192),),
+        (("4096", 8192),),
+        ((4096, 8192), ("8192", 4096)),
+        ((4096,),),
+        ((False, 8192),),
+    ):
+        with pytest.raises(CacheContractError):
+            replace(logical, field_addresses=addresses, registration_regions=regions)
+    with pytest.raises(CacheContractError):
+        replace(logical, registration_regions=((4096, 8192),))
+
+
+@pytest.mark.parametrize("wire_binding", ["local", "logical", "endpoint"])
+def test_bootstrap_strips_all_endpoint_bindings(wire_binding):
+    from tokenspeed.runtime.pd.factory import KVArgs
+
+    logical = _layout()
+    endpoint = replace(
+        logical,
+        field_addresses={field.field_id: 4096 for field in logical.plan.fields},
+        registration_regions=((4096, 8192),),
+    )
+    kv_args = KVArgs(
+        engine_rank=0,
+        kv_data_ptr=4096,
+        ib_device="",
+        gpu_id=0,
+        cache_layout=endpoint,
+        cache_fields_by_stage=(tuple(f.field_id for f in logical.plan.fields),),
+        registration_regions=endpoint.registration_regions,
+        wire_cache_layout={"local": None, "logical": logical, "endpoint": endpoint}[
+            wire_binding
+        ],
+    )
+    assert kv_args.wire_layout.to_wire_bytes() == logical.to_wire_bytes()
+    assert kv_args.cache_layout is endpoint
+    assert kv_args.cache_layout.registration_regions == ((4096, 8192),)
 
 
 if __name__ == "__main__":

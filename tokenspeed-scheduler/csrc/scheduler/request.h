@@ -44,18 +44,31 @@ namespace tokenspeed {
 
 class Request {
 public:
-    Request(const RequestSpec& spec, std::int32_t prefix_granularity, Role role);
+    Request(const RequestSpec& spec, std::int32_t prefix_granularity, bool awaits_bootstrap);
 
+    Request(const RequestSpec& spec, std::int32_t prefix_granularity, LocalProbePlan plan);
+
+    bool IsLocalPrefillProbe() const { return local_probe_plan_ == LocalProbePlan::kPrefill; }
+    bool IsLocalDecodeProbe() const { return local_probe_plan_ == LocalProbePlan::kDecode; }
+
+    // Last reason a hinted reader kept local admission available. Emitted only when it takes it.
+    const char* peer_local_reason{nullptr};
     const std::string& Id() const { return id_; }
+    std::uint64_t AdmissionId() const { return admission_id_; }
+    std::uint64_t NextRestoreSequence() {
+        if (restore_sequence_ == std::numeric_limits<std::uint64_t>::max()) {
+            throw std::overflow_error("request restore sequence exhausted");
+        }
+        return ++restore_sequence_;
+    }
     const std::string& SessionId() const { return session_id_; }
     const std::string& CacheGroupId() const { return cache_group_id_; }
+    const std::string& PeerHolder() const { return peer_holder_; }
     std::span<const std::int32_t> SharedPrefixTokens() const { return shared_prefix_tokens_; }
     // The registration of its group/session owner under the access epoch that
     // its first admission returned: held for the request's whole life, which
     // every later admission, publication and restore under that epoch lies in.
-    void HoldSessionAccess(CacheCoordinator::SessionAccess session_access) {
-        session_access_ = std::move(session_access);
-    }
+    void HoldSessionAccess(SessionAccess session_access) { session_access_ = std::move(session_access); }
 
     // Decode headroom an admission must secure before the prefill starts:
     // one safe-step window up front, plus one more per retraction suffered
@@ -84,11 +97,37 @@ public:
         }
     }
 
+    // Only successful retractions by the debug entry consume its optional
+    // budget. Capacity retractions keep using the separate counter above.
+    std::int32_t ForcedRetractions() const { return forced_retraction_count_; }
+    void NoteForcedRetracted() {
+        if (forced_retraction_count_ < std::numeric_limits<std::int32_t>::max()) {
+            ++forced_retraction_count_;
+        }
+    }
+
     // Decode rounds in which the prefill/decode interval held this prompt
-    // back (Submitted or Prefilling). Never reset, so the interval's bound
-    // on it spans every chunk.
+    // back (Submitted or Prefilling). Never reset by default, so the
+    // interval's bound on it spans every chunk; with
+    // max_consecutive_prefill_rounds the scheduler restarts it whenever one
+    // of the prompt's chunks runs, so the bound applies per chunk.
     std::int32_t PrefillDeferredRounds() const { return prefill_deferred_rounds_; }
     void NotePrefillDeferred() { ++prefill_deferred_rounds_; }
+    void ResetPrefillDeferred() { prefill_deferred_rounds_ = 0; }
+
+    // Rounds in which this prompt's chunk gave way to carried prompts
+    // (prefill_chunk_yield_tokens): it was cut shorter or a carried prompt
+    // ran beside it. Never reset, so prefill_chunk_yield_max_rounds bounds
+    // the prompt across all its chunks.
+    std::int32_t PrefillRoundsGivenWay() const { return prefill_rounds_given_way_; }
+    void NotePrefillGaveWay() { ++prefill_rounds_given_way_; }
+
+    // P role, deferred decode allocation: a pd::DestinationReadyEvent
+    // arrived, so every Decode rank allocated the destination. Until then a
+    // computed prompt waits for it in PrefillAwaitingDestination instead of
+    // sending its KV.
+    bool DestinationReady() const { return destination_ready_; }
+    void MarkDestinationReady() { destination_ready_ = true; }
 
     // True when the last admission's headroom already covers every token
     // this request could still generate. Retracting such a request is pure
@@ -136,12 +175,17 @@ public:
         // saw, so the retraction exemption is judged against that budget and
         // not today's remainder.
         if constexpr (std::same_as<std::remove_cvref_t<Event>, fsm::SchedulePrefillFirstChunkEvent> ||
-                      std::same_as<std::remove_cvref_t<Event>, fsm::ScheduleRestoreEvent>) {
+                      std::same_as<std::remove_cvref_t<Event>, fsm::ScheduleRestoreEvent> ||
+                      std::same_as<std::remove_cvref_t<Event>, fsm::ScheduleLocalDecodeEvent>) {
             generated_tokens_at_admission_ = GeneratedTokens();
         }
         state_ = std::visit(
             [&event](auto&& state) -> fsm::State { return fsm::ToState(std::forward<Event>(event)(std::move(state))); },
             std::move(state_));
+        if constexpr (std::same_as<std::remove_cvref_t<Event>, fsm::SchedulePrefillFirstChunkEvent> ||
+                      std::same_as<std::remove_cvref_t<Event>, fsm::ScheduleLocalDecodeEvent>) {
+            forwardResources("first admission").req_pool_index.BindOwner(id_, admission_id_);
+        }
     }
 
     template <typename State>
@@ -170,7 +214,8 @@ public:
                 using State = std::remove_cvref_t<decltype(state)>;
                 if constexpr (std::same_as<State, fsm::Prefetching>) {
                     return &state.Admission();
-                } else if constexpr (std::same_as<State, fsm::Submitted> || std::same_as<State, fsm::Bootstrapping>) {
+                } else if constexpr (std::same_as<State, fsm::Submitted> || std::same_as<State, fsm::Bootstrapping> ||
+                                     std::same_as<State, fsm::PeerLooking>) {
                     return &state.admission;
                 }
                 return nullptr;
@@ -184,7 +229,8 @@ public:
                 using State = std::remove_cvref_t<decltype(state)>;
                 if constexpr (std::same_as<State, fsm::Prefetching>) {
                     return &state.Admission();
-                } else if constexpr (std::same_as<State, fsm::Submitted> || std::same_as<State, fsm::Bootstrapping>) {
+                } else if constexpr (std::same_as<State, fsm::Submitted> || std::same_as<State, fsm::Bootstrapping> ||
+                                     std::same_as<State, fsm::PeerLooking>) {
                     return &state.admission;
                 }
                 return nullptr;
@@ -295,6 +341,25 @@ public:
 
     std::int32_t RequestPoolIndex() const { return forwardResources("RequestPoolIndex").RequestPoolIndex(); }
 
+    bool HasDecodeSlot() const { return forwardResources("HasDecodeSlot").decode_slot.valid(); }
+
+    // Execution workspace row in 1..max_batch_size (decode permit on Role::kD,
+    // request row otherwise; -1 if unassigned). Requires ForwardResources.
+    // See docs/design/scheduler.md#execution-slots.
+    std::int32_t ExecutionSlot(Role role) const {
+        const fsm::ForwardResources& resources = forwardResources("ExecutionSlot");
+        if (role == Role::kD) {
+            return resources.decode_slot.valid() ? resources.decode_slot.slot_ : -1;
+        }
+        return resources.RequestPoolIndex();
+    }
+
+    // Whether a forward ran under the current ForwardResources (requires ForwardResources).
+    bool ExecutionSlotForwarded() const { return forwardResources("ExecutionSlotForwarded").execution_slot_forwarded; }
+
+    // The reference must not outlive the request or cross Request::Apply.
+    fsm::ForwardResources& ForwardResourcesRef() { return forwardResources("ForwardResourcesRef"); }
+
     const std::vector<BlockTable>& BlockTablesRef() const { return forwardResources("BlockTablesRef").block_tables; }
 
     std::vector<BlockTable>& BlockTablesRef() { return forwardResources("BlockTablesRef").block_tables; }
@@ -328,6 +393,9 @@ public:
             Overloaded{
                 [](const fsm::PrefillDone& state) { return state.ReserveNumTokensInNextScheduleEvent(); },
                 [](const fsm::PrefillAwaitingResult& state) { return state.ReserveNumTokensInNextScheduleEvent(); },
+                [](const fsm::PrefillAwaitingDestination& state) {
+                    return state.ReserveNumTokensInNextScheduleEvent();
+                },
                 [](const fsm::Decoding& state) { return state.ReserveNumTokensInNextScheduleEvent(); },
                 [this](const auto&) -> std::int32_t {
                     throw std::logic_error(
@@ -339,22 +407,25 @@ public:
     }
 
     std::string StateName() const {
-        return std::visit(Overloaded{
-                              [](const fsm::Bootstrapping&) -> std::string { return "Bootstrapping"; },
-                              [](const fsm::Submitted&) -> std::string { return "Submitted"; },
-                              [](const fsm::Prefetching&) -> std::string { return "Prefetching"; },
-                              [](const fsm::Prefilling&) -> std::string { return "Prefilling"; },
-                              [](const fsm::RemotePrefilling&) -> std::string { return "RemotePrefilling"; },
-                              [](const fsm::PrefillAwaitingResult&) -> std::string { return "PrefillAwaitingResult"; },
-                              [](const fsm::PrefillDone&) -> std::string { return "PrefillDone"; },
-                              [](const fsm::Decoding&) -> std::string { return "Decoding"; },
-                              [](const fsm::PdTransferring&) -> std::string { return "PdTransferring"; },
-                              [](const fsm::Retracted&) -> std::string { return "Retracted"; },
-                              [](const fsm::Restoring&) -> std::string { return "Restoring"; },
-                              [](const fsm::Finishing&) -> std::string { return "Finishing"; },
-                              [](const fsm::Finished&) -> std::string { return "Finished"; },
-                          },
-                          state_);
+        return std::visit(
+            Overloaded{
+                [](const fsm::Bootstrapping&) -> std::string { return "Bootstrapping"; },
+                [](const fsm::Submitted&) -> std::string { return "Submitted"; },
+                [](const fsm::Prefetching&) -> std::string { return "Prefetching"; },
+                [](const fsm::PeerLooking&) -> std::string { return "PeerLooking"; },
+                [](const fsm::Prefilling&) -> std::string { return "Prefilling"; },
+                [](const fsm::RemotePrefilling&) -> std::string { return "RemotePrefilling"; },
+                [](const fsm::PrefillAwaitingResult&) -> std::string { return "PrefillAwaitingResult"; },
+                [](const fsm::PrefillAwaitingDestination&) -> std::string { return "PrefillAwaitingDestination"; },
+                [](const fsm::PrefillDone&) -> std::string { return "PrefillDone"; },
+                [](const fsm::Decoding&) -> std::string { return "Decoding"; },
+                [](const fsm::PdTransferring&) -> std::string { return "PdTransferring"; },
+                [](const fsm::Retracted&) -> std::string { return "Retracted"; },
+                [](const fsm::Restoring&) -> std::string { return "Restoring"; },
+                [](const fsm::Finishing&) -> std::string { return "Finishing"; },
+                [](const fsm::Finished&) -> std::string { return "Finished"; },
+            },
+            state_);
     }
 
 private:
@@ -367,20 +438,27 @@ private:
         return std::int64_t{safe_steps} * (std::int64_t{retraction_count_} + 1);
     }
 
+    std::optional<LocalProbePlan> local_probe_plan_{};
     std::string id_;
+    std::uint64_t admission_id_{0};
+    std::uint64_t restore_sequence_{0};
     std::string session_id_;
     std::string cache_group_id_;
+    std::string peer_holder_;
     std::vector<std::int32_t> shared_prefix_tokens_;
-    CacheCoordinator::SessionAccess session_access_;
+    SessionAccess session_access_;
     TokenContainer token_container_;
     std::int32_t submitted_prompt_size_{0};
     std::int32_t max_new_tokens_{0};
     std::int32_t max_cached_prefix_tokens_{std::numeric_limits<std::int32_t>::max()};
     std::int32_t retraction_count_{0};
+    std::int32_t forced_retraction_count_{0};
     std::int32_t prefill_deferred_rounds_{0};
+    std::int32_t prefill_rounds_given_way_{0};
     // GeneratedTokens() when the current admission was granted.
     std::int32_t generated_tokens_at_admission_{0};
     std::vector<std::int32_t> spec_candidate_ids_;
+    bool destination_ready_{false};
     std::int32_t prefix_granularity_{};
     std::optional<std::vector<std::string>> prompt_prefix_hashes_{};
     std::vector<std::uint64_t> kv_event_block_hashes_;

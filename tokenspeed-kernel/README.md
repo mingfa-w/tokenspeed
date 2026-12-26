@@ -11,10 +11,14 @@ performant kernels for multi-silicon AI inference. It features:
 TokenSpeed-kernel is pip-installable on its own. Others can use it
 directly.
 
-The vendored CUDA routing, sampling, and softmax kernels share reduction
-operators selected by the CCCL header version. CCCL releases before 2.8 use
-CUB operators; newer releases use CUDA operators. This supports building the
-same reductions with CUDA 12.8 without changing their algorithms.
+## Ascend 910B DeepSeek V4.1
+
+On the A2 path, `TS_DEEPSEEK_V41_A2_BACKEND=tilelang` explicitly binds UniOps
+TileLang implementations for paged cache gather and index selection. Set
+the same environment on all ranks before worker startup. Unset or
+`ascendc` keeps the original AscendC providers. A backend change requires
+new workers because the service caches bindings and captures device graphs.
+The native pipeline and non-NPU platforms are unaffected.
 
 ## Public API
 
@@ -217,6 +221,12 @@ Plugins register through the same `@register_kernel` decorator from their
 own package, set their own priority, and participate in selection like
 in-tree backends. See `tokenspeed_kernel/plugins/README.md`.
 
+Registered implementations may be `ImportRef` declarations. Stateful callables
+use `ImportRef(...).construct(...)`; selection resolves and retains one callable
+per entry. Optional-provider checks and SDK-derived limits run during planning,
+while discovery remains independent of execution imports. See the
+[registration contract](../docs/design/plugin-registration.md).
+
 ### Weight preprocessing
 
 Some kernels need loaded weights converted into a representation suited to their
@@ -282,6 +292,29 @@ compiles the same kernel again for every new value; the monitor reports a call
 site that keeps doing so. Calling a `@cute.jit` function directly, instead of
 the compiled function, traces it in Python on every call even when CuTe DSL
 has cached its binary, so the monitor reports such a call while serving.
+
+Across processes, `tokenspeed_kernel.cute_compile_cache` keeps `cute.compile`
+binaries in CuTe DSL's on-disk cache (`CUTE_DSL_CACHE_DIR`), which cutlass-dsl
+itself uses only for direct `@cute.jit` calls. It wraps
+`BaseDSL.compile_and_cache`, so tracing still runs and a hit skips lowering and
+ptxas (about half of the startup CuTe compile time). The key adds the source
+of the kernel's defining module, the cutlass-dsl version, the target and device
+architecture, the compile options and, with `--enable-tvm-ffi`, the TVM-FFI
+argument spec (attached after compiling, so an explicit stream and the
+environment stream need separate entries) to cutlass-dsl's own module hash, so
+an edit to a kernel file never loads a stale binary. The runtime installs it
+with the monitor; `CUTE_DSL_DISABLE_FILE_CACHING=1` turns it off. An unset
+`CUTE_DSL_CACHE_DIR` becomes `$XDG_CACHE_HOME/tokenspeed/cute-dsl` (beside the
+FlashInfer autotune cache), because cutlass-dsl's default under `$TMPDIR` starts
+empty in each new container; point it at persistent storage in deployments.
+Like Triton's cache it is never pruned, and each kernel-file edit adds entries
+for that file's kernels, so clear it from time to time while developing.
+cutlass-dsl's own helpers are not cached: their traces carry process
+addresses. The wrapped function is private to cutlass-dsl, so the cache
+installs only on the cutlass-dsl releases it was verified against, and only
+when the parameters it reads are still there; otherwise it stays off with one
+warning. Verify a new release with `test/nvidia/test_cute_compile_cache.py`
+before widening that range.
 
 A runtime argument still keys the cache: Triton specializes an integer on
 whether it is 1 or divisible by 16, and a pointer on 16-byte alignment.

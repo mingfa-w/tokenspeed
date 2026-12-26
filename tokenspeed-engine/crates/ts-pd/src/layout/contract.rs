@@ -298,6 +298,9 @@ pub struct Contract {
     /// The fields' landing addresses, on an endpoint's contract; absent in
     /// the rank-independent bootstrap layout.
     pub field_addresses: Option<BTreeMap<String, u64>>,
+    /// Actual registered address ranges. Adjacent allocations need not share
+    /// a transport registration; copying across their boundary is forbidden.
+    pub registration_regions: Option<Vec<(u64, u64)>>,
     groups_by_id: HashMap<String, usize>,
     specs_by_id: HashMap<String, usize>,
     fields_by_id: HashMap<String, usize>,
@@ -312,6 +315,7 @@ impl PartialEq for Contract {
             && self.group_specs == other.group_specs
             && self.partitions == other.partitions
             && self.field_addresses == other.field_addresses
+            && self.registration_regions == other.registration_regions
     }
 }
 
@@ -607,7 +611,40 @@ impl Contract {
                     parse_partition(key(entry, "transfer field", "partition")?)?,
                 ));
             }
-            Self::new(plan, group_specs, partitions, field_addresses)
+            let mut contract = Self::new(plan, group_specs, partitions, field_addresses)?;
+            if let Some(value) = payload.get("registration_regions").filter(|v| !v.is_null()) {
+                let mut regions = Vec::new();
+                for region in list(value, "registration regions")? {
+                    let pair = list(region, "registration region")?;
+                    if pair.len() != 2 {
+                        return Err(LayoutError::new("a registration region needs address and length"));
+                    }
+                    let address = pair[0].as_u64().filter(|&n| n > 0);
+                    let length = pair[1].as_u64().filter(|&n| n > 0);
+                    match (address, length) {
+                        (Some(address), Some(length)) => regions.push((address, length)),
+                        _ => return Err(LayoutError::new("registration regions must be nonzero uint64 spans")),
+                    }
+                }
+                regions.sort_unstable();
+                let mut previous_end = 0u128;
+                for &(address, length) in &regions {
+                    let end = u128::from(address) + u128::from(length);
+                    if u128::from(address) < previous_end || end > (1u128 << 64) {
+                        return Err(LayoutError::new("registration regions must be disjoint uint64 spans"));
+                    }
+                    previous_end = end;
+                }
+                if regions.is_empty() || contract.field_addresses.as_ref().is_none_or(|addresses| {
+                    addresses.values().any(|&address| !regions.iter().any(|&(base, length)| {
+                        address >= base && u128::from(address) < u128::from(base) + u128::from(length)
+                    }))
+                }) {
+                    return Err(LayoutError::new("registration regions must cover endpoint field addresses"));
+                }
+                contract.registration_regions = Some(regions);
+            }
+            Ok(contract)
         };
         parse().map_err(invalid)
     }
@@ -703,6 +740,7 @@ impl Contract {
             group_specs,
             partitions: partitions.into_iter().collect(),
             field_addresses,
+            registration_regions: None,
             groups_by_id,
             specs_by_id,
             fields_by_id,
@@ -716,6 +754,7 @@ impl Contract {
     pub fn without_addresses(&self) -> Self {
         Self {
             field_addresses: None,
+            registration_regions: None,
             ..self.clone()
         }
     }
@@ -894,6 +933,25 @@ pub fn validate_peer(layout: &Contract, peer: &Contract) -> Result<(), LayoutErr
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
+
+    #[test]
+    fn registration_bounds_validate_and_are_endpoint_local() {
+        let mut payload: Value = serde_json::from_str(&wire()).unwrap();
+        let fields = payload["plan"]["fields"].as_array().unwrap().clone();
+        payload["field_addresses"] = Value::Object(fields.iter().enumerate().map(|(i, f)|
+            (f["field_id"].as_str().unwrap().to_owned(), serde_json::json!(4096 + i * 4096))).collect());
+        payload["registration_regions"] = serde_json::json!([[4096, 8192]]);
+        let endpoint = Contract::from_wire(payload.to_string().as_bytes()).unwrap();
+        assert_eq!(endpoint.registration_regions, Some(vec![(4096, 8192)]));
+        assert_eq!(endpoint.without_addresses().registration_regions, None);
+        assert_eq!(endpoint.without_addresses(), Contract::from_wire(wire().as_bytes()).unwrap());
+        for regions in [serde_json::json!([]), serde_json::json!([[4096, 1]]),
+            serde_json::json!([[4096, 8192], [8192, 4096]]),
+            serde_json::json!([[18446744073709551615u64, 2]]), serde_json::json!([[0, 8192]])] {
+            payload["registration_regions"] = regions;
+            assert!(Contract::from_wire(payload.to_string().as_bytes()).is_err());
+        }
+    }
 
     pub(crate) fn wire() -> String {
         serde_json::json!({
