@@ -272,7 +272,7 @@ def _select_visible_logits(scores, ends, topk, candidate_topk, out):
         _deepselect(maxima, block_ends, candidate_topk, blocks, block_counts)
 
 
-def ascend_deep_gemm_dsv41_index_topk(
+def ascend_deep_gemm_index_topk(
     index_q,
     weights,
     index_cache,

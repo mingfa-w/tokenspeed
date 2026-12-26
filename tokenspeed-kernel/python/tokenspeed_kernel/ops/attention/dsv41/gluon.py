@@ -45,13 +45,13 @@ if current_platform().is_amd:
         launch_gluon_dsv41_dense_prefill_gfx950 as _dsv41_dense_prefill_gfx950,
     )
     from tokenspeed_kernel_amd.ops.gfx950.attention.dsv41 import (
-        launch_gluon_dsv41_selected_attention_gfx950 as _dsv41_selected_gfx950,
+        launch_gluon_selected_attention_gfx950 as _dsv41_selected_gfx950,
     )
     from tokenspeed_kernel_amd.ops.gfx1250.attention.dsv41 import (
         launch_gluon_dsv41_dense_prefill_gfx1250 as _dsv41_dense_prefill_gfx1250,
     )
     from tokenspeed_kernel_amd.ops.gfx1250.attention.dsv41 import (
-        launch_gluon_dsv41_selected_attention_gfx1250 as _dsv41_selected_gfx1250,
+        launch_gluon_selected_attention_gfx1250 as _dsv41_selected_gfx1250,
     )
 
     _SIGNATURES = frozenset({format_signature(x=dense_tensor_format(torch.bfloat16))})
@@ -130,8 +130,8 @@ if current_platform().is_amd:
 
     @register_kernel(
         "attention",
-        "dsv41_selected_attention",
-        name="gluon_dsv41_selected_attention_gfx950",
+        "selected_attention",
+        name="gluon_selected_attention_gfx950",
         solution="gluon",
         capability=CapabilityRequirement(
             min_arch_version=ArchVersion(9, 5),
@@ -141,13 +141,13 @@ if current_platform().is_amd:
         signatures=_SIGNATURES,
         priority=Priority.SPECIALIZED,
     )
-    def gluon_dsv41_selected_attention_gfx950(*args, **kwargs):
+    def gluon_selected_attention_gfx950(*args, **kwargs):
         return _dsv41_selected_gfx950(*args, **kwargs)
 
     @register_kernel(
         "attention",
-        "dsv41_selected_attention_rope",
-        name="gluon_dsv41_selected_attention_rope_gfx950",
+        "selected_attention_rope",
+        name="gluon_selected_attention_rope_gfx950",
         solution="gluon",
         capability=CapabilityRequirement(
             min_arch_version=ArchVersion(9, 5),
@@ -157,7 +157,7 @@ if current_platform().is_amd:
         signatures=_SIGNATURES,
         priority=Priority.SPECIALIZED,
     )
-    def gluon_dsv41_selected_attention_rope_gfx950(
+    def gluon_selected_attention_rope_gfx950(
         q,
         swa_cache,
         swa_slots,
@@ -192,8 +192,8 @@ if current_platform().is_amd:
 
     @register_kernel(
         "attention",
-        "dsv41_index_topk",
-        name="gluon_dsv41_index_topk_gfx950",
+        "index_topk",
+        name="gluon_index_topk_gfx950",
         solution="gluon",
         capability=CapabilityRequirement(
             min_arch_version=ArchVersion(9, 5),
@@ -204,7 +204,7 @@ if current_platform().is_amd:
         traits=_GFX950_INDEX_TRAITS,
         priority=Priority.SPECIALIZED,
     )
-    def gluon_dsv41_index_topk_gfx950(*args, **kwargs):
+    def gluon_index_topk_gfx950(*args, **kwargs):
         return run_dsv41_csa2_index_topk(
             *args,
             **kwargs,
@@ -216,8 +216,8 @@ if current_platform().is_amd:
 
     @register_kernel(
         "attention",
-        "dsv41_selected_attention",
-        name="gluon_dsv41_selected_attention_gfx1250",
+        "selected_attention",
+        name="gluon_selected_attention_gfx1250",
         solution="gluon",
         capability=CapabilityRequirement(
             min_arch_version=ArchVersion(12, 5),
@@ -227,13 +227,13 @@ if current_platform().is_amd:
         signatures=_SIGNATURES,
         priority=Priority.SPECIALIZED,
     )
-    def gluon_dsv41_selected_attention_gfx1250(*args, **kwargs):
+    def gluon_selected_attention_gfx1250(*args, **kwargs):
         return _dsv41_selected_gfx1250(*args, **kwargs)
 
     @register_kernel(
         "attention",
-        "dsv41_selected_attention_rope",
-        name="gluon_dsv41_selected_attention_rope_gfx1250",
+        "selected_attention_rope",
+        name="gluon_selected_attention_rope_gfx1250",
         solution="gluon",
         capability=CapabilityRequirement(
             min_arch_version=ArchVersion(12, 5),
@@ -243,7 +243,7 @@ if current_platform().is_amd:
         signatures=_SIGNATURES,
         priority=Priority.SPECIALIZED,
     )
-    def gluon_dsv41_selected_attention_rope_gfx1250(
+    def gluon_selected_attention_rope_gfx1250(
         q,
         swa_cache,
         swa_slots,
@@ -278,8 +278,8 @@ if current_platform().is_amd:
 
     @register_kernel(
         "attention",
-        "dsv41_index_topk",
-        name="gluon_dsv41_index_topk_gfx1250",
+        "index_topk",
+        name="gluon_index_topk_gfx1250",
         solution="gluon",
         capability=CapabilityRequirement(
             min_arch_version=ArchVersion(12, 5),
@@ -290,7 +290,7 @@ if current_platform().is_amd:
         traits=_INDEX_TRAITS,
         priority=Priority.SPECIALIZED,
     )
-    def gluon_dsv41_index_topk_gfx1250(*args, **kwargs):
+    def gluon_index_topk_gfx1250(*args, **kwargs):
         return run_dsv41_csa2_index_topk(
             *args,
             **kwargs,

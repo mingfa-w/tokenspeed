@@ -648,7 +648,7 @@ def _norm(x: torch.Tensor, norm: RMSNorm) -> torch.Tensor:
     if x.device.type == "npu":
         import uni_ops
 
-        return uni_ops.dsv41_reference_norm(x, norm.weight, norm.variance_epsilon, None)
+        return uni_ops.rms_norm_fp32(x, norm.weight, norm.variance_epsilon, None)
     if x.is_cuda:
         from tokenspeed_kernel.ops.layernorm import reference_rmsnorm
 

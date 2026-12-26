@@ -189,8 +189,8 @@ def _load_builtin_generators() -> None:
     )
     from tokenspeed_kernel.benchmark.generators.dsv41 import (
         prepare_dsv41_dense_prefill,
-        prepare_dsv41_index_topk,
-        prepare_dsv41_selected_attention,
+        prepare_index_topk,
+        prepare_selected_attention,
     )
     from tokenspeed_kernel.benchmark.generators.gdn import (
         prepare_gdn_chunk_prefill,
@@ -319,10 +319,10 @@ def _load_builtin_generators() -> None:
         prepare_weightless_rmsnorm_gated_sigmoid,
     )
     _BENCHMARK_GENERATORS.setdefault(
-        ("attention", "dsv41_selected_attention"), prepare_dsv41_selected_attention
+        ("attention", "selected_attention"), prepare_selected_attention
     )
     _BENCHMARK_GENERATORS.setdefault(
-        ("attention", "dsv41_index_topk"), prepare_dsv41_index_topk
+        ("attention", "index_topk"), prepare_index_topk
     )
     _BENCHMARK_GENERATORS.setdefault(
         ("attention", "dsv41_dense_prefill"), prepare_dsv41_dense_prefill

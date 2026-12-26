@@ -196,17 +196,17 @@ def test_block_visibility_capacity_does_not_recompile(width):
 def test_row_selector_live_width_strides_match_dense_without_recompile(rows, dtype):
     if current_platform().is_cdna4:
         from tokenspeed_kernel_amd.ops.gfx950.attention.dsv41.indexer import (
-            gluon_dsv41_index_topk_select_gfx950 as kernel,
+            gluon_index_topk_select_gfx950 as kernel,
         )
         from tokenspeed_kernel_amd.ops.gfx950.attention.dsv41.indexer import (
-            launch_gluon_dsv41_index_topk_select_gfx950 as launch,
+            launch_gluon_index_topk_select_gfx950 as launch,
         )
     elif current_platform().is_cdna5:
         from tokenspeed_kernel_amd.ops.gfx1250.attention.dsv41.topk import (
-            gluon_dsv41_index_topk_select_gfx1250 as kernel,
+            gluon_index_topk_select_gfx1250 as kernel,
         )
         from tokenspeed_kernel_amd.ops.gfx1250.attention.dsv41.topk import (
-            launch_gluon_dsv41_index_topk_select_gfx1250 as launch,
+            launch_gluon_index_topk_select_gfx1250 as launch,
         )
     else:
         pytest.skip("AMD CSA2 row selector")

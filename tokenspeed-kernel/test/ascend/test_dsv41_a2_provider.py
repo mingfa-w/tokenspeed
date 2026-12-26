@@ -64,7 +64,7 @@ def test_host_uses_requested_providers(monkeypatch):
         index = "ascendc_paged_indexer_a2"
     monkeypatch.setenv(
         "UNI_OPS_DISABLE",
-        f"dsv41_cache_gather:{gather},dsv41_index_topk:{index}",
+        f"cache_gather:{gather},index_topk:{index}",
     )
     with pytest.raises(DispatchError, match="disabled"):
         dsv41.cache_gather(bank, slots, "index", None)

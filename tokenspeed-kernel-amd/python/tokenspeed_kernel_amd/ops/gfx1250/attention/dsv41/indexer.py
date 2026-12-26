@@ -257,7 +257,7 @@ def _index_launch_metadata(grid, kernel, args):
         "num_pages",
     ),
 )
-def gluon_dsv41_index_topk_gfx1250(
+def gluon_index_topk_gfx1250(
     q,
     q_scales,
     weights,
@@ -715,7 +715,7 @@ def dsv41_index_logits_gfx1250(
             num_warps=_NUM_WARPS,
         )
         return
-    gluon_dsv41_index_topk_gfx1250[(queries, triton.cdiv(width, score_chunk_size))](
+    gluon_index_topk_gfx1250[(queries, triton.cdiv(width, score_chunk_size))](
         values,
         scale_bytes,
         w,

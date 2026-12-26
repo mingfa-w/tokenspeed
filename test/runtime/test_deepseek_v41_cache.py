@@ -4256,7 +4256,7 @@ def test_index_query_preparation_follows_layer_and_scorer():
     expected = dsv41.index_query_rope_weights(
         q.clone(), weights, query.positions, query.cos_sin_cache, query.weight_scale
     )
-    with kernel_override("attention", "dsv41_index_topk", "triton"):
+    with kernel_override("attention", "index_topk", "triton"):
         actual = backend.prepare_index_query(24, query, weights)
     torch.testing.assert_close(actual, expected, rtol=0, atol=0)
 

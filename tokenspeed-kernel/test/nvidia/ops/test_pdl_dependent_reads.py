@@ -338,7 +338,7 @@ def _case_dsv41_index_key_norm_rope():
     return real, run
 
 
-def _case_dsv41_index_key_norm_rope_scatter():
+def _case_index_key_norm_rope_scatter():
     torch.manual_seed(110)
     tokens = 64
     real = torch.randn(tokens, 128, dtype=torch.bfloat16, device=DEVICE)
@@ -390,7 +390,7 @@ def _case_dsv41_global_rope_scatter():
     return real, run
 
 
-def _case_dsv41_swa_rope_scatter():
+def _case_swa_rope_scatter():
     torch.manual_seed(113)
     tokens = 64
     real = torch.randn(tokens, 512, dtype=torch.bfloat16, device=DEVICE)
@@ -410,7 +410,7 @@ def _case_dsv41_swa_rope_scatter():
     return real, run
 
 
-def _case_dsv41_compressor_pool():
+def _case_compressor_pool():
     torch.manual_seed(114)
     tokens = 32
     real = torch.randn(tokens, 512, dtype=torch.float32, device=DEVICE)
@@ -570,11 +570,11 @@ _CASES = {
     "dsv41_rope_quantize_fp8_grouped": _case_rope_quantize_fp8_grouped,
     "stage_mxfp4_mega_moe_inputs": _case_stage_mxfp4_mega_moe_inputs,
     "dsv41_index_key_norm_rope": _case_dsv41_index_key_norm_rope,
-    "dsv41_index_key_norm_rope_scatter": _case_dsv41_index_key_norm_rope_scatter,
+    "index_key_norm_rope_scatter": _case_index_key_norm_rope_scatter,
     "dsv41_index_query_rope_quant": _case_dsv41_index_query_rope_quant,
     "dsv41_global_rope_scatter": _case_dsv41_global_rope_scatter,
-    "dsv41_swa_rope_scatter": _case_dsv41_swa_rope_scatter,
-    "dsv41_compressor_pool": _case_dsv41_compressor_pool,
+    "swa_rope_scatter": _case_swa_rope_scatter,
+    "compressor_pool": _case_compressor_pool,
     "dsv41_dspark_rows": _case_dsv41_dspark_rows,
     "dsv41_dspark_workspace": _case_dsv41_dspark_workspace,
     "dsv41_rope_pad_query": _case_dsv41_rope_pad_query,

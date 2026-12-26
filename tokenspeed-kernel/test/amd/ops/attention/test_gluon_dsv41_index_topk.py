@@ -63,7 +63,7 @@ from test_attention_dsv41_index_scan import (  # noqa: E402
 def _index_name() -> str:
     kernel = select_kernel(
         "attention",
-        "dsv41_index_topk",
+        "index_topk",
         format_signature(x=dense_tensor_format(torch.bfloat16)),
         traits={
             "native_indexer": False,
@@ -79,9 +79,9 @@ def _index_name() -> str:
 def test_gluon_index_topk_is_selected_on_supported_amd():
     platform = current_platform()
     if platform.is_cdna4:
-        assert _index_name() == "gluon_dsv41_index_topk_gfx950"
+        assert _index_name() == "gluon_index_topk_gfx950"
     elif platform.is_cdna5:
-        assert _index_name() == "gluon_dsv41_index_topk_gfx1250"
+        assert _index_name() == "gluon_index_topk_gfx1250"
     else:
         pytest.skip("AMD gluon DSV4.1 indexer")
 
@@ -144,7 +144,7 @@ def test_index_topk_full_and_reindex_gluon(
 def test_index_topk_gluon_full_above_32k(device, require, monkeypatch):
     from tokenspeed_kernel.ops.attention.dsv41 import triton as implementation
 
-    require("attention", "dsv41_index_topk", "gluon", torch.bfloat16, "x")
+    require("attention", "index_topk", "gluon", torch.bfloat16, "x")
     pages = 513
     rows = pages * 64
     q = torch.ones((1, 1, 128), dtype=torch.bfloat16, device=device)
@@ -192,7 +192,7 @@ def test_index_topk_gluon_full_above_32k(device, require, monkeypatch):
 def test_index_topk_gluon_tiles_share_one_buffer_and_resolve_slots(
     device, require, monkeypatch, candidate_topk
 ):
-    require("attention", "dsv41_index_topk", "gluon", torch.bfloat16, "x")
+    require("attention", "index_topk", "gluon", torch.bfloat16, "x")
     if not current_platform().is_cdna4:
         pytest.skip("gfx1250 keeps 32MiB tiles, 256-query chunks and caller slots")
     g = torch.Generator(device=device).manual_seed(11)
@@ -449,7 +449,7 @@ def test_gfx950_index_logits_match_reference(device, reindex, score_chunk):
 @pytest.mark.parametrize("solution", ["triton", "gluon"])
 @pytest.mark.parametrize("missing_page", [-1, 3])
 def test_index_topk_missing_latest_page(device, require, solution, missing_page):
-    require("attention", "dsv41_index_topk", solution, torch.bfloat16, "x")
+    require("attention", "index_topk", solution, torch.bfloat16, "x")
     q = torch.ones((3, 32, 128), dtype=torch.bfloat16, device=device)
     weights = -torch.ones((3, 32), dtype=torch.bfloat16, device=device)
     cache = torch.zeros((3, 64, 68), dtype=torch.uint8, device=device)
@@ -487,7 +487,7 @@ def test_index_topk_missing_latest_page(device, require, solution, missing_page)
 def test_index_topk_latest_block_outside_table(
     device, require, solution, length, expected_block
 ):
-    require("attention", "dsv41_index_topk", solution, torch.bfloat16, "x")
+    require("attention", "index_topk", solution, torch.bfloat16, "x")
     q = torch.ones((1, 32, 128), dtype=torch.bfloat16, device=device)
     weights = -torch.ones((1, 32), dtype=torch.bfloat16, device=device)
     cache = torch.zeros((3, 64, 68), dtype=torch.uint8, device=device)
@@ -522,7 +522,7 @@ def test_index_topk_latest_block_outside_table(
 def test_index_topk_preserves_arena_page_stride(
     device, require, monkeypatch, reindex, byte_stride, page_gap
 ):
-    require("attention", "dsv41_index_topk", "gluon", torch.bfloat16, "x")
+    require("attention", "index_topk", "gluon", torch.bfloat16, "x")
     q = torch.ones((1, 32, 128), dtype=torch.bfloat16, device=device)
     weights = torch.ones((1, 32), dtype=torch.bfloat16, device=device)
     page_bytes = 2 * 64 * 68 * byte_stride

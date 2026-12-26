@@ -2895,13 +2895,13 @@ def test_prepare_index_topk_follows_the_selected_scorer(monkeypatch):
     from tokenspeed_kernel.selection import NoKernelFoundError
 
     calls = []
-    scorer = {"name": "deep_gemm_dsv41_index_topk"}
+    scorer = {"name": "deep_gemm_index_topk"}
 
     def select(
         family, mode, signature, *, features, platform, traits, solution, override
     ):
         calls.append((mode, solution, traits))
-        if mode == "dsv41_index_topk":
+        if mode == "index_topk":
             return SimpleNamespace(name=scorer["name"])
         if solution != "deep_gemm":
             raise NoKernelFoundError("no preparer")
@@ -2915,16 +2915,16 @@ def test_prepare_index_topk_follows_the_selected_scorer(monkeypatch):
     args = (cache, table, lengths, None, 4, 0, 32, torch.bfloat16, 3, metadata)
     assert dsv41.prepare_index_topk(*args)
     (scorer_mode, scorer_solution, traits), prepare, prepared = calls
-    assert (scorer_mode, scorer_solution) == ("dsv41_index_topk", None)
-    assert prepare == ("dsv41_index_topk_prepare", "deep_gemm", traits)
+    assert (scorer_mode, scorer_solution) == ("index_topk", None)
+    assert prepare == ("index_topk_prepare", "deep_gemm", traits)
     assert traits["index_heads"] == 32 and traits["index_k_format"] == "mxfp4"
     assert prepared == (cache, table, lengths, None, 4, 0, 32, 3, metadata)
     calls.clear()
-    scorer["name"] = "triton_dsv41_index_topk"
+    scorer["name"] = "triton_index_topk"
     assert not dsv41.prepare_index_topk(*args)
     assert [call[:2] for call in calls] == [
-        ("dsv41_index_topk", None),
-        ("dsv41_index_topk_prepare", "triton"),
+        ("index_topk", None),
+        ("index_topk_prepare", "triton"),
     ]
     with pytest.raises(TypeError, match="new_index_metadata"):
         dsv41.prepare_index_topk(*args[:-1], object())

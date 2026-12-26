@@ -11,18 +11,18 @@
   },
   "cases": [
     {
-      "id": "dsv41_flash.attention.dsv41_selected_attention/verify-swa-b32-t6-bfloat16",
+      "id": "dsv41_flash.attention.selected_attention/verify-swa-b32-t6-bfloat16",
       "comparison_epoch": 1,
       "definition": {
         "family": "attention",
-        "mode": "dsv41_selected_attention",
+        "mode": "selected_attention",
         "parameters": {
           "batch": 32,
           "q_len_per_req": 6,
           "context_length": 8192,
           "compress_ratio": 0
         },
-        "registration": "gluon_dsv41_selected_attention_gfx950",
+        "registration": "gluon_selected_attention_gfx950",
         "cold_cache": true,
         "seed": 5001
       },
@@ -32,18 +32,18 @@
       }
     },
     {
-      "id": "dsv41_flash.attention.dsv41_selected_attention/verify-csa-b32-t6-bfloat16",
+      "id": "dsv41_flash.attention.selected_attention/verify-csa-b32-t6-bfloat16",
       "comparison_epoch": 1,
       "definition": {
         "family": "attention",
-        "mode": "dsv41_selected_attention",
+        "mode": "selected_attention",
         "parameters": {
           "batch": 32,
           "q_len_per_req": 6,
           "context_length": [8192, 65536],
           "compress_ratio": [1, 2]
         },
-        "registration": "gluon_dsv41_selected_attention_gfx950",
+        "registration": "gluon_selected_attention_gfx950",
         "cold_cache": true,
         "seed": 5002
       },
@@ -53,18 +53,18 @@
       }
     },
     {
-      "id": "dsv41_flash.attention.dsv41_selected_attention/verify-csa-b1-t6-bfloat16",
+      "id": "dsv41_flash.attention.selected_attention/verify-csa-b1-t6-bfloat16",
       "comparison_epoch": 1,
       "definition": {
         "family": "attention",
-        "mode": "dsv41_selected_attention",
+        "mode": "selected_attention",
         "parameters": {
           "batch": 1,
           "q_len_per_req": 6,
           "context_length": 8192,
           "compress_ratio": 1
         },
-        "registration": "gluon_dsv41_selected_attention_gfx950",
+        "registration": "gluon_selected_attention_gfx950",
         "cold_cache": true,
         "seed": 5003
       },
@@ -74,11 +74,11 @@
       }
     },
     {
-      "id": "dsv41_flash.attention.dsv41_selected_attention/verify-padded-h64-b32-t6-bfloat16",
+      "id": "dsv41_flash.attention.selected_attention/verify-padded-h64-b32-t6-bfloat16",
       "comparison_epoch": 1,
       "definition": {
         "family": "attention",
-        "mode": "dsv41_selected_attention",
+        "mode": "selected_attention",
         "parameters": {
           "local_heads": 64,
           "batch": 32,
@@ -86,7 +86,7 @@
           "context_length": 8192,
           "compress_ratio": [0, 1, 2]
         },
-        "registration": "gluon_dsv41_selected_attention_gfx950",
+        "registration": "gluon_selected_attention_gfx950",
         "cold_cache": true,
         "seed": 5004
       },
@@ -159,12 +159,12 @@
       }
     },
     {
-      "id": "dsv41_flash.attention.dsv41_index_topk/verify-full-csa2-b32-t6-bfloat16",
+      "id": "dsv41_flash.attention.index_topk/verify-full-csa2-b32-t6-bfloat16",
       "comparison_epoch": 1,
       "measurement_blocks": 20,
       "definition": {
         "family": "attention",
-        "mode": "dsv41_index_topk",
+        "mode": "index_topk",
         "parameters": {
           "batch": 32,
           "q_len_per_req": 6,
@@ -174,7 +174,7 @@
           "table_pages": [1024, 8192],
           "query_chunk_size": 256
         },
-        "registration": "gluon_dsv41_index_topk_gfx950",
+        "registration": "gluon_index_topk_gfx950",
         "cold_cache": true,
         "seed": 5201
       },
@@ -184,12 +184,12 @@
       }
     },
     {
-      "id": "dsv41_flash.attention.dsv41_index_topk/verify-full-candidates-csa1-b32-t6-bfloat16",
+      "id": "dsv41_flash.attention.index_topk/verify-full-candidates-csa1-b32-t6-bfloat16",
       "comparison_epoch": 1,
       "measurement_blocks": 20,
       "definition": {
         "family": "attention",
-        "mode": "dsv41_index_topk",
+        "mode": "index_topk",
         "parameters": {
           "batch": 32,
           "q_len_per_req": 6,
@@ -199,7 +199,7 @@
           "table_pages": 16384,
           "query_chunk_size": 256
         },
-        "registration": "gluon_dsv41_index_topk_gfx950",
+        "registration": "gluon_index_topk_gfx950",
         "cold_cache": true,
         "seed": 5202
       },
@@ -209,11 +209,11 @@
       }
     },
     {
-      "id": "dsv41_flash.attention.dsv41_index_topk/verify-reindex-csa1-b32-t6-bfloat16",
+      "id": "dsv41_flash.attention.index_topk/verify-reindex-csa1-b32-t6-bfloat16",
       "comparison_epoch": 1,
       "definition": {
         "family": "attention",
-        "mode": "dsv41_index_topk",
+        "mode": "index_topk",
         "parameters": {
           "batch": 32,
           "q_len_per_req": 6,
@@ -223,7 +223,7 @@
           "table_pages": 16384,
           "query_chunk_size": 256
         },
-        "registration": "gluon_dsv41_index_topk_gfx950",
+        "registration": "gluon_index_topk_gfx950",
         "cold_cache": true,
         "seed": 5203
       },
@@ -233,12 +233,12 @@
       }
     },
     {
-      "id": "dsv41_flash.attention.dsv41_index_topk/verify-full-csa2-b32-t6-c32768-bfloat16",
+      "id": "dsv41_flash.attention.index_topk/verify-full-csa2-b32-t6-c32768-bfloat16",
       "comparison_epoch": 1,
       "measurement_blocks": 20,
       "definition": {
         "family": "attention",
-        "mode": "dsv41_index_topk",
+        "mode": "index_topk",
         "parameters": {
           "batch": 32,
           "q_len_per_req": 6,
@@ -248,7 +248,7 @@
           "table_pages": 8192,
           "query_chunk_size": 256
         },
-        "registration": "gluon_dsv41_index_topk_gfx950",
+        "registration": "gluon_index_topk_gfx950",
         "cold_cache": true,
         "seed": 5207
       },
@@ -258,12 +258,12 @@
       }
     },
     {
-      "id": "dsv41_flash.attention.dsv41_index_topk/verify-full-csa2-b1-t6-c1048576-bfloat16",
+      "id": "dsv41_flash.attention.index_topk/verify-full-csa2-b1-t6-c1048576-bfloat16",
       "comparison_epoch": 1,
       "measurement_blocks": 20,
       "definition": {
         "family": "attention",
-        "mode": "dsv41_index_topk",
+        "mode": "index_topk",
         "parameters": {
           "batch": 1,
           "q_len_per_req": 6,
@@ -273,7 +273,7 @@
           "table_pages": 8192,
           "query_chunk_size": 256
         },
-        "registration": "gluon_dsv41_index_topk_gfx950",
+        "registration": "gluon_index_topk_gfx950",
         "cold_cache": true,
         "seed": 5208
       },
@@ -283,12 +283,12 @@
       }
     },
     {
-      "id": "dsv41_flash.attention.dsv41_index_topk/verify-full-candidates-csa1-b32-t6-c32768-bfloat16",
+      "id": "dsv41_flash.attention.index_topk/verify-full-candidates-csa1-b32-t6-c32768-bfloat16",
       "comparison_epoch": 1,
       "measurement_blocks": 20,
       "definition": {
         "family": "attention",
-        "mode": "dsv41_index_topk",
+        "mode": "index_topk",
         "parameters": {
           "batch": 32,
           "q_len_per_req": 6,
@@ -298,7 +298,7 @@
           "table_pages": 16384,
           "query_chunk_size": 256
         },
-        "registration": "gluon_dsv41_index_topk_gfx950",
+        "registration": "gluon_index_topk_gfx950",
         "cold_cache": true,
         "seed": 5209
       },
@@ -308,12 +308,12 @@
       }
     },
     {
-      "id": "dsv41_flash.attention.dsv41_index_topk/verify-full-candidates-csa1-b1-t6-c1048576-bfloat16",
+      "id": "dsv41_flash.attention.index_topk/verify-full-candidates-csa1-b1-t6-c1048576-bfloat16",
       "comparison_epoch": 1,
       "measurement_blocks": 20,
       "definition": {
         "family": "attention",
-        "mode": "dsv41_index_topk",
+        "mode": "index_topk",
         "parameters": {
           "batch": 1,
           "q_len_per_req": 6,
@@ -323,7 +323,7 @@
           "table_pages": 16384,
           "query_chunk_size": 256
         },
-        "registration": "gluon_dsv41_index_topk_gfx950",
+        "registration": "gluon_index_topk_gfx950",
         "cold_cache": true,
         "seed": 5210
       },
@@ -333,12 +333,12 @@
       }
     },
     {
-      "id": "dsv41_flash.attention.dsv41_index_topk/cold-full-csa2-t8192-bfloat16",
+      "id": "dsv41_flash.attention.index_topk/cold-full-csa2-t8192-bfloat16",
       "comparison_epoch": 2,
       "measurement_blocks": 10,
       "definition": {
         "family": "attention",
-        "mode": "dsv41_index_topk",
+        "mode": "index_topk",
         "parameters": {
           "batch": 1,
           "q_len_per_req": 8192,
@@ -349,7 +349,7 @@
           "query_chunk_size": 1024,
           "shared_table": true
         },
-        "registration": "gluon_dsv41_index_topk_gfx950",
+        "registration": "gluon_index_topk_gfx950",
         "cold_cache": true,
         "seed": 5204
       },
@@ -359,12 +359,12 @@
       }
     },
     {
-      "id": "dsv41_flash.attention.dsv41_index_topk/cold-full-candidates-csa1-t8192-bfloat16",
+      "id": "dsv41_flash.attention.index_topk/cold-full-candidates-csa1-t8192-bfloat16",
       "comparison_epoch": 2,
       "measurement_blocks": 10,
       "definition": {
         "family": "attention",
-        "mode": "dsv41_index_topk",
+        "mode": "index_topk",
         "parameters": {
           "batch": 1,
           "q_len_per_req": 8192,
@@ -375,7 +375,7 @@
           "query_chunk_size": 1024,
           "shared_table": true
         },
-        "registration": "gluon_dsv41_index_topk_gfx950",
+        "registration": "gluon_index_topk_gfx950",
         "cold_cache": true,
         "seed": 5205
       },
@@ -385,12 +385,12 @@
       }
     },
     {
-      "id": "dsv41_flash.attention.dsv41_index_topk/extend-reindex-csa1-p8192-t8192-bfloat16",
+      "id": "dsv41_flash.attention.index_topk/extend-reindex-csa1-p8192-t8192-bfloat16",
       "comparison_epoch": 2,
       "measurement_blocks": 10,
       "definition": {
         "family": "attention",
-        "mode": "dsv41_index_topk",
+        "mode": "index_topk",
         "parameters": {
           "batch": 1,
           "q_len_per_req": 8192,
@@ -401,7 +401,7 @@
           "query_chunk_size": 1024,
           "shared_table": true
         },
-        "registration": "gluon_dsv41_index_topk_gfx950",
+        "registration": "gluon_index_topk_gfx950",
         "cold_cache": true,
         "seed": 5206
       },
@@ -411,12 +411,12 @@
       }
     },
     {
-      "id": "dsv41_flash.attention.dsv41_index_topk/extend-full-csa2-p57344-t8192-bfloat16",
+      "id": "dsv41_flash.attention.index_topk/extend-full-csa2-p57344-t8192-bfloat16",
       "comparison_epoch": 2,
       "measurement_blocks": 10,
       "definition": {
         "family": "attention",
-        "mode": "dsv41_index_topk",
+        "mode": "index_topk",
         "parameters": {
           "batch": 1,
           "q_len_per_req": 8192,
@@ -427,7 +427,7 @@
           "query_chunk_size": 1024,
           "shared_table": true
         },
-        "registration": "gluon_dsv41_index_topk_gfx950",
+        "registration": "gluon_index_topk_gfx950",
         "cold_cache": true,
         "seed": 5211
       },
@@ -437,12 +437,12 @@
       }
     },
     {
-      "id": "dsv41_flash.attention.dsv41_index_topk/extend-full-candidates-csa1-c65536-t128-bfloat16",
+      "id": "dsv41_flash.attention.index_topk/extend-full-candidates-csa1-c65536-t128-bfloat16",
       "comparison_epoch": 2,
       "measurement_blocks": 20,
       "definition": {
         "family": "attention",
-        "mode": "dsv41_index_topk",
+        "mode": "index_topk",
         "parameters": {
           "batch": 1,
           "q_len_per_req": 128,
@@ -453,7 +453,7 @@
           "query_chunk_size": 1024,
           "shared_table": true
         },
-        "registration": "gluon_dsv41_index_topk_gfx950",
+        "registration": "gluon_index_topk_gfx950",
         "cold_cache": true,
         "seed": 5212
       },
@@ -463,12 +463,12 @@
       }
     },
     {
-      "id": "dsv41_flash.attention.dsv41_index_topk/extend-full-candidates-csa1-c65536-t1-bfloat16",
+      "id": "dsv41_flash.attention.index_topk/extend-full-candidates-csa1-c65536-t1-bfloat16",
       "comparison_epoch": 2,
       "measurement_blocks": 20,
       "definition": {
         "family": "attention",
-        "mode": "dsv41_index_topk",
+        "mode": "index_topk",
         "parameters": {
           "batch": 1,
           "q_len_per_req": 1,
@@ -479,7 +479,7 @@
           "query_chunk_size": 1024,
           "shared_table": true
         },
-        "registration": "gluon_dsv41_index_topk_gfx950",
+        "registration": "gluon_index_topk_gfx950",
         "cold_cache": true,
         "seed": 5213
       },

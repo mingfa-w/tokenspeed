@@ -495,8 +495,8 @@ def _gather(cache, slots, cache_format, out):
 
 @register_kernel(
     "attention",
-    "dsv41_cache_pack",
-    name="triton_dsv41_cache_pack",
+    "cache_pack",
+    name="triton_cache_pack",
     solution="triton",
     capability=_CACHE_CAPABILITY,
     signatures=_FLOAT_SIGNATURES,
@@ -511,8 +511,8 @@ def cache_pack(rows, cache_format, out):
 
 @register_kernel(
     "attention",
-    "dsv41_cache_unpack",
-    name="triton_dsv41_cache_unpack",
+    "cache_unpack",
+    name="triton_cache_unpack",
     solution="triton",
     capability=_CACHE_CAPABILITY,
     signatures=_BYTE_SIGNATURES,
@@ -530,8 +530,8 @@ def cache_unpack(packed, cache_format, out):
 
 @register_kernel(
     "attention",
-    "dsv41_cache_scatter",
-    name="triton_dsv41_cache_scatter",
+    "cache_scatter",
+    name="triton_cache_scatter",
     solution="triton",
     capability=_CACHE_CAPABILITY,
     signatures=_FLOAT_SIGNATURES,
@@ -544,8 +544,8 @@ def cache_scatter(rows, cache, slots, cache_format):
 
 @register_kernel(
     "attention",
-    "dsv41_cache_gather",
-    name="triton_dsv41_cache_gather",
+    "cache_gather",
+    name="triton_cache_gather",
     solution="triton",
     capability=_CACHE_CAPABILITY,
     signatures=_BYTE_SIGNATURES,
@@ -654,8 +654,8 @@ def index_q_quantize(q, cache_format, out):
 
 @register_kernel(
     "attention",
-    "dsv41_selected_attention",
-    name="triton_dsv41_selected_attention",
+    "selected_attention",
+    name="triton_selected_attention",
     solution="triton",
     capability=_CAPABILITY,
     signatures=_QUERY_SIGNATURES,
@@ -1284,8 +1284,8 @@ def _index_topk_outputs(
 
 @register_kernel(
     "attention",
-    "dsv41_index_topk",
-    name="triton_dsv41_index_topk",
+    "index_topk",
+    name="triton_index_topk",
     solution="triton",
     capability=_CAPABILITY,
     signatures=_QUERY_SIGNATURES,
@@ -1475,8 +1475,8 @@ def _compressor_pool(
 
 @register_kernel(
     "attention",
-    "dsv41_compressor_pool",
-    name="triton_dsv41_compressor_pool",
+    "compressor_pool",
+    name="triton_compressor_pool",
     solution="triton",
     capability=_CACHE_CAPABILITY,
     signatures=frozenset({format_signature(x=dense_tensor_format(torch.float32))}),
@@ -1736,15 +1736,15 @@ def _swa_rope_insert_row(
 
 @register_kernel(
     "attention",
-    "dsv41_swa_rope_scatter",
-    name="triton_dsv41_swa_rope_scatter",
+    "swa_rope_scatter",
+    name="triton_swa_rope_scatter",
     solution="triton",
     capability=_CAPABILITY,
     signatures=frozenset({format_signature(x=dense_tensor_format(torch.bfloat16))}),
     traits={},
     priority=Priority.PORTABLE,
 )
-def triton_dsv41_swa_rope_scatter(
+def triton_swa_rope_scatter(
     values,
     positions,
     cos_sin_cache,
@@ -1897,7 +1897,7 @@ def _rope_inplace_kernel(
         tl.extra.cuda.gdc_launch_dependents()
 
 
-@_register_rope("dsv41_rope_inplace")
+@_register_rope("rope_inplace")
 def rope_inplace(values, positions, cache):
     return _launch_rope_inplace(values, positions, cache, None, 1.0)
 
@@ -4902,8 +4902,8 @@ def _decode_window_kernel(
 
 @register_kernel(
     "attention",
-    "dsv41_decode_window",
-    name="triton_dsv41_decode_window",
+    "prepare_decode_window",
+    name="triton_prepare_decode_window",
     solution="triton",
     signatures=_INTEGER_SIGNATURES,
     capability=_CAPABILITY,
@@ -4991,8 +4991,8 @@ def _global_slots_kernel(
 
 @register_kernel(
     "attention",
-    "dsv41_global_slots",
-    name="triton_dsv41_global_slots",
+    "resolve_visible_slots",
+    name="triton_resolve_visible_slots",
     solution="triton",
     signatures=_INTEGER_SIGNATURES,
     capability=_CAPABILITY,
@@ -5260,8 +5260,8 @@ def _compressor_metadata(
 
 @register_kernel(
     "attention",
-    "dsv41_compressor_metadata",
-    name="triton_dsv41_compressor_metadata",
+    "compressor_metadata",
+    name="triton_compressor_metadata",
     solution="triton",
     signatures=_INTEGER_SIGNATURES,
     capability=_CAPABILITY,
@@ -5770,8 +5770,8 @@ def _compact_slots_kernel(
 
 @register_kernel(
     "attention",
-    "dsv41_index_select_all",
-    name="triton_dsv41_index_select_all",
+    "select_all_kv_indices",
+    name="triton_select_all_kv_indices",
     solution="triton",
     signatures=_INTEGER_SIGNATURES,
     capability=_CAPABILITY,

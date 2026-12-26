@@ -84,8 +84,8 @@ def test_prefill_swa_indices_cold_chunk_masks_missing_history() -> None:
     ("mode", "prepare", "parameters", "expected_traits"),
     [
         (
-            "dsv41_index_topk",
-            dsv41_generator.prepare_dsv41_index_topk,
+            "index_topk",
+            dsv41_generator.prepare_index_topk,
             {
                 "batch": 1,
                 "q_len_per_req": 6,
@@ -147,11 +147,11 @@ def test_dsv41_generator_selection_traits_match_operation_api(
         ({"selection": "unknown"}, "Implemented DSV4.1 selection"),
     ],
 )
-def test_dsv41_index_topk_rejects_inconsistent_cases(
+def test_index_topk_rejects_inconsistent_cases(
     parameters: dict[str, object], message: str
 ) -> None:
     request = _request(
-        "dsv41_index_topk",
+        "index_topk",
         {
             "batch": 1,
             "q_len_per_req": 6,
@@ -165,7 +165,7 @@ def test_dsv41_index_topk_rejects_inconsistent_cases(
     )
 
     with pytest.raises(BenchmarkCaseError, match=message):
-        dsv41_generator.prepare_dsv41_index_topk(request, None)
+        dsv41_generator.prepare_index_topk(request, None)
 
 
 def test_dsv41_generator_rejects_unimplemented_model_profile() -> None:

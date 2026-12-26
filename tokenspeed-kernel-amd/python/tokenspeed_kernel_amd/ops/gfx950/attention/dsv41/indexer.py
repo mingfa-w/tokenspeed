@@ -33,7 +33,7 @@ from tokenspeed_kernel_amd._triton import gl, gluon, tl, triton
 __all__ = [
     "dsv41_index_logits_gfx950",
     "launch_gluon_dsv41_index_block_select_gfx950",
-    "launch_gluon_dsv41_index_topk_select_gfx950",
+    "launch_gluon_index_topk_select_gfx950",
 ]
 
 _HEAD_DIM = 128
@@ -182,7 +182,7 @@ def _index_launch_metadata(grid, kernel, args):
         "num_pages",
     ),
 )
-def gluon_dsv41_index_topk_gfx950(
+def gluon_index_topk_gfx950(
     q,
     q_scales,
     weights,
@@ -968,7 +968,7 @@ def dsv41_index_logits_gfx950(
     # the grid and let each CTA stride over chunks.
     splits = min(triton.cdiv(width, score_chunk_size), max(16, 16384 // queries))
     grid = (queries, splits)
-    gluon_dsv41_index_topk_gfx950[grid](
+    gluon_index_topk_gfx950[grid](
         values,
         scales.view(torch.uint8).reshape(queries, _MFMA_HEADS, scale_dim),
         w,
@@ -1181,7 +1181,7 @@ def _select_lds_digit(
         "row_chunks",
     ),
 )
-def gluon_dsv41_index_topk_select_gfx950(
+def gluon_index_topk_select_gfx950(
     logits,  # [Q, width] fp32, -inf = unscored
     candidates,  # [Q, blocks] int32/int64 block ids, or logits when unused
     row_limits,  # [Q] live widths, or logits when unused
@@ -1545,7 +1545,7 @@ def gluon_dsv41_index_topk_select_gfx950(
     gl.store(row_lens + pid, count)
 
 
-def launch_gluon_dsv41_index_topk_select_gfx950(
+def launch_gluon_index_topk_select_gfx950(
     logits, candidates, live_widths, topk, row_out, row_lens, take=None
 ):
     """Select CSA2 rows from scored logits, position-sorted.
@@ -1677,7 +1677,7 @@ def _launch_select(
     chunk_width,
 ):
     queries, width = logits.shape
-    gluon_dsv41_index_topk_select_gfx950[(queries * chunks,)](
+    gluon_index_topk_select_gfx950[(queries * chunks,)](
         logits,
         logits if candidates is None else candidates,
         logits if live_widths is None else live_widths,
@@ -1830,7 +1830,7 @@ def launch_gluon_dsv41_index_block_select_gfx950(
         NUM_WARPS=4,
         num_warps=4,
     )
-    launch_gluon_dsv41_index_topk_select_gfx950(
+    launch_gluon_index_topk_select_gfx950(
         block_max,
         None,
         block_count,

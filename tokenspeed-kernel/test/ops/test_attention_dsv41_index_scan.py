@@ -235,7 +235,7 @@ def tp_group():
 def run_index_scan_graph_oracle(
     device, shards, dtype, tp_group, require, solution, rtol, atol
 ):
-    require("attention", "dsv41_index_topk", solution, torch.bfloat16, "x")
+    require("attention", "index_topk", solution, torch.bfloat16, "x")
     if shards == 4 and (
         os.environ.get("TOKENSPEED_TEST_TP4") != "1"
         or os.environ.get("WORLD_SIZE") != "4"
@@ -373,7 +373,7 @@ def test_index_scan_graph_oracle(device, shards, dtype, tp_group, require):
 def run_index_topk_full_and_reindex(
     device, solution, heads, candidate_topk, topk, require, match_triton=True
 ):
-    require("attention", "dsv41_index_topk", solution, torch.bfloat16, "x")
+    require("attention", "index_topk", solution, torch.bfloat16, "x")
     torch.manual_seed(17)
     visible = (200, 64, 0)
     tokens, pages = len(visible), 4

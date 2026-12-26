@@ -572,7 +572,7 @@ def test_window_attention_kernel_matches_reference():
     )
     selected = select_kernel(
         "attention",
-        "dsv41_selected_attention",
+        "selected_attention",
         format_signature(x=dense_tensor_format(torch.bfloat16)),
         features=None,
         platform=None,
@@ -591,19 +591,19 @@ def test_window_attention_kernel_matches_reference():
         return spec is not None and spec.capability.satisfied_by(platform)
 
     if is_flash_mla_v41_available() and _registered_here(
-        "flashmla_dsv41_selected_attention"
+        "flashmla_selected_attention"
     ):
-        expected = "flashmla_dsv41_selected_attention"
+        expected = "flashmla_selected_attention"
     else:
         specialized = [
             name
             for name in (
-                "gluon_dsv41_selected_attention_gfx950",
-                "gluon_dsv41_selected_attention_gfx1250",
+                "gluon_selected_attention_gfx950",
+                "gluon_selected_attention_gfx1250",
             )
             if _registered_here(name)
         ]
-        expected = specialized[0] if specialized else "triton_dsv41_selected_attention"
+        expected = specialized[0] if specialized else "triton_selected_attention"
     assert selected.name == expected
 
 

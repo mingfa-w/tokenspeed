@@ -43,7 +43,7 @@ import torch.nn.functional as F
 from tokenspeed_kernel_amd._triton import gl, gluon, tl, triton
 from tokenspeed_kernel_amd.ops.gfx950.attention.dsv41 import dense_prefill_sparse
 
-__all__ = ["launch_gluon_dsv41_selected_attention_gfx950"]
+__all__ = ["launch_gluon_selected_attention_gfx950"]
 
 _SWA_ROW_BYTES = 528
 _GLOBAL_ROW_BYTES = 288
@@ -292,7 +292,7 @@ def _selected_attention_reduce_metadata(grid, kernel, args):
 
 
 @gluon.jit(launch_metadata=_selected_attention_metadata)
-def gluon_dsv41_selected_attention_gfx950(
+def gluon_selected_attention_gfx950(
     q,
     swa_cache,
     swa_slots,
@@ -760,7 +760,7 @@ def _split_state(part_stats, part_count, rows, heads, num_heads, mask, active):
 
 
 @gluon.jit(launch_metadata=_selected_attention_reduce_metadata)
-def gluon_dsv41_selected_attention_reduce_gfx950(
+def gluon_selected_attention_reduce_gfx950(
     part_stats,
     part_acc,
     part_row_sum,
@@ -923,7 +923,7 @@ def _integers(x, shape, name):
         raise ValueError(f"{name} must be int32/int64 with shape {shape}")
 
 
-def launch_gluon_dsv41_selected_attention_gfx950(
+def launch_gluon_selected_attention_gfx950(
     q,
     swa_cache,
     swa_slots,
@@ -1107,7 +1107,7 @@ def launch_gluon_dsv41_selected_attention_gfx950(
     else:
         part_stats = part_acc = part_row_sum = sink
         part_count = part_active = swa_lens_i
-    gluon_dsv41_selected_attention_gfx950[(tokens, splits, head_blocks)](
+    gluon_selected_attention_gfx950[(tokens, splits, head_blocks)](
         q,
         swa_cache,
         swa_slots_i,
@@ -1149,7 +1149,7 @@ def launch_gluon_dsv41_selected_attention_gfx950(
         num_stages=1,
     )
     if splits > 1:
-        gluon_dsv41_selected_attention_reduce_gfx950[
+        gluon_selected_attention_reduce_gfx950[
             (tokens, triton.cdiv(q.shape[1], _BLOCK_H), _HEAD_DIM // _REDUCE_DIM_BLOCK)
         ](
             part_stats,

@@ -47,8 +47,8 @@ def _selected_name(op: str, traits: dict) -> str:
 @pytest.mark.parametrize(
     ("op", "traits"),
     [
-        ("dsv41_selected_attention", {"flashmla_eligible": False}),
-        ("dsv41_selected_attention_rope", {}),
+        ("selected_attention", {"flashmla_eligible": False}),
+        ("selected_attention_rope", {}),
     ],
 )
 def test_fused_gluon_is_selected_on_supported_amd(op, traits):
@@ -171,7 +171,7 @@ def test_compact_workspace_with_absent_rows_matches_gather_softmax(heads):
     rows[0] = -1
     indices = rows[:, None, :].expand(-1, verify, -1).reshape(tokens, width)
     sink = torch.linspace(-2, 2, heads, dtype=torch.float32, device=device)
-    out = selected.launch_gluon_dsv41_selected_attention_gfx950(
+    out = selected.launch_gluon_selected_attention_gfx950(
         q,
         None,
         None,
@@ -362,18 +362,18 @@ def test_fused_selected_attention_no_recompile_across_rows(with_rope):
     if platform.is_cdna4:
         from tokenspeed_kernel_amd.ops.gfx950.attention.dsv41 import selected
 
-        launch = selected.launch_gluon_dsv41_selected_attention_gfx950
+        launch = selected.launch_gluon_selected_attention_gfx950
         kernels = (
-            selected.gluon_dsv41_selected_attention_gfx950,
-            selected.gluon_dsv41_selected_attention_reduce_gfx950,
+            selected.gluon_selected_attention_gfx950,
+            selected.gluon_selected_attention_reduce_gfx950,
         )
     elif platform.is_cdna5:
         from tokenspeed_kernel_amd.ops.gfx1250.attention.dsv41 import selected
 
-        launch = selected.launch_gluon_dsv41_selected_attention_gfx1250
+        launch = selected.launch_gluon_selected_attention_gfx1250
         kernels = (
-            selected.gluon_dsv41_selected_attention_gfx1250,
-            selected.gluon_dsv41_selected_attention_reduce_gfx1250,
+            selected.gluon_selected_attention_gfx1250,
+            selected.gluon_selected_attention_reduce_gfx1250,
         )
     else:
         pytest.skip("AMD fused selected attention")

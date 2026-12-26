@@ -418,7 +418,7 @@ def test_dsa_local_topk_to_global_slots_table_width():
     run(1)
 
 
-def test_dsv41_index_topk_table_width():
+def test_index_topk_table_width():
     from test_attention_dsv41_index_scan import _inputs
     from tokenspeed_kernel.ops.attention import dsv41
     from tokenspeed_kernel.ops.attention.dsv41 import triton as implementation
@@ -622,7 +622,7 @@ def test_dsv41_page_table_geometry():
                 torch.testing.assert_close(got, want, rtol=0, atol=0)
 
 
-def test_dsv41_cache_pack_row_count():
+def test_cache_pack_row_count():
     from tokenspeed_kernel.ops.attention.dsv41 import triton as dsv41
 
     # Packing index queries gives each row its own slot, so the slot bound is

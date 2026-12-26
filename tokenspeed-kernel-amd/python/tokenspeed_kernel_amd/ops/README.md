@@ -9,7 +9,7 @@ so the kernel should carry the `tokenspeed-kernel` registration name verbatim
 (for example, `gluon_mm_mxfp8_gfx950`), and the Python launcher calling the
 kernel should be named `launch_<name>` (for example, `launch_gluon_mm_mxfp8_gfx950`).
 Companion kernels launched only by that op insert a role before the arch suffix
-(such as `gluon_dsv41_selected_attention_reduce_gfx950`,
+(such as `gluon_selected_attention_reduce_gfx950`,
 `gluon_mha_prefill_sliding_gfx950`).
 Kernels shared by several registered ops keep descriptive names. A `repr=` on
 the jit decorator replaces the compiled symbol that profilers report, so its
@@ -2330,10 +2330,10 @@ scorer writes one row of FP32 logits per query, one per candidate column, and
 a selector turns each row into that query's sorted list of logical KV row ids.
 gfx950 runs both steps in Gluon (`gluon_dsv41_index_qtile_gfx950` when all
 queries of a tile share one page-table row, otherwise
-`gluon_dsv41_index_topk_gfx950`, then `gluon_dsv41_index_topk_select_gfx950`),
+`gluon_index_topk_gfx950`, then `gluon_index_topk_select_gfx950`),
 and gfx1250 does the same (`gluon_dsv41_index_qtile_gfx1250` for Full
-scoring, `gluon_dsv41_index_topk_gfx1250` for candidate rows, then
-`gluon_dsv41_index_topk_select_gfx1250`). gfx950 selects candidate blocks with
+scoring, `gluon_index_topk_gfx1250` for candidate rows, then
+`gluon_index_topk_select_gfx1250`). gfx950 selects candidate blocks with
 `gluon_dsv41_index_block_max_gfx950` followed by its row selector; gfx1250
 uses the portable Triton radix select (`tokenspeed_kernel`
 `index_block_select`). Both scorers take queries packed as MXFP4 values with
@@ -2458,7 +2458,7 @@ sort is needed.
 
 ### gfx950 DeepSeek V4.1 selected attention
 
-`gluon_dsv41_selected_attention_gfx950` reads the page-planar SWA
+`gluon_selected_attention_gfx950` reads the page-planar SWA
 (E4M3 values, E8M0 per 32) and global (E2M1 values, E4M3 per 16) caches
 directly and runs one online softmax over both segments with a single sink.
 Dense-workspace prefill calls are forwarded to `dsv41_dense_prefill`.
@@ -2493,14 +2493,14 @@ accumulates the V row sum for all of them.
 The main kernel runs one workgroup per CU (VGPR-bound). While
 `tokens * head_blocks` is below 256, rows are split over up to 16
 workgroups that store FP32 `(max, sum, P @ V)` partials (zero-query groups store
-the row sum and count). `gluon_dsv41_selected_attention_reduce_gfx950` merges
+the row sum and count). `gluon_selected_attention_reduce_gfx950` merges
 them in a fixed order and adds the sink once; each of its workgroups owns one
 token, 16 heads and a 64-dim slice, so the merge of a small batch still spreads
 over many CUs.
 
 ### gfx1250 DeepSeek V4.1 selected attention
 
-`gluon_dsv41_selected_attention_gfx1250` and its reduce kernel follow the
+`gluon_selected_attention_gfx1250` and its reduce kernel follow the
 gfx950 contract, split and zero-query shortcut above. QK and PV use 16x16x32
 BF16 WMMA. Rows are dequantized with the CDNA5 `scaled_upcast` at a unit
 scale and then multiplied by the block scale: the E8M0 SWA scale as an exact
@@ -2544,8 +2544,8 @@ block in exchange for more parallel workgroups, so the token count picks one
 of three compiled head-group widths. A split also covers at least two tiles,
 so SWA-only calls, which have two tiles, never split.
 
-`gluon_dsv41_selected_attention_rope_gfx1250` serves
-`dsv41_selected_attention_rope`. The split reduction rotates the RoPE tail of
+`gluon_selected_attention_rope_gfx1250` serves
+`selected_attention_rope`. The split reduction rotates the RoPE tail of
 each output row back with the FP32 inverse table at the row's position before
 its store, so the unrotated output never reaches memory. Unlike gfx950, rows
 that do not split (from about 129 decode rows) rotate after the main kernel,

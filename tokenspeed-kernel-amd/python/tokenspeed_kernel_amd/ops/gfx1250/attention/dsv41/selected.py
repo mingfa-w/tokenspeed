@@ -41,7 +41,7 @@ import math
 import torch
 from tokenspeed_kernel_amd._triton import gl, gluon, tl, triton
 
-__all__ = ["launch_gluon_dsv41_selected_attention_gfx1250"]
+__all__ = ["launch_gluon_selected_attention_gfx1250"]
 
 _SWA_ROW_BYTES = 528
 _GLOBAL_ROW_BYTES = 288
@@ -565,7 +565,7 @@ def _selected_attention_reduce_metadata(grid, kernel, args):
 
 
 @gluon.jit(launch_metadata=_selected_attention_metadata)
-def gluon_dsv41_selected_attention_gfx1250(
+def gluon_selected_attention_gfx1250(
     q,
     swa_cache,
     swa_slots,
@@ -1168,7 +1168,7 @@ def _merge_zero_query(
 
 
 @gluon.jit(launch_metadata=_selected_attention_reduce_metadata)
-def gluon_dsv41_selected_attention_reduce_gfx1250(
+def gluon_selected_attention_reduce_gfx1250(
     part_stats,
     part_acc,
     part_row_sum,
@@ -1356,7 +1356,7 @@ def gluon_dsv41_output_rope_gfx1250(
     )
 
 
-def launch_gluon_dsv41_selected_attention_gfx1250(
+def launch_gluon_selected_attention_gfx1250(
     q,
     swa_cache,
     swa_slots,
@@ -1549,7 +1549,7 @@ def launch_gluon_dsv41_selected_attention_gfx1250(
         part_stats = part_row_sum = sink
         part_acc = sink.view(torch.float16)
         part_count = part_active = swa_lens_i
-    gluon_dsv41_selected_attention_gfx1250[(tokens, splits, head_blocks)](
+    gluon_selected_attention_gfx1250[(tokens, splits, head_blocks)](
         q,
         swa_cache,
         swa_slots_i,
@@ -1593,7 +1593,7 @@ def launch_gluon_dsv41_selected_attention_gfx1250(
         num_stages=1,
     )
     if splits > 1:
-        gluon_dsv41_selected_attention_reduce_gfx1250[
+        gluon_selected_attention_reduce_gfx1250[
             (tokens, triton.cdiv(q.shape[1], _BLOCK_H), _HEAD_DIM // _REDUCE_DIM_BLOCK)
         ](
             part_stats,

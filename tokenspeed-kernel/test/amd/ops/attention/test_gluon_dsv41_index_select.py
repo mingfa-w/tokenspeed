@@ -36,17 +36,17 @@ if is_cdna4():
         indexer as gfx950_indexer,
     )
     from tokenspeed_kernel_amd.ops.gfx950.attention.dsv41.indexer import (
-        gluon_dsv41_index_topk_select_gfx950 as select_kernel,
+        gluon_index_topk_select_gfx950 as select_kernel,
     )
     from tokenspeed_kernel_amd.ops.gfx950.attention.dsv41.indexer import (
-        launch_gluon_dsv41_index_topk_select_gfx950 as launch_select,
+        launch_gluon_index_topk_select_gfx950 as launch_select,
     )
 else:
     from tokenspeed_kernel_amd.ops.gfx1250.attention.dsv41.topk import (
-        gluon_dsv41_index_topk_select_gfx1250 as select_kernel,
+        gluon_index_topk_select_gfx1250 as select_kernel,
     )
     from tokenspeed_kernel_amd.ops.gfx1250.attention.dsv41.topk import (
-        launch_gluon_dsv41_index_topk_select_gfx1250 as launch_select,
+        launch_gluon_index_topk_select_gfx1250 as launch_select,
     )
 
 DEVICE = "cuda"

@@ -193,8 +193,8 @@ def index_key_norm_rope(values, weight, positions, cos_sin_cache, eps):
     if values.device.type == "npu":
         uni_ops = _uni()
 
-        key = uni_ops.dsv41_reference_norm(values, weight, eps, None)
-        return uni_ops.dsv41_rope_inplace(key, positions, cos_sin_cache)
+        key = uni_ops.rms_norm_fp32(values, weight, eps, None)
+        return uni_ops.rope_inplace(key, positions, cos_sin_cache)
     return _kernel("index_key_norm_rope", values)(
         values, weight, positions, cos_sin_cache, eps
     )
@@ -212,8 +212,8 @@ def global_rope_scatter(values, positions, cos_sin_cache, cache, slots):
     if values.device.type == "npu":
         uni_ops = _uni()
 
-        rotated = uni_ops.dsv41_rope_inplace(values.clone(), positions, cos_sin_cache)
-        uni_ops.dsv41_cache_scatter(rotated, cache, slots, "global")
+        rotated = uni_ops.rope_inplace(values.clone(), positions, cos_sin_cache)
+        uni_ops.cache_scatter(rotated, cache, slots, "global")
         return
     _kernel("global_rope_scatter", values)(
         values, positions, cos_sin_cache, cache, slots
@@ -234,7 +234,7 @@ def index_key_norm_rope_scatter(
     if values.device.type == "npu":
         uni_ops = _uni()
 
-        uni_ops.dsv41_index_key_norm_rope_scatter(
+        uni_ops.index_key_norm_rope_scatter(
             values, weight, positions, cos_sin_cache, eps, cache, slots
         )
         return
@@ -287,7 +287,7 @@ def index_query_rope_weights(
     if query.device.type == "npu":
         uni_ops = _uni()
 
-        uni_ops.dsv41_rope_inplace(query, positions, cos_sin_cache)
+        uni_ops.rope_inplace(query, positions, cos_sin_cache)
         scaled = (head_weights.float() * weight_scale).to(torch.bfloat16)
         return query, scaled
     return _kernel("index_query_rope_weights", query)(
@@ -308,7 +308,7 @@ def cache_pack(
     if rows.device.type == "npu":
         uni_ops = _uni()
 
-        return uni_ops.dsv41_cache_pack(rows, cache_format, out)
+        return uni_ops.cache_pack(rows, cache_format, out)
     return _kernel("cache_pack", rows)(rows, cache_format, out)
 
 
@@ -324,7 +324,7 @@ def cache_unpack(
     if packed.device.type == "npu":
         uni_ops = _uni()
 
-        return uni_ops.dsv41_cache_unpack(packed, cache_format, out)
+        return uni_ops.cache_unpack(packed, cache_format, out)
     return _kernel("cache_unpack", packed)(packed, cache_format, out)
 
 
@@ -344,7 +344,7 @@ def cache_scatter(
     if rows.device.type == "npu":
         uni_ops = _uni()
 
-        return uni_ops.dsv41_cache_scatter(rows, cache, slots, cache_format)
+        return uni_ops.cache_scatter(rows, cache, slots, cache_format)
     return _kernel("cache_scatter", rows)(rows, cache, slots, cache_format)
 
 
@@ -368,12 +368,12 @@ def cache_gather(
             fn = _A2_CACHE_GATHER
             if fn is None:
                 fn = _A2_CACHE_GATHER = _bind_a2_operator(
-                    "dsv41_cache_gather",
+                    "cache_gather",
                     "ascendc_page_planar_gather_a2",
                     "tilelang_page_planar_gather_a2",
                 )
             return fn(cache, slots, cache_format, out)
-        return u.dsv41_cache_gather(cache, slots, cache_format, out)
+        return u.cache_gather(cache, slots, cache_format, out)
     return _kernel("cache_gather", cache)(cache, slots, cache_format, out)
 
 
@@ -404,7 +404,7 @@ def swa_rope_scatter(
     if values.device.type == "npu":
         uni_ops = _uni()
 
-        uni_ops.dsv41_swa_rope_scatter(
+        uni_ops.swa_rope_scatter(
             values,
             positions,
             cos_sin_cache,
@@ -483,7 +483,7 @@ def compressor_pool(
     if content.device.type == "npu":
         uni_ops = _uni()
 
-        return uni_ops.dsv41_compressor_pool(
+        return uni_ops.compressor_pool(
             content,
             scores,
             previous,
@@ -518,7 +518,7 @@ def compressor_tail_scatter(
     if content.device.type == "npu":
         uni_ops = _uni()
 
-        return uni_ops.dsv41_scatter_compressor_tail(content, scores, tail, slots)
+        return uni_ops.scatter_compressor_tail(content, scores, tail, slots)
     return _kernel("compressor_tail_scatter", content)(content, scores, tail, slots)
 
 
@@ -884,7 +884,7 @@ def selected_attention(
     ) and is_flash_mla_v41_available()
     kernel = select_kernel(
         "attention",
-        "dsv41_selected_attention",
+        "selected_attention",
         dense_format_signature(("x",), (q.dtype,)),
         features=None,
         platform=None,
@@ -934,7 +934,7 @@ def selected_attention_rope(
     try:
         kernel = select_kernel(
             "attention",
-            "dsv41_selected_attention_rope",
+            "selected_attention_rope",
             dense_format_signature(("x",), (q.dtype,)),
             features=None,
             platform=None,
@@ -1231,7 +1231,7 @@ def index_topk(
             fn = _A2_INDEX_TOPK
             if fn is None:
                 fn = _A2_INDEX_TOPK = _bind_a2_operator(
-                    "dsv41_index_topk",
+                    "index_topk",
                     "ascendc_paged_indexer_a2",
                     "tilelang_runtime_indexer_a2",
                 )
@@ -1255,7 +1255,7 @@ def index_topk(
                     candidate_blocks is not None and index_metadata is not None
                 ),
             )
-        return u.dsv41_index_topk(
+        return u.index_topk(
             index_q,
             weights,
             index_cache,
@@ -1292,7 +1292,7 @@ def index_topk(
         _validate_selection_slots(slots, query_values.shape[0], topk, page_table)
     kernel = select_kernel(
         "attention",
-        "dsv41_index_topk",
+        "index_topk",
         dense_format_signature(("x",), (query_dtype,)),
         features=None,
         platform=None,
@@ -1480,7 +1480,7 @@ def prepare_index_topk(
     try:
         scorer = select_kernel(
             "attention",
-            "dsv41_index_topk",
+            "index_topk",
             signature,
             features=None,
             platform=None,
@@ -1490,7 +1490,7 @@ def prepare_index_topk(
         )
         prepare = select_kernel(
             "attention",
-            "dsv41_index_topk_prepare",
+            "index_topk_prepare",
             signature,
             features=None,
             platform=None,
@@ -1577,12 +1577,12 @@ def rope_inplace(
     if values.device.type == "npu":
         uni_ops = _uni()
 
-        return uni_ops.dsv41_rope_inplace(values, positions, cos_sin_cache)
+        return uni_ops.rope_inplace(values, positions, cos_sin_cache)
     _validate_rope(values, positions, cos_sin_cache)
     _validate_writable_rope(values)
     kernel = select_kernel(
         "attention",
-        "dsv41_rope_inplace",
+        "rope_inplace",
         dense_format_signature(("values",), (values.dtype,)),
         traits={},
         solution=solution,
@@ -1620,7 +1620,7 @@ def rope_weights_inplace(
     if values.device.type == "npu":
         uni_ops = _uni()
 
-        return uni_ops.dsv41_rope_inplace(values, positions, cos_sin_cache)
+        return uni_ops.rope_inplace(values, positions, cos_sin_cache)
     _validate_rope(values, positions, cos_sin_cache)
     _validate_writable_rope(values)
     if (
@@ -1674,7 +1674,7 @@ def rope_pad_query(
     if values.device.type == "npu":
         uni_ops = _uni()
 
-        return uni_ops.dsv41_rope_inplace(values, positions, cos_sin_cache)
+        return uni_ops.rope_inplace(values, positions, cos_sin_cache)
     _validate_rope(values, positions, cos_sin_cache)
     if values.ndim != 3 or values.shape[-1] != 512 or not 1 <= values.shape[1] <= 128:
         raise ValueError("Padded V4.1 queries require [tokens,1..128 heads,512]")
@@ -1723,7 +1723,7 @@ def rope_pad_query_swa_scatter(
     if values.device.type == "npu":
         uni_ops = _uni()
 
-        return uni_ops.dsv41_rope_inplace(values, positions, cos_sin_cache)
+        return uni_ops.rope_inplace(values, positions, cos_sin_cache)
     _validate_rope(values, positions, cos_sin_cache)
     if values.ndim != 3 or values.shape[-1] != 512 or not 1 <= values.shape[1] <= 128:
         raise ValueError("Padded V4.1 queries require [tokens,1..128 heads,512]")
@@ -2163,7 +2163,7 @@ def decode_window(
     if positions.device.type == "npu":
         uni_ops = _uni()
 
-        uni_ops.dsv41_decode_window(
+        uni_ops.prepare_decode_window(
             positions,
             requests,
             write_slots,
@@ -2211,7 +2211,7 @@ def global_slots(rows, positions, requests, table, ratio, pages):
     if positions.device.type == "npu":
         uni_ops = _uni()
 
-        return uni_ops.dsv41_global_slots(
+        return uni_ops.resolve_visible_slots(
             rows, positions, requests, table, ratio, pages
         )
     if not positions.is_cuda:
@@ -2270,7 +2270,7 @@ def prefill_indices(swa_indices, logical_rows, global_slots, rows, history_base)
     if swa_indices.device.type == "npu":
         uni_ops = _uni()
 
-        return uni_ops.dsv41_prefill_workspace_indices(
+        return uni_ops.prepare_prefill_workspace_indices(
             swa_indices, logical_rows, global_slots, rows, history_base
         )
     if not swa_indices.is_cuda:
@@ -2346,7 +2346,7 @@ def compressor_metadata(
     if positions.device.type == "npu":
         uni_ops = _uni()
 
-        uni_ops.dsv41_compressor_metadata(
+        uni_ops.compressor_metadata(
             positions,
             requests,
             table,
@@ -2517,7 +2517,7 @@ def index_select_all(page_table, visible_lens, pages, candidate_block_size, out)
     if page_table.device.type == "npu":
         uni_ops = _uni()
 
-        return uni_ops.dsv41_index_select_all(
+        return uni_ops.select_all_kv_indices(
             page_table, visible_lens, pages, candidate_block_size, out
         )
     if page_table.is_cuda:
@@ -2767,7 +2767,7 @@ def prepare_index_query(
     if traits["native_indexer"] and traits["index_k_format"] == "mxfp4":
         kernel = select_kernel(
             "attention",
-            "dsv41_index_topk",
+            "index_topk",
             dense_format_signature(("x",), (torch.bfloat16,)),
             features=None,
             platform=None,

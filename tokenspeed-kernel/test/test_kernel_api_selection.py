@@ -2482,7 +2482,7 @@ def _attention_dsa_prefill_fp8_packed_rank512() -> object:
     )
 
 
-def _attention_dsv41_index_topk(
+def _attention_index_topk(
     heads: int, process_group: object, row_bytes: int
 ) -> object:
     q = torch.empty((2, heads, 128), dtype=torch.bfloat16)
@@ -6260,17 +6260,17 @@ _CASES = [
         _is_cdna4,
         "cdna4",
         "attention",
-        "dsv41_index_topk",
-        "gluon_dsv41_index_topk_gfx950",
-        partial(_attention_dsv41_index_topk, 32, None, 68),
+        "index_topk",
+        "gluon_index_topk_gfx950",
+        partial(_attention_index_topk, 32, None, 68),
     ),
     _case(
         _is_cdna5,
         "cdna5",
         "attention",
-        "dsv41_index_topk",
-        "gluon_dsv41_index_topk_gfx1250",
-        partial(_attention_dsv41_index_topk, 32, None, 68),
+        "index_topk",
+        "gluon_index_topk_gfx1250",
+        partial(_attention_index_topk, 32, None, 68),
     ),
     *[
         _case(
@@ -7954,7 +7954,7 @@ def selected_kernel_spy(monkeypatch):
                 )
             if case.mode == "dsv41_select_verify_budget":
                 return None
-            if case.mode == "dsv41_index_topk":
+            if case.mode == "index_topk":
                 index_q = args[0]
                 topk = args[6]
                 candidate_topk = args[7]
@@ -8772,7 +8772,7 @@ def test_mla_absorb_prologue_declines_rows_no_kernel_takes(
 
 @pytest.mark.parametrize("platform_fixture", ["mi350_platform", "mi450_platform"])
 @pytest.mark.parametrize(("heads", "shards"), [(64, 1), (16, 4), (8, 4)])
-def test_dsv41_index_topk_unsupported_gluon_geometry_selects_triton(
+def test_index_topk_unsupported_gluon_geometry_selects_triton(
     platform_fixture, heads, shards, request, monkeypatch, selected_kernel_spy
 ):
     platform = request.getfixturevalue(platform_fixture)
@@ -8782,9 +8782,9 @@ def test_dsv41_index_topk_unsupported_gluon_geometry_selects_triton(
         lambda platform: platform.is_amd,
         "cdna4",
         "attention",
-        "dsv41_index_topk",
-        "triton_dsv41_index_topk",
-        partial(_attention_dsv41_index_topk, heads, group, 68),
+        "index_topk",
+        "triton_index_topk",
+        partial(_attention_index_topk, heads, group, 68),
     )
     active_case, calls = selected_kernel_spy
     active_case["case"] = case
@@ -8801,7 +8801,7 @@ def test_dsv41_index_topk_unsupported_gluon_geometry_selects_triton(
 
 
 @pytest.mark.parametrize("platform_fixture", ["mi350_platform", "mi450_platform"])
-def test_dsv41_index_topk_fp8_rows_select_triton(
+def test_index_topk_fp8_rows_select_triton(
     platform_fixture, request, selected_kernel_spy
 ):
     platform = request.getfixturevalue(platform_fixture)
@@ -8809,9 +8809,9 @@ def test_dsv41_index_topk_fp8_rows_select_triton(
         lambda platform: platform.is_amd,
         "cdna4",
         "attention",
-        "dsv41_index_topk",
-        "triton_dsv41_index_topk",
-        partial(_attention_dsv41_index_topk, 32, None, 132),
+        "index_topk",
+        "triton_index_topk",
+        partial(_attention_index_topk, 32, None, 132),
     )
     active_case, calls = selected_kernel_spy
     active_case["case"] = case

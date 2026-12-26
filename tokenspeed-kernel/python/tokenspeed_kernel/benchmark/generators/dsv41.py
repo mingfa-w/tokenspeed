@@ -48,8 +48,8 @@ from tokenspeed_kernel.selection import NoKernelFoundError, select_kernel
 from tokenspeed_kernel.signature import dense_tensor_format, format_signature
 
 __all__ = [
-    "prepare_dsv41_index_topk",
-    "prepare_dsv41_selected_attention",
+    "prepare_index_topk",
+    "prepare_selected_attention",
     "prepare_dsv41_dense_prefill",
 ]
 
@@ -250,7 +250,7 @@ def _query_positions(
     return positions, requests.repeat_interleave(q_len_per_req)
 
 
-def prepare_dsv41_selected_attention(
+def prepare_selected_attention(
     request: BenchmarkRequest,
     platform: PlatformInfo,
 ) -> PreparedBenchmark:
@@ -273,7 +273,7 @@ def prepare_dsv41_selected_attention(
     spec, kernel = _select(
         request,
         platform,
-        "dsv41_selected_attention",
+        "selected_attention",
         {"x": torch.bfloat16},
         {"flashmla_eligible": False},
     )
@@ -454,7 +454,7 @@ def prepare_dsv41_dense_prefill(
     )
 
 
-def prepare_dsv41_index_topk(
+def prepare_index_topk(
     request: BenchmarkRequest,
     platform: PlatformInfo,
 ) -> PreparedBenchmark:
@@ -490,7 +490,7 @@ def prepare_dsv41_index_topk(
     spec, kernel = _select(
         request,
         platform,
-        "dsv41_index_topk",
+        "index_topk",
         {"x": torch.bfloat16},
         {
             "index_heads": config.index_heads,

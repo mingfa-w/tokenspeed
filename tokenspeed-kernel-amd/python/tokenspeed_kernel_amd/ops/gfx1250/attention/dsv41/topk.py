@@ -25,7 +25,7 @@ from __future__ import annotations
 import torch
 from tokenspeed_kernel_amd._triton import gl, gluon, triton
 
-__all__ = ["launch_gluon_dsv41_index_topk_select_gfx1250"]
+__all__ = ["launch_gluon_index_topk_select_gfx1250"]
 
 # Radix-select digit split of the 32-bit order key: 11 + 11 + 10 bits.
 _SELECT_RADIX_BITS = 11
@@ -116,7 +116,7 @@ def _select_radix_pass(
         "take",
     ),
 )
-def gluon_dsv41_index_topk_select_gfx1250(
+def gluon_index_topk_select_gfx1250(
     logits,  # [Q, width] fp32, -inf = unscored
     candidates,  # [Q, blocks] int32/int64 block ids, or logits when unused
     row_limits,  # [Q] live widths, or logits when unused
@@ -292,7 +292,7 @@ def gluon_dsv41_index_topk_select_gfx1250(
     gl.store(row_lens + q, count)
 
 
-def launch_gluon_dsv41_index_topk_select_gfx1250(
+def launch_gluon_index_topk_select_gfx1250(
     logits: torch.Tensor,
     candidates: torch.Tensor | None,
     live_widths: torch.Tensor | None,
@@ -349,7 +349,7 @@ def launch_gluon_dsv41_index_topk_select_gfx1250(
     ):
         raise ValueError(f"live_widths must be int32/int64 [{queries}]")
     cand = logits if candidates is None else candidates
-    gluon_dsv41_index_topk_select_gfx1250[(queries,)](
+    gluon_index_topk_select_gfx1250[(queries,)](
         logits,
         cand,
         logits if live_widths is None else live_widths,

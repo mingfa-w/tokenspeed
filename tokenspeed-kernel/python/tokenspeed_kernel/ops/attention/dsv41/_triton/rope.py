@@ -403,14 +403,14 @@ def _index_key_norm_rope_scatter(
 
 @register_kernel(
     "attention",
-    "dsv41_index_key_norm_rope_scatter",
-    name="triton_dsv41_index_key_norm_rope_scatter",
+    "index_key_norm_rope_scatter",
+    name="triton_index_key_norm_rope_scatter",
     solution="triton",
     signatures=[format_signature(x=dense_tensor_format(torch.bfloat16))],
     capability=CapabilityRequirement(vendors=frozenset({"nvidia", "amd"})),
     priority=Priority.PORTABLE,
 )
-def triton_dsv41_index_key_norm_rope_scatter(
+def triton_index_key_norm_rope_scatter(
     values, weight, positions, cos_sin_cache, eps, cache, slots
 ):
     """Fuse index-key RMSNorm, RoPE and page-planar MXFP4 storage.

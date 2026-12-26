@@ -85,13 +85,13 @@ platform = current_platform()
 
 if platform.is_ascend_950 and has_optional_package("deep_gemm"):
     from tokenspeed_kernel.ops.attention.dsv41._deep_gemm.ascend import (
-        ascend_deep_gemm_dsv41_index_topk,
+        ascend_deep_gemm_index_topk,
     )
 
     register_kernel(
         "attention",
-        "dsv41_index_topk",
-        name="ascend_deep_gemm_dsv41_index_topk",
+        "index_topk",
+        name="ascend_deep_gemm_index_topk",
         solution="deep_gemm",
         capability=CapabilityRequirement(vendors=frozenset({"ascend"})),
         signatures=frozenset({format_signature(x=dense_tensor_format(torch.bfloat16))}),
@@ -101,7 +101,7 @@ if platform.is_ascend_950 and has_optional_package("deep_gemm"):
             "index_shards": frozenset({1}),
             "index_heads": frozenset(range(4, 65, 4)),
         },
-    )(ascend_deep_gemm_dsv41_index_topk)
+    )(ascend_deep_gemm_index_topk)
 
 if platform.is_blackwell and has_optional_package("deep_gemm"):
     prepare_cuda_toolkit_env()
@@ -544,8 +544,8 @@ def _dense_scores(
 
 @register_kernel(
     "attention",
-    "dsv41_index_topk",
-    name="deep_gemm_dsv41_index_topk",
+    "index_topk",
+    name="deep_gemm_index_topk",
     solution="deep_gemm",
     signatures=[format_signature(x=dense_tensor_format(torch.bfloat16))],
     traits={
@@ -783,8 +783,8 @@ def _finish_tile(
 
 @register_kernel(
     "attention",
-    "dsv41_index_topk_prepare",
-    name="deep_gemm_dsv41_index_topk_prepare",
+    "index_topk_prepare",
+    name="deep_gemm_index_topk_prepare",
     solution="deep_gemm",
     signatures=[format_signature(x=dense_tensor_format(torch.bfloat16))],
     traits={"native_indexer": frozenset({True})},
@@ -806,7 +806,7 @@ def prepare_index_topk(
     query_chunk_size,
     index_metadata,
 ):
-    """Build the tile geometry deep_gemm_dsv41_index_topk reuses, ahead of it.
+    """Build the tile geometry deep_gemm_index_topk reuses, ahead of it.
 
     For each query tile, paged Full scoring's sanitized table, lengths and
     schedule, or native sparse scoring's normalized candidates and schedule,
@@ -1094,8 +1094,8 @@ def _native_select(
 
 @register_kernel(
     "attention",
-    "dsv41_index_topk",
-    name="deep_gemm_hopper_dsv41_index_topk",
+    "index_topk",
+    name="deep_gemm_hopper_index_topk",
     solution="deep_gemm",
     signatures=[format_signature(x=dense_tensor_format(torch.bfloat16))],
     traits={"native_indexer": frozenset({True})},

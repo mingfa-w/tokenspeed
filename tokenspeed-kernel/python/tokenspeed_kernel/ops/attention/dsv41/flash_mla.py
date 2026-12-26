@@ -52,8 +52,8 @@ if (
 if current_platform().is_ascend_950 and has_optional_package("flash_mla"):
     register_kernel(
         "attention",
-        "dsv41_selected_attention",
-        name="ascend_flashmla_dsv41_selected_attention",
+        "selected_attention",
+        name="ascend_flashmla_selected_attention",
         solution="flashmla",
         capability=CapabilityRequirement(vendors=frozenset({"ascend"})),
         signatures=frozenset({format_signature(x=dense_tensor_format(torch.bfloat16))}),
@@ -278,7 +278,7 @@ def flashmla_prepare_fused_decode_weights(
 
 @register_kernel(
     "attention",
-    "dsv41_selected_attention_fp8",
+    "selected_attention_fp8",
     name="flashmla_selected_attention_fp8",
     solution="flashmla",
     capability=_FUSED_DECODE_CAPABILITY,
@@ -472,8 +472,8 @@ def flashmla_selected_attention_fp8(
 
 @register_kernel(
     "attention",
-    "dsv41_selected_attention",
-    name="flashmla_dsv41_selected_attention",
+    "selected_attention",
+    name="flashmla_selected_attention",
     solution="flashmla",
     # Hopper builds carry EXTRA_KVCACHE, EXTRA_TOPK_LENGTH and ATTN_SINK -- the
     # two-reader shape this op needs -- but of the packed layouts only the V4
