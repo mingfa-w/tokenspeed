@@ -218,7 +218,7 @@ def test_sonic_supports_packed_verify_and_config_from_server_args():
     )
 
     adaptive = prepare_server_args(
-        base + ["--enable-dsv41-adaptive-dspark", "--disable-prefill-graph"]
+        base + ["--enable-deepseek_v41-adaptive-dspark", "--disable-prefill-graph"]
     )
     assert (
         SamplingBackendConfig.from_server_args(

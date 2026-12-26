@@ -3086,7 +3086,7 @@ The same packed row indices gather request-major xgrammar bitmask rows into
 target-logit order. Greedy, Sonic, and sampled FlashInfer verification
 apply those masks and support selected-token output logprobs, as does sampled
 prefill; cumulative output probabilities remain rejected at startup. With
-`enable_dsv41_adaptive_dspark`, `--sampling-backend sonic` enables packed
+`enable_deepseek_v41_adaptive_dspark`, `--sampling-backend sonic` enables packed
 verify (`query_start_loc`) for chain sampling (`candidates`, `predicts`,
 `vocab_mask`, `output_logprobs`) while sampled speculative DSpark
 (`--enable-speculative-sampling`) remains restricted to FlashInfer;
@@ -3121,7 +3121,7 @@ buffer supplies the common communication geometry. Scheduler write reservations
 are unchanged.
 
 Serving and startup profiling use the same budget policy. Local DP graphs at TP1
-select budgets on GPU in `finish_round` (`dsv41.select_verify_budget`) from live
+select budgets on GPU in `finish_round` (`deepseek_v41.select_verify_budget`) from live
 slot confidence scores and context lengths with a `2 * verify_width` headroom,
 stream back a 3-`int32` `[selected_q, min_ctx, max_ctx]` header over a
 pre-allocated pinned ring buffer, and replay the matching captured

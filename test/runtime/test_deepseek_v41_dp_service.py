@@ -29,7 +29,7 @@ import pytest
 
 
 def test_dp_cached_and_open_prefill_chunks_complete():
-    url = os.environ.get("TOKENSPEED_DSV41_DP_TEST_URL")
+    url = os.environ.get("TOKENSPEED_DEEPSEEK_V41_DP_TEST_URL")
     if not url:
         pytest.skip("requires an isolated DP8 V4.1 service with prefix cache enabled")
 

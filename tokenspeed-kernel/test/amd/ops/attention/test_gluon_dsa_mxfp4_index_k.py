@@ -34,7 +34,7 @@ from __future__ import annotations
 import pytest
 import torch
 from tokenspeed_kernel.ops.attention import dsa as dsa_ops
-from tokenspeed_kernel.ops.attention.dsv41.triton import cache_pack, cache_unpack
+from tokenspeed_kernel.ops.attention.deepseek_v41.triton import cache_pack, cache_unpack
 from tokenspeed_kernel.ops.kvcache.triton import index_k_layernorm_fp8_scatter
 from tokenspeed_kernel.selection import NoKernelFoundError
 from utils import assert_warmup_covers, is_cdna4
@@ -101,7 +101,7 @@ def captured_logits(monkeypatch):
 
 
 @pytest.mark.parametrize("masked", [False, True])
-def test_writer_matches_dsv41_codec(masked):
+def test_writer_matches_deepseek_v41_codec(masked):
     torch.manual_seed(3)
     pages, tokens = 12, 500
     x = torch.randn(tokens, 160, device="cuda", dtype=torch.bfloat16)[:, :_DIM] * 3

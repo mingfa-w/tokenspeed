@@ -107,7 +107,7 @@ def test_adaptive_dspark_rejects_synthetic_acceptance():
         "--grammar-backend",
         "none",
         "--disable-prefill-graph",
-        "--enable-dsv41-adaptive-dspark",
+        "--enable-deepseek_v41-adaptive-dspark",
     ]
     for length in ("4", "4.5"):
         with pytest.raises(ValueError, match="real acceptance"):
@@ -128,18 +128,18 @@ def test_adaptive_dspark_cli_reaches_runtime_and_resets():
                 "--grammar-backend",
                 "none",
                 "--disable-prefill-graph",
-                "--enable-dsv41-adaptive-dspark",
-                "--dsv41-dspark-min-batch-size",
+                "--enable-deepseek_v41-adaptive-dspark",
+                "--deepseek_v41-dspark-min-batch-size",
                 "64",
             ]
         )
         global_server_args_dict_update(args)
-        assert global_server_args_dict["enable_dsv41_adaptive_dspark"] is True
-        assert global_server_args_dict["dsv41_dspark_min_batch_size"] == 64
+        assert global_server_args_dict["enable_deepseek_v41_adaptive_dspark"] is True
+        assert global_server_args_dict["deepseek_v41_dspark_min_batch_size"] == 64
         args = prepare_server_args(["--model", "x"])
         global_server_args_dict_update(args)
-        assert global_server_args_dict["enable_dsv41_adaptive_dspark"] is False
-        assert global_server_args_dict["dsv41_dspark_min_batch_size"] == 32
+        assert global_server_args_dict["enable_deepseek_v41_adaptive_dspark"] is False
+        assert global_server_args_dict["deepseek_v41_dspark_min_batch_size"] == 32
     finally:
         global_server_args_dict.clear()
         global_server_args_dict.update(original)
@@ -156,7 +156,7 @@ def test_sampled_adaptive_dspark_requires_recorded_proposals():
         "--grammar-backend",
         "none",
         "--disable-prefill-graph",
-        "--enable-dsv41-adaptive-dspark",
+        "--enable-deepseek_v41-adaptive-dspark",
     ]
     with pytest.raises(ValueError, match="enable-speculative-sampling"):
         prepare_server_args(argv)
@@ -182,7 +182,7 @@ def test_sampled_adaptive_dspark_rejects_attention_tp():
                 "--grammar-backend",
                 "none",
                 "--disable-prefill-graph",
-                "--enable-dsv41-adaptive-dspark",
+                "--enable-deepseek_v41-adaptive-dspark",
                 "--enable-speculative-sampling",
                 "--sampling-stream",
                 "per-request",
@@ -223,7 +223,7 @@ def test_dp_local_cuda_graph_accepts_fixed_greedy(backend, draft_backend, role):
         argv += ["--draft-moe-backend", draft_backend]
     args = prepare_server_args(argv)
     assert args.enable_dp_local_cuda_graph
-    assert not args.enable_dsv41_adaptive_dspark
+    assert not args.enable_deepseek_v41_adaptive_dspark
     assert args.mapping.attn.dp_size == 2
 
 
@@ -233,7 +233,7 @@ def test_dp_local_cuda_graph_accepts_sampled_adaptive():
         + [
             "--sampling-backend",
             "flashinfer",
-            "--enable-dsv41-adaptive-dspark",
+            "--enable-deepseek_v41-adaptive-dspark",
             "--enable-speculative-sampling",
             "--sampling-stream",
             "per-request",
@@ -243,7 +243,7 @@ def test_dp_local_cuda_graph_accepts_sampled_adaptive():
         ]
     )
     assert args.enable_dp_local_cuda_graph
-    assert args.enable_dsv41_adaptive_dspark
+    assert args.enable_deepseek_v41_adaptive_dspark
     assert args.enable_speculative_sampling
 
 
@@ -254,7 +254,7 @@ def test_dp_local_cuda_graph_sampled_path_keeps_adaptive_validation():
             + [
                 "--sampling-backend",
                 "flashinfer",
-                "--enable-dsv41-adaptive-dspark",
+                "--enable-deepseek_v41-adaptive-dspark",
                 "--disable-prefill-graph",
                 "--grammar-backend",
                 "none",
@@ -277,7 +277,7 @@ def test_dp_local_cuda_graph_accepts_sonic(spec_sampling):
         argv += ["--enable-speculative-sampling"]
     args = prepare_server_args(argv)
     assert args.enable_dp_local_cuda_graph
-    assert not args.enable_dsv41_adaptive_dspark
+    assert not args.enable_deepseek_v41_adaptive_dspark
     assert args.sampling_backend == "sonic"
     assert args.enable_speculative_sampling is spec_sampling
 
@@ -491,11 +491,11 @@ def test_dp_local_cuda_graph_accepts_sonic_with_adaptive_dspark(adaptive):
     """Verify DP-local CUDA graphs allow Sonic with or without adaptive mode."""
     argv = _dp_local_graph_args() + ["--sampling-backend", "sonic"]
     if adaptive:
-        argv.extend(["--enable-dsv41-adaptive-dspark", "--disable-prefill-graph"])
+        argv.extend(["--enable-deepseek_v41-adaptive-dspark", "--disable-prefill-graph"])
     args = prepare_server_args(argv)
     assert args.enable_dp_local_cuda_graph is True
     assert args.sampling_backend == "sonic"
-    assert args.enable_dsv41_adaptive_dspark is adaptive
+    assert args.enable_deepseek_v41_adaptive_dspark is adaptive
     assert args.enable_speculative_sampling is False
 
 
@@ -507,7 +507,7 @@ def test_adaptive_dspark_rejects_sonic_with_speculative_sampling():
             + [
                 "--sampling-backend",
                 "sonic",
-                "--enable-dsv41-adaptive-dspark",
+                "--enable-deepseek_v41-adaptive-dspark",
                 "--enable-speculative-sampling",
             ]
         )

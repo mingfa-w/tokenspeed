@@ -419,9 +419,9 @@ def test_dsa_local_topk_to_global_slots_table_width():
 
 
 def test_index_topk_table_width():
-    from test_attention_dsv41_index_scan import _inputs
-    from tokenspeed_kernel.ops.attention import dsv41
-    from tokenspeed_kernel.ops.attention.dsv41 import triton as implementation
+    from test_attention_deepseek_v41_index_scan import _inputs
+    from tokenspeed_kernel.ops.attention import deepseek_v41
+    from tokenspeed_kernel.ops.attention.deepseek_v41 import triton as implementation
 
     q, w, _, cache, table, visible = _inputs(DEVICE, torch.bfloat16)
     visible.copy_(torch.tensor([65, 513, 0], device=DEVICE))
@@ -430,7 +430,7 @@ def test_index_topk_table_width():
         pages = torch.full((3, 2 * cols), -1, dtype=torch.int32, device=DEVICE)
         pages = pages[:, ::2]
         pages[:, :128].copy_(table)
-        return dsv41.index_topk(
+        return deepseek_v41.index_topk(
             q,
             w,
             cache,
@@ -459,8 +459,8 @@ def test_index_topk_table_width():
 
 @pytest.mark.parametrize("with_candidates", [False, True])
 @pytest.mark.parametrize("sort_positions", [False, True])
-def test_dsv41_finish_selection_width(with_candidates, sort_positions):
-    from tokenspeed_kernel.ops.attention.dsv41 import triton as implementation
+def test_deepseek_v41_finish_selection_width(with_candidates, sort_positions):
+    from tokenspeed_kernel.ops.attention.deepseek_v41 import triton as implementation
 
     scores = torch.ones((2, 128), device=DEVICE)
     scores[:, 3] = -torch.inf
@@ -500,8 +500,8 @@ def test_dsv41_finish_selection_width(with_candidates, sort_positions):
 
 
 @pytest.mark.parametrize("with_candidates", [False, True])
-def test_dsv41_write_selection_width(with_candidates):
-    from tokenspeed_kernel.ops.attention.dsv41 import triton as implementation
+def test_deepseek_v41_write_selection_width(with_candidates):
+    from tokenspeed_kernel.ops.attention.deepseek_v41 import triton as implementation
 
     def run(k, c):
         selected = torch.arange(k, dtype=torch.int32, device=DEVICE).repeat(2, 1)
@@ -547,13 +547,13 @@ def test_dsv41_write_selection_width(with_candidates):
             run(k, k if with_candidates else 0)
 
 
-def test_dsv41_page_table_geometry():
-    """The dsv41 address kernels take the page table's rows, columns,
+def test_deepseek_v41_page_table_geometry():
+    """The deepseek_v41 address kernels take the page table's rows, columns,
     strides and pool capacity as runtime scalars. Rows follow the batch and
     columns the longest request, so a lone request (one row, which Triton
     otherwise folds into a constant) or a width crossing a multiple of 16
     must not recompile."""
-    from tokenspeed_kernel.ops.attention.dsv41 import triton as dsv41
+    from tokenspeed_kernel.ops.attention.deepseek_v41 import triton as deepseek_v41
     from tokenspeed_kernel.ops.attention.mla._triton import page_table
 
     base = torch.tensor([3, 1, 7, 2], dtype=torch.int32, device=DEVICE)
@@ -574,7 +574,7 @@ def test_dsv41_page_table_geometry():
             torch.empty((n, 128), dtype=torch.int32, device=DEVICE),
             torch.empty(n, dtype=torch.int32, device=DEVICE),
         )
-        dsv41.decode_window(positions, requests, *window, table, pages)
+        deepseek_v41.decode_window(positions, requests, *window, table, pages)
         compressor = tuple(
             torch.empty(n, dtype=dtype, device=DEVICE)
             for dtype in (
@@ -586,12 +586,12 @@ def test_dsv41_page_table_geometry():
                 torch.int64,
             )
         )
-        dsv41.compressor_metadata(positions, requests, table, pages, *compressor)
-        selection, lengths = dsv41.selection_table(positions, requests, table, 4)
+        deepseek_v41.compressor_metadata(positions, requests, table, pages, *compressor)
+        selection, lengths = deepseek_v41.selection_table(positions, requests, table, 4)
         assert (selection[:, 4:] == -1).all()
         return (
             page_table.bounded_group_slots(positions, requests, table, 64, 1, 1, pages),
-            dsv41.global_slots(selected, positions, requests, table, 4, pages),
+            deepseek_v41.global_slots(selected, positions, requests, table, 4, pages),
             selection[:, :4],
             lengths,
             *window,
@@ -603,10 +603,10 @@ def test_dsv41_page_table_geometry():
     assert expected[0][[1, 3, 4, 6]].tolist() == [197, 64, 450, -1]
     with assert_no_triton_compile(
         page_table._group_slots_kernel,
-        dsv41._global_slots_kernel,
-        dsv41._selection_table_kernel,
-        dsv41._decode_window_kernel,
-        dsv41._compressor_metadata,
+        deepseek_v41._global_slots_kernel,
+        deepseek_v41._selection_table_kernel,
+        deepseek_v41._decode_window_kernel,
+        deepseek_v41._compressor_metadata,
     ):
         for rows, cols, col_stride, pages in (
             (1, 4, 1, 9),
@@ -623,23 +623,23 @@ def test_dsv41_page_table_geometry():
 
 
 def test_cache_pack_row_count():
-    from tokenspeed_kernel.ops.attention.dsv41 import triton as dsv41
+    from tokenspeed_kernel.ops.attention.deepseek_v41 import triton as deepseek_v41
 
     # Packing index queries gives each row its own slot, so the slot bound is
     # the row count. Rows are independent: a shorter batch is a prefix.
     x = torch.randn(1500, 128, device=DEVICE, dtype=torch.bfloat16)
-    full_packed = dsv41.cache_pack(x, "index", None)
-    full_unpacked = dsv41.cache_unpack(full_packed, "index", None)
+    full_packed = deepseek_v41.cache_pack(x, "index", None)
+    full_unpacked = deepseek_v41.cache_unpack(full_packed, "index", None)
 
     def run(rows):
-        packed = dsv41.cache_pack(x[:rows], "index", None)
-        unpacked = dsv41.cache_unpack(full_packed[:rows], "index", None)
+        packed = deepseek_v41.cache_pack(x[:rows], "index", None)
+        unpacked = deepseek_v41.cache_unpack(full_packed[:rows], "index", None)
         torch.testing.assert_close(packed, full_packed[:rows], rtol=0, atol=0)
         torch.testing.assert_close(unpacked, full_unpacked[:rows], rtol=0, atol=0)
 
     run(32)
     run(33)
-    with assert_no_triton_compile(dsv41._pack_kernel, dsv41._gather_kernel):
+    with assert_no_triton_compile(deepseek_v41._pack_kernel, deepseek_v41._gather_kernel):
         for rows in (48, 97, 130, 1483):
             run(rows)
 

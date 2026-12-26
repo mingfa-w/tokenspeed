@@ -974,7 +974,7 @@ impl<D: DataPlane, F: Frontend> EventLoop<D, F> {
                 && ranks.dp.is_some()
                 && ranks.pp.is_none()
                 && config.prefill_delay.is_none()
-                && std::env::var("TS_DSV41_DECODE_POLL").as_deref() == Ok("1"),
+                && std::env::var("TS_DEEPSEEK_V41_DECODE_POLL").as_deref() == Ok("1"),
             frontend_wait: IDLE_WAIT,
             burst_checked: false,
             burst: (outputs.role() == crate::output::Role::Prefill
@@ -4909,7 +4909,7 @@ impl<D: DataPlane, F: Frontend> EventLoop<D, F> {
                 && self.disk.is_none()
                 && self.peer.is_none()
                 && self.shared_l2.is_none()
-                && std::env::var("TS_DSV41_PREFILL_BURST").as_deref() == Ok("1");
+                && std::env::var("TS_DEEPSEEK_V41_PREFILL_BURST").as_deref() == Ok("1");
             if !self.replica_any(requested)? {
                 self.burst = None;
                 return Ok(false);

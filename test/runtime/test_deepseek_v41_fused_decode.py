@@ -37,8 +37,8 @@ from test.runtime.test_deepseek_v41_model import (
 
 import pytest
 import torch
-from tokenspeed_kernel.ops.attention import dsv41
-from tokenspeed_kernel.ops.attention.dsv41.flash_mla import (
+from tokenspeed_kernel.ops.attention import deepseek_v41
+from tokenspeed_kernel.ops.attention.deepseek_v41.flash_mla import (
     is_flash_mla_fused_decode_available,
 )
 from tokenspeed_kernel.platform import current_platform, pdl_enabled
@@ -295,7 +295,7 @@ def test_fused_decode_matches_canonical_and_keeps_prefill_weights(
     projection_inputs = []
     fused_attention_outputs = []
     project = v41_model.fp8_projection
-    attend = dsv41.selected_attention_fp8
+    attend = deepseek_v41.selected_attention_fp8
 
     def observe_attention(*args, **kwargs):
         result = attend(*args, **kwargs)
@@ -308,7 +308,7 @@ def test_fused_decode_matches_canonical_and_keeps_prefill_weights(
         return result
 
     monkeypatch.setattr(v41_model, "fp8_projection", observe_projection)
-    monkeypatch.setattr(dsv41, "selected_attention_fp8", observe_attention)
+    monkeypatch.setattr(deepseek_v41, "selected_attention_fp8", observe_attention)
 
     def projection_reference(operands):
         codes, scales = operands
@@ -749,7 +749,7 @@ def test_fused_attention_clears_skipped_rows_in_a_reused_destination(mode):
     angle = torch.randn(2, 32, device="cuda")
     rope = torch.cat((angle.cos(), angle.sin()), dim=-1)
     sink = torch.zeros(64, device="cuda")
-    parent = dsv41.allocate_fp8_output(q.device, 8, rows + 2, zeroed=False)
+    parent = deepseek_v41.allocate_fp8_output(q.device, 8, rows + 2, zeroed=False)
     parent[0].view(torch.uint8).fill_(0x38)
     parent[1].fill_(123)
     out = parent[0][1:-1], parent[1][1:-1]

@@ -95,7 +95,7 @@ def _backend(
     output_logprobs: bool = False,
     logprob_order: str = "torch",
 ) -> FlashInferSamplingBackend:
-    monkeypatch.setitem(global_server_args_dict, "enable_dsv41_adaptive_dspark", True)
+    monkeypatch.setitem(global_server_args_dict, "enable_deepseek_v41_adaptive_dspark", True)
     monkeypatch.setitem(
         global_server_args_dict, "speculative_rejection_sample_method", "standard"
     )

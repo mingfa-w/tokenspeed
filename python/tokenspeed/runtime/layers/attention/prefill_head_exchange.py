@@ -21,7 +21,7 @@
 """Operator-level QCP via query/head exchange around replicated-KV prefill attention."""
 
 import torch
-from tokenspeed_kernel.ops.attention import dsv41
+from tokenspeed_kernel.ops.attention import deepseek_v41
 
 from tokenspeed.runtime.distributed.comm_ops import (
     all_gather,
@@ -78,7 +78,7 @@ def selected_prefill_with_head_exchange(
         q.reshape(tokens, heads * dim), group, counts, backend=None
     ).reshape(counts[rank], len(group) * heads, dim)
     sink = all_gather(attn_sink[:heads].contiguous(), group, dim=0, backend=None)
-    output = dsv41.selected_attention(
+    output = deepseek_v41.selected_attention(
         local_q,
         None,
         None,

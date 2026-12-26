@@ -13,7 +13,7 @@ directly.
 
 ## Ascend 910B DeepSeek V4.1
 
-On the A2 path, `TS_DSV41_A2_BACKEND=tilelang` explicitly binds UniOps
+On the A2 path, `TS_DEEPSEEK_V41_A2_BACKEND=tilelang` explicitly binds UniOps
 TileLang implementations for paged cache gather and index selection. Set
 the same environment on all ranks before worker startup. Unset or
 `ascendc` keeps the original AscendC providers. A backend change requires

@@ -38,7 +38,7 @@ needs no GPU.
 
 import tokenspeed_kernel.numerics.torch.activation  # noqa: F401
 import tokenspeed_kernel.numerics.torch.attention.dsa  # noqa: F401
-import tokenspeed_kernel.numerics.torch.attention.dsv41  # noqa: F401
+import tokenspeed_kernel.numerics.torch.attention.deepseek_v41  # noqa: F401
 import tokenspeed_kernel.numerics.torch.attention.gdn  # noqa: F401
 import tokenspeed_kernel.numerics.torch.attention.kda  # noqa: F401
 import tokenspeed_kernel.numerics.torch.attention.kpool  # noqa: F401

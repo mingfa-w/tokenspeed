@@ -38,7 +38,7 @@ from tokenspeed_kernel.ops.attention.dsa.triton import (
     local_topk_to_global_slots,
     workspace_topk_to_global_slots,
 )
-from tokenspeed_kernel.ops.attention.dsv41.triton import mla_query_absorb_folds
+from tokenspeed_kernel.ops.attention.deepseek_v41.triton import mla_query_absorb_folds
 from tokenspeed_kernel.ops.attention.mla import (
     mla_absorb_prologue,
     mla_absorb_prologue_folds,

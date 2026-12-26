@@ -76,7 +76,7 @@ def test_request_rows_and_padded_sink(monkeypatch, tokens, rank):
     monkeypatch.setattr(exchange, "all_to_all_transpose", transpose)
     monkeypatch.setattr(exchange, "all_gather", gather)
     monkeypatch.setattr(exchange, "all_to_all_head_scatter", scatter)
-    monkeypatch.setattr(exchange.dsv41, "selected_attention", attention)
+    monkeypatch.setattr(exchange.deepseek_v41, "selected_attention", attention)
     actual = exchange.selected_prefill_with_head_exchange(
         q,
         workspace,

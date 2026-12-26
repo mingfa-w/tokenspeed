@@ -1069,7 +1069,7 @@ def _v41_confidence_drafter(monkeypatch):
     model = DeepseekV41ForCausalLMDSpark(
         SimpleNamespace(text_config=config), mapping, _quant()
     )
-    monkeypatch.setitem(global_server_args_dict, "enable_dsv41_adaptive_dspark", True)
+    monkeypatch.setitem(global_server_args_dict, "enable_deepseek_v41_adaptive_dspark", True)
     states = RuntimeStates(
         MAX_REQ_POOL_SIZE, config.vocab_size, config.vocab_size, 6, device="cpu"
     )

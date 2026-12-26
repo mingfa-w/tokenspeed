@@ -884,8 +884,8 @@ class ServerArgs:
     speculative_num_steps: int = 3
     speculative_eagle_topk: int = 1
     speculative_num_draft_tokens: int | None = None
-    enable_dsv41_adaptive_dspark: bool = False
-    dsv41_dspark_min_batch_size: int = 32
+    enable_deepseek_v41_adaptive_dspark: bool = False
+    deepseek_v41_dspark_min_batch_size: int = 32
     synthetic_acceptance_length: float | None = None
     # Standard (draft-prob) rejection sampling for the chain drafters: the
     # drafter samples each step from its own distribution q and records it,
@@ -1207,7 +1207,7 @@ class ServerArgs:
         self.validate_full_vocab_topk()
         self.validate_output_cumulative_probs()
         self.validate_dp_local_cuda_graph()
-        self.validate_dsv41_adaptive_dspark()
+        self.validate_deepseek_v41_adaptive_dspark()
         self.validate()
         self._extra_server_args_ready = True
 
@@ -1246,21 +1246,21 @@ class ServerArgs:
             )
         if (
             self.sampling_backend not in ("greedy", "sonic")
-            and not self.enable_dsv41_adaptive_dspark
+            and not self.enable_deepseek_v41_adaptive_dspark
         ):
             raise ValueError(
                 "DP-local CUDA graphs require greedy, sonic, "
                 "or adaptive DSpark sampling"
             )
 
-    def validate_dsv41_adaptive_dspark(self) -> None:
+    def validate_deepseek_v41_adaptive_dspark(self) -> None:
         """Validate adaptive DeepSeek-V4.1 DSpark flags and backend pairing."""
         if (
-            type(self.dsv41_dspark_min_batch_size) is not int
-            or self.dsv41_dspark_min_batch_size < 1
+            type(self.deepseek_v41_dspark_min_batch_size) is not int
+            or self.deepseek_v41_dspark_min_batch_size < 1
         ):
             raise ValueError("DSpark minimum batch size must be a positive integer")
-        if not self.enable_dsv41_adaptive_dspark:
+        if not self.enable_deepseek_v41_adaptive_dspark:
             return
         if self.enforce_eager:
             raise ValueError("adaptive DSpark requires CUDA graphs")
@@ -1347,10 +1347,10 @@ class ServerArgs:
             raise ValueError(
                 "--full-vocab-top-k requires full logits on each sampler and no pipeline"
             )
-        if self.enable_dsv41_adaptive_dspark:
+        if self.enable_deepseek_v41_adaptive_dspark:
             # Packed adaptive queries do not preserve fixed-width score row order.
             raise ValueError(
-                "--full-vocab-top-k does not support --enable-dsv41-adaptive-dspark"
+                "--full-vocab-top-k does not support --enable-deepseek_v41-adaptive-dspark"
             )
         if (
             self.synthetic_acceptance_length is not None
@@ -5792,17 +5792,17 @@ class ServerArgs:
             "adaptive DSpark sampling.",
         )
         parser.add_argument(
-            "--enable-dsv41-adaptive-dspark",
+            "--enable-deepseek_v41-adaptive-dspark",
             action="store_true",
-            default=ServerArgs.enable_dsv41_adaptive_dspark,
+            default=ServerArgs.enable_deepseek_v41_adaptive_dspark,
             help="Adapt DeepSeek V4.1 DSpark verification capacity using confidence "
             "and calibrated step costs. Requires CUDA graphs and greedy sampling "
             "or flashinfer with --enable-speculative-sampling.",
         )
         parser.add_argument(
-            "--dsv41-dspark-min-batch-size",
+            "--deepseek_v41-dspark-min-batch-size",
             type=int,
-            default=ServerArgs.dsv41_dspark_min_batch_size,
+            default=ServerArgs.deepseek_v41_dspark_min_batch_size,
             help="Enable adaptive DSpark when the maximum actual local decode "
             "batch size across attention ranks reaches this threshold. Uneven "
             "or idle DP ranks share the selected physical query capacity.",

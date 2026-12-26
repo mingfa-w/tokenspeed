@@ -248,7 +248,7 @@ def get_drafter_impl(
     from tokenspeed.runtime.utils.env import global_server_args_dict
 
     if (
-        global_server_args_dict.get("enable_dsv41_adaptive_dspark", False)
+        global_server_args_dict.get("enable_deepseek_v41_adaptive_dspark", False)
         or global_server_args_dict["enable_dp_local_cuda_graph"]
     ):
         from tokenspeed.runtime.models.deepseek_v41_dspark import (

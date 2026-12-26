@@ -94,7 +94,7 @@ def make_drafter(device):
 
 
 def check_allocation(drafter, slots, history, expected):
-    from tokenspeed_kernel.ops.attention import dsv41
+    from tokenspeed_kernel.ops.attention import deepseek_v41
 
     device = drafter.confidence_scores.device
     history = torch.tensor(history, dtype=torch.float32, device=device)
@@ -113,7 +113,7 @@ def check_allocation(drafter, slots, history, expected):
     original = history.clone()
     for q in range(bs, bs * (width + 1) + 1):
         actual, reference = outputs(q), outputs(q)
-        dsv41.verify_layout(
+        deepseek_v41.verify_layout(
             history,
             query_capacity=q,
             latest_scores=drafter.confidence_scores,
@@ -121,7 +121,7 @@ def check_allocation(drafter, slots, history, expected):
             active_count=None,
             **actual
         )
-        dsv41.verify_layout(
+        deepseek_v41.verify_layout(
             expected,
             query_capacity=q,
             latest_scores=None,

@@ -98,15 +98,15 @@ env:
     tokenspeed-kernel/test/amd/ops/attention/test_gluon_index_topk.py::test_index_topk_preserves_arena_page_stride[True-byte-strided]
     tokenspeed-kernel/test/amd/ops/attention/test_gluon_index_topk.py::test_index_topk_preserves_arena_page_stride[True-unaligned-pages]
     tokenspeed-kernel/test/amd/ops/attention/test_gluon_index_topk.py::test_gfx1250_index_logits_match_reference[40-False]
-    tokenspeed-kernel/test/amd/ops/attention/test_gluon_dsv41_index_select.py::test_select_matches_torch[8-100-512-None]
-    tokenspeed-kernel/test/amd/ops/attention/test_gluon_dsv41_index_select.py::test_select_boundary_ties_pick_an_equivalent_subset
-    tokenspeed-kernel/test/amd/ops/attention/test_gluon_dsv41_index_select.py::test_select_signed_zero_boundary_ties_keep_lowest_columns
+    tokenspeed-kernel/test/amd/ops/attention/test_gluon_deepseek_v41_index_select.py::test_select_matches_torch[8-100-512-None]
+    tokenspeed-kernel/test/amd/ops/attention/test_gluon_deepseek_v41_index_select.py::test_select_boundary_ties_pick_an_equivalent_subset
+    tokenspeed-kernel/test/amd/ops/attention/test_gluon_deepseek_v41_index_select.py::test_select_signed_zero_boundary_ties_keep_lowest_columns
     # DeepSeek V4.1 fused selected attention, with and without the global cache,
     # and split decode over padded heads with the output RoPE fused.
-    tokenspeed-kernel/test/amd/ops/attention/test_gluon_dsv41_selected.py::test_fused_gluon_is_selected_on_supported_amd
-    tokenspeed-kernel/test/amd/ops/attention/test_gluon_dsv41_selected.py::test_fused_selected_attention_matches_gather_softmax[True-16]
-    tokenspeed-kernel/test/amd/ops/attention/test_gluon_dsv41_selected.py::test_fused_selected_attention_matches_gather_softmax[False-7]
-    tokenspeed-kernel/test/amd/ops/attention/test_gluon_dsv41_selected.py::test_fused_selected_attention_decode_shapes[True-6-16-64]
+    tokenspeed-kernel/test/amd/ops/attention/test_gluon_deepseek_v41_selected.py::test_fused_gluon_is_selected_on_supported_amd
+    tokenspeed-kernel/test/amd/ops/attention/test_gluon_deepseek_v41_selected.py::test_fused_selected_attention_matches_gather_softmax[True-16]
+    tokenspeed-kernel/test/amd/ops/attention/test_gluon_deepseek_v41_selected.py::test_fused_selected_attention_matches_gather_softmax[False-7]
+    tokenspeed-kernel/test/amd/ops/attention/test_gluon_deepseek_v41_selected.py::test_fused_selected_attention_decode_shapes[True-6-16-64]
     # GLM-5.2 DSA: FP8 top-k decode and prefill, rank-128 BF16 dense cache.
     tokenspeed-kernel/test/amd/ops/attention/test_gluon_dsa_amd.py::test_dsa_decode_topk_fp8_glm52_cases[decode_trivial_q2_2048]
     tokenspeed-kernel/test/amd/ops/attention/test_gluon_dsa_amd.py::test_dsa_prefill_topk_fp8_glm52_cases[prefill_short_512]
@@ -222,7 +222,7 @@ env:
     tokenspeed-kernel/test/amd/ops/moe/test_gluon_mxfp4_amd.py::test_gfx1250_mxfp4_activation_quantize_matches_reference[576-6]
     tokenspeed-kernel/test/amd/ops/moe/test_gluon_mxfp4_amd.py::test_gfx1250_mxfp4_activation_quantize_matches_reference[5120-300]
     tokenspeed-kernel/test/test_kernel_api_selection.py::test_gluon_mxfp4_gfx1250_apply_forwards_activation_dtype[input-mxfp4]
-    tokenspeed-kernel/test/test_kernel_api_selection.py::test_dsv41_mxfp4_swiglu_tp_selection_on_cdna5
+    tokenspeed-kernel/test/test_kernel_api_selection.py::test_deepseek_v41_mxfp4_swiglu_tp_selection_on_cdna5
     tokenspeed-kernel/test/amd/gfx1250/ops/moe/test_gluon_mxfp4_situ_gfx1250.py::test_kimi_k3_tp_situ_partial_tdm_matches_whole_warp_loads_gfx1250[65]
     tokenspeed-kernel/test/test_kernel_api_selection.py::test_kimi3_mxfp4_situ_tp_selection_on_cdna5
     # GLM-5.3-Flash routed MoE: block-FP8 experts with SiLU and clamped SwiGLU

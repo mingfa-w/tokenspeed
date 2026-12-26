@@ -55,7 +55,7 @@ def _config(world_size: int, num_experts: int, top_k: int, capacity: int):
     ],
 )
 @pytest.mark.parametrize("capacity", [1024, 4096, 7808])
-def test_ep4_dsv41_variant_counts(experts, top_k, expected, capacity) -> None:
+def test_ep4_deepseek_v41_variant_counts(experts, top_k, expected, capacity) -> None:
     assert _config(4, experts, top_k, capacity).variant_token_counts() == expected
 
 

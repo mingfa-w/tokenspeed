@@ -193,7 +193,7 @@ def test_topk_generator_selects_and_calls_biased_sqrt_softplus_routing(
         family="moe",
         mode="topk",
         parameters={
-            "model_profile": "dsv41_flash_tp4",
+            "model_profile": "deepseek_v41_flash_tp4",
             "score_function": "sqrt_softplus",
             "tokens": 6,
             "num_experts": 384,

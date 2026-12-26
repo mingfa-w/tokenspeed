@@ -54,7 +54,7 @@ __all__ = [
 
 
 _IMPLEMENTED_MODEL_PROFILES = frozenset({"kimi_k3_tp8"})
-_IMPLEMENTED_MHC_MODEL_PROFILES = frozenset({"dsv41_flash_tp4"})
+_IMPLEMENTED_MHC_MODEL_PROFILES = frozenset({"deepseek_v41_flash_tp4"})
 _IMPLEMENTED_GLM_MHC_MODEL_PROFILES = frozenset({"glm53_flash_tp4"})
 # The streams and their projections are replicated, so the mix is the same
 # at every TP size.

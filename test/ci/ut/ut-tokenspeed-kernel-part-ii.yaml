@@ -23,6 +23,6 @@ install:
   - python3 -m pip install --break-system-packages pytest-xdist==3.8.0
 ut:
   commands:
-    - python3 -m pytest tokenspeed-kernel/test/ops/ -v -n 4 --dist loadfile --ignore=tokenspeed-kernel/test/ops/test_attention_dsv41.py
+    - python3 -m pytest tokenspeed-kernel/test/ops/ -v -n 4 --dist loadfile --ignore=tokenspeed-kernel/test/ops/test_attention_deepseek_v41.py
 report:
   github_step_summary: true

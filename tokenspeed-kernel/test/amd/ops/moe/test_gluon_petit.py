@@ -27,8 +27,8 @@ import torch
 from tokenspeed_kernel.ops.moe import moe_plan
 from tokenspeed_kernel.ops.moe.gluon import (
     _DSV4_PROFILE,
-    _DSV41_FLASH_DSPARK_PROFILE,
-    _DSV41_FLASH_PROFILE,
+    _DEEPSEEK_V41_FLASH_DSPARK_PROFILE,
+    _DEEPSEEK_V41_FLASH_PROFILE,
     _GPT_OSS_120B_PROFILE,
     _KIMI_K3_PROFILE,
     _MUSE_SPARK_PROFILE,
@@ -110,7 +110,7 @@ def test_petit_cannot_replace_explicit_deepep(mi350_platform) -> None:
 
 @pytest.mark.parametrize("ep_size,selected", [(4, True), (8, True), (2, False)])
 def test_petit_plan_ep_sizes(ep_size, selected, mi350_platform) -> None:
-    profile = _DSV41_FLASH_PROFILE
+    profile = _DEEPSEEK_V41_FLASH_PROFILE
     with mock.patch(
         "tokenspeed_kernel.selection.current_platform", return_value=mi350_platform
     ):
@@ -208,7 +208,7 @@ def test_validate_layer_preserves_dsv4_activation_contract() -> None:
         _validate_layer(_dsv4_layer(10.0))
 
 
-def _dsv41_layer(profile: _Profile, ep_size: int = 8) -> SimpleNamespace:
+def _deepseek_v41_layer(profile: _Profile, ep_size: int = 8) -> SimpleNamespace:
     return SimpleNamespace(
         num_experts=profile.num_experts,
         top_k=profile.top_k,
@@ -247,11 +247,11 @@ def _kimi_k3_layer(ep_size: int = 8) -> SimpleNamespace:
 
 
 @pytest.mark.parametrize(
-    "profile", [_DSV41_FLASH_PROFILE, _DSV41_FLASH_DSPARK_PROFILE], ids=lambda p: p.name
+    "profile", [_DEEPSEEK_V41_FLASH_PROFILE, _DEEPSEEK_V41_FLASH_DSPARK_PROFILE], ids=lambda p: p.name
 )
 @pytest.mark.parametrize("ep_size", [4, 8])
-def test_validate_layer_accepts_dsv41_at_ep4_and_ep8(profile, ep_size) -> None:
-    layer = _dsv41_layer(profile, ep_size)
+def test_validate_layer_accepts_deepseek_v41_at_ep4_and_ep8(profile, ep_size) -> None:
+    layer = _deepseek_v41_layer(profile, ep_size)
     assert _validate_layer(layer) == profile
 
 
@@ -261,12 +261,12 @@ def test_validate_layer_accepts_dsv41_at_ep4_and_ep8(profile, ep_size) -> None:
     [
         (_gpt_oss_layer, 4, "supports EP8 for gpt_oss_120b; got EP4"),
         (
-            partial(_dsv41_layer, _DSV41_FLASH_PROFILE),
+            partial(_deepseek_v41_layer, _DEEPSEEK_V41_FLASH_PROFILE),
             2,
-            "supports EP4/8 for dsv41_flash; got EP2",
+            "supports EP4/8 for deepseek_v41_flash; got EP2",
         ),
     ],
-    ids=["gpt_oss_120b-ep4", "dsv41_flash-ep2"],
+    ids=["gpt_oss_120b-ep4", "deepseek_v41_flash-ep2"],
 )
 def test_validate_layer_rejects_ep_sizes_outside_the_profile(
     build, ep_size, error
@@ -281,9 +281,9 @@ def test_validate_layer_rejects_ep_sizes_outside_the_profile(
     "profile,world_size,error",
     [
         (_DSV4_PROFILE, 4, "world size of 8 for dsv4; got 4"),
-        (_DSV41_FLASH_PROFILE, 2, "world size of 4/8 for dsv41_flash; got 2"),
+        (_DEEPSEEK_V41_FLASH_PROFILE, 2, "world size of 4/8 for deepseek_v41_flash; got 2"),
     ],
-    ids=["dsv4-ws4", "dsv41_flash-ws2"],
+    ids=["dsv4-ws4", "deepseek_v41_flash-ws2"],
 )
 def test_workspace_rejects_world_size_outside_the_profile(
     profile, world_size, error
@@ -305,14 +305,14 @@ def test_workspace_rejects_world_size_outside_the_profile(
 
 def test_megamoe_config_sizes_the_workspace_for_its_capacity() -> None:
     # 7808 is the largest DSv4.1 Flash capacity at EP4.
-    config = _megamoe_config(_DSV41_FLASH_PROFILE, 4, 7808)
+    config = _megamoe_config(_DEEPSEEK_V41_FLASH_PROFILE, 4, 7808)
     info = _import_petit_kernel().ops.mega_moe_workspace_info(0, config._solution_id)
     assert config.max_tokens_per_rank == info.max_tokens_per_rank == 7808
 
 
 def test_megamoe_config_rejects_a_partial_token_block() -> None:
     with pytest.raises(ValueError, match="positive multiple of 32"):
-        _megamoe_config(_DSV41_FLASH_PROFILE, 4, 1000)
+        _megamoe_config(_DEEPSEEK_V41_FLASH_PROFILE, 4, 1000)
 
 
 def test_workspace_names_the_largest_capacity_that_fits() -> None:
@@ -326,10 +326,10 @@ def test_workspace_names_the_largest_capacity_that_fits() -> None:
         ),
         pytest.raises(
             ValueError,
-            match="fits at most 7808 tokens per rank for dsv41_flash at EP4; got 8192",
+            match="fits at most 7808 tokens per rank for deepseek_v41_flash at EP4; got 8192",
         ),
     ):
-        _build_workspace(torch.device("cuda", 0), _DSV41_FLASH_PROFILE, 8192)
+        _build_workspace(torch.device("cuda", 0), _DEEPSEEK_V41_FLASH_PROFILE, 8192)
 
 
 def test_capacity_search_propagates_errors_other_than_the_heap_size() -> None:
@@ -341,11 +341,11 @@ def test_capacity_search_propagates_errors_other_than_the_heap_size() -> None:
         ),
         pytest.raises(ValueError, match="unsupported activation"),
     ):
-        _largest_max_tokens_per_rank.__wrapped__(_DSV41_FLASH_PROFILE, 4)
+        _largest_max_tokens_per_rank.__wrapped__(_DEEPSEEK_V41_FLASH_PROFILE, 4)
 
 
 def test_apply_refuses_more_rows_than_the_workspace_holds() -> None:
-    profile = _DSV41_FLASH_PROFILE
+    profile = _DEEPSEEK_V41_FLASH_PROFILE
     config = mock.Mock(max_tokens_per_rank=4)
     workspace = SimpleNamespace(config=config, heap=object(), inputs=None)
     state = _GluonPetitState(

@@ -2554,7 +2554,7 @@ def test_mxfp4_decode_write_preserves_direct_fp8_query(
 ) -> None:
     if not current_platform().is_blackwell:
         pytest.skip("direct FP8 query projection requires Blackwell")
-    from tokenspeed_kernel.ops.attention.dsv41.triton import (
+    from tokenspeed_kernel.ops.attention.deepseek_v41.triton import (
         index_k_layernorm_scatter_and_pack_query,
     )
 

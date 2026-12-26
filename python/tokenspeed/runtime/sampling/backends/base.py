@@ -210,7 +210,7 @@ class SamplingBackendConfig:
             random_seed=random_seed,
             tp_group=tp_group,
             enable_tp_sync=not server_args.disable_sampling_tp_sync,
-            enable_packed_verify=server_args.enable_dsv41_adaptive_dspark,
+            enable_packed_verify=server_args.enable_deepseek_v41_adaptive_dspark,
         )
 
 

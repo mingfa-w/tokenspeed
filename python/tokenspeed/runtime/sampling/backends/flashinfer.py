@@ -198,7 +198,7 @@ class FlashInferSamplingBackend(SamplingBackend):
 
     def __init__(self, config: SamplingBackendConfig) -> None:
         self._dspark_sampling = bool(
-            global_server_args_dict["enable_dsv41_adaptive_dspark"]
+            global_server_args_dict["enable_deepseek_v41_adaptive_dspark"]
             and config.enable_speculative_sampling
         )
         if self._dspark_sampling and (

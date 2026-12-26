@@ -31,7 +31,7 @@ def _request(mode: str, **parameters: object) -> BenchmarkRequest:
         family="residual",
         mode=mode,
         parameters={
-            "model_profile": "dsv41_flash_tp4",
+            "model_profile": "deepseek_v41_flash_tp4",
             "tokens": 192,
             "hc_mult": 4,
             "hidden_size": 5120,

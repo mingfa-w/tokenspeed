@@ -42,7 +42,7 @@ from unittest.mock import Mock
 
 import pytest
 import torch
-from tokenspeed_kernel.ops.attention import dsv41
+from tokenspeed_kernel.ops.attention import deepseek_v41
 from tokenspeed_kernel.platform import current_platform
 from torch import nn
 
@@ -342,7 +342,7 @@ def _window_backend(positions, cache, history, block, rows_per_page):
     """One stage's borrowed window over the block geometry ``dspark_block`` derives."""
     n = history.shape[0]
     anchors = torch.zeros(n, dtype=torch.int64, device=history.device)
-    _, _, _, request_indices, page, row, indices = dsv41.dspark_block(
+    _, _, _, request_indices, page, row, indices = deepseek_v41.dspark_block(
         anchors, anchors, history, 0, rows_per_page, 1, block
     )
     return _WindowAttention(
@@ -475,7 +475,7 @@ def test_window_attention_kernel_matches_reference():
     window field is strided like the LCM arena so the gather cannot rely on a
     flat view.
     """
-    from tokenspeed_kernel.ops.attention.dsv41.flash_mla import (
+    from tokenspeed_kernel.ops.attention.deepseek_v41.flash_mla import (
         is_flash_mla_v41_available,
     )
     from tokenspeed_kernel.platform import current_platform
@@ -532,7 +532,7 @@ def test_window_attention_kernel_matches_reference():
     kv = backend._workspace(
         swa, positions, rotary.cos_sin_cache, None, config.rms_norm_eps
     )
-    current = dsv41.dspark_rows(
+    current = deepseek_v41.dspark_rows(
         swa,
         None,
         None,
@@ -756,8 +756,8 @@ def test_draft_forward_graph_and_context_seeding(monkeypatch, sampled, hidden_si
             assert torch.isfinite(captured).all()
         graph.reset()
     with monkeypatch.context() as adaptive:
-        adaptive.setitem(global_server_args_dict, "enable_dsv41_adaptive_dspark", True)
-        adaptive.setitem(global_server_args_dict, "dsv41_dspark_min_batch_size", 1)
+        adaptive.setitem(global_server_args_dict, "enable_deepseek_v41_adaptive_dspark", True)
+        adaptive.setitem(global_server_args_dict, "deepseek_v41_dspark_min_batch_size", 1)
         _assert_adaptive_inputs_and_state(adapter)
         _assert_drafts_follow_their_rows(adapter, windows, pool, sampled=sampled)
 
@@ -1807,7 +1807,7 @@ def test_packed_grammar_mask_gather_uses_published_verify_rows():
 )
 def test_adaptive_v41_launch_contract(field, value):
     args = ServerArgs.__new__(ServerArgs)
-    args.enable_dsv41_adaptive_dspark = True
+    args.enable_deepseek_v41_adaptive_dspark = True
     args.speculative_algorithm = "DSPARK"
     args.sampling_backend = "greedy"
     args.enforce_eager = False
@@ -1817,24 +1817,24 @@ def test_adaptive_v41_launch_contract(field, value):
     if field is not None:
         setattr(args, field, value)
         with pytest.raises(ValueError):
-            args.validate_dsv41_adaptive_dspark()
+            args.validate_deepseek_v41_adaptive_dspark()
     else:
-        args.validate_dsv41_adaptive_dspark()
+        args.validate_deepseek_v41_adaptive_dspark()
     # With no opt-in, existing launch configurations incur no new restrictions.
-    args.enable_dsv41_adaptive_dspark = False
-    args.validate_dsv41_adaptive_dspark()
+    args.enable_deepseek_v41_adaptive_dspark = False
+    args.validate_deepseek_v41_adaptive_dspark()
     sonic_args = ServerArgs.__new__(ServerArgs)
-    sonic_args.enable_dsv41_adaptive_dspark = True
+    sonic_args.enable_deepseek_v41_adaptive_dspark = True
     sonic_args.speculative_algorithm = "DSPARK"
     sonic_args.sampling_backend = "sonic"
     sonic_args.enforce_eager = False
     sonic_args.disable_prefill_graph = True
     sonic_args.grammar_backend = "none"
     sonic_args.mapping = _mapping(0, 1, 1)
-    sonic_args.validate_dsv41_adaptive_dspark()
+    sonic_args.validate_deepseek_v41_adaptive_dspark()
     sonic_args.enable_speculative_sampling = True
     with pytest.raises(ValueError):
-        sonic_args.validate_dsv41_adaptive_dspark()
+        sonic_args.validate_deepseek_v41_adaptive_dspark()
 
 
 def _adaptive_dp_local_cli(sampling_backend: str) -> list[str]:
@@ -1848,7 +1848,7 @@ def _adaptive_dp_local_cli(sampling_backend: str) -> list[str]:
         "--moe-backend",
         "mega_moe",
         "--enable-dp-local-cuda-graph",
-        "--enable-dsv41-adaptive-dspark",
+        "--enable-deepseek_v41-adaptive-dspark",
         "--disable-prefill-graph",
         "--grammar-backend",
         "xgrammar",
@@ -1894,7 +1894,7 @@ def test_full_vocab_output_rejects_only_adaptive_dspark(
 ):
     argv = _adaptive_dp_local_cli(sampling_backend)
     if not adaptive:
-        argv.remove("--enable-dsv41-adaptive-dspark")
+        argv.remove("--enable-deepseek_v41-adaptive-dspark")
         argv.remove("--enable-dp-local-cuda-graph")
     argv += [
         "--full-vocab-top-k",
@@ -1903,12 +1903,12 @@ def test_full_vocab_output_rejects_only_adaptive_dspark(
         "blockwise",
     ]
     if adaptive and full_vocab_top_k:
-        with pytest.raises(ValueError, match="--enable-dsv41-adaptive-dspark"):
+        with pytest.raises(ValueError, match="--enable-deepseek_v41-adaptive-dspark"):
             prepare_server_args(argv)
     else:
         args = prepare_server_args(argv)
         assert args.full_vocab_top_k == full_vocab_top_k
-        assert args.enable_dsv41_adaptive_dspark is adaptive
+        assert args.enable_deepseek_v41_adaptive_dspark is adaptive
 
 
 @pytest.mark.parametrize(
@@ -2012,36 +2012,36 @@ def test_fine_verify_graph_capture_plan_and_keys():
 @pytest.fixture(autouse=True)
 def adaptive_test_small_batches(monkeypatch):
     # Small model fixtures exercise the adaptive path; serving defaults to 32.
-    monkeypatch.setitem(global_server_args_dict, "dsv41_dspark_min_batch_size", 1)
+    monkeypatch.setitem(global_server_args_dict, "deepseek_v41_dspark_min_batch_size", 1)
 
 
 @pytest.mark.parametrize("minimum", [0, -1, True, 1.5])
 def test_invalid_adaptive_minimum_batch_size(minimum):
     args = ServerArgs(model="unused", disaggregation_mode="null")
-    args.dsv41_dspark_min_batch_size = minimum
+    args.deepseek_v41_dspark_min_batch_size = minimum
     with pytest.raises(ValueError, match="minimum batch size"):
-        args.validate_dsv41_adaptive_dspark()
+        args.validate_deepseek_v41_adaptive_dspark()
 
 
 def test_budget_switch_validation_is_repeatable():
     args = ServerArgs.__new__(ServerArgs)
-    args.enable_dsv41_adaptive_dspark = True
+    args.enable_deepseek_v41_adaptive_dspark = True
     args.speculative_algorithm = "DSPARK"
     args.sampling_backend = "greedy"
     args.disable_prefill_graph = True
     args.grammar_backend = "none"
     args.mapping = _mapping(0, 1, 1)
-    args.validate_dsv41_adaptive_dspark()
-    args.validate_dsv41_adaptive_dspark()
-    assert args.enable_dsv41_adaptive_dspark is True
-    assert args.dsv41_dspark_min_batch_size == 32
+    args.validate_deepseek_v41_adaptive_dspark()
+    args.validate_deepseek_v41_adaptive_dspark()
+    assert args.enable_deepseek_v41_adaptive_dspark is True
+    assert args.deepseek_v41_dspark_min_batch_size == 32
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA unavailable")
 @torch.inference_mode()
 def test_budget_allocation_graphs_are_prepared_and_reused(tmp_path, monkeypatch):
     """Verify budget graphs are prepared, reused, cached, and invalidated."""
-    from tokenspeed_kernel.ops.attention.dsv41 import verify_layout
+    from tokenspeed_kernel.ops.attention.deepseek_v41 import verify_layout
 
     drafter = object.__new__(DeepseekV41DSpark)
     drafter.dp_local_graph = False
@@ -2096,7 +2096,7 @@ def test_budget_allocation_graphs_are_prepared_and_reused(tmp_path, monkeypatch)
     graphs = dict(drafter._verify_budget_graphs)
     drafter.capture_round_graphs(4, stream=stream, pool=pool)
     assert drafter._verify_budget_graphs == graphs
-    oversized_bs = dsv41.VERIFY_LAYOUT_MAX_TOKENS // drafter.spec_num_tokens + 1
+    oversized_bs = deepseek_v41.VERIFY_LAYOUT_MAX_TOKENS // drafter.spec_num_tokens + 1
     drafter.capture_round_graphs(oversized_bs, stream=stream, pool=pool)
     assert oversized_bs not in drafter._verify_budget_buffers
     assert drafter.decode_graph_query_capacities(oversized_bs) == (
@@ -2279,7 +2279,7 @@ def test_sonic_dspark_server_args_allow_fixed_width_sampled_verification():
             ]
         )
         assert args.enable_speculative_sampling is True
-        assert args.enable_dsv41_adaptive_dspark is False
+        assert args.enable_deepseek_v41_adaptive_dspark is False
         assert args.sampling_backend == "sonic"
         assert args.mapping.attn.dp_size == 16
         assert args.mapping.attn.tp_size == 1
@@ -2453,7 +2453,7 @@ def test_sonic_fixed_width_dspark_drafter_runs_sampled_and_cuda_graph(monkeypatc
     config.q_lora_rank = 128
     config.num_attention_heads = config.o_groups = 2
     monkeypatch.setitem(global_server_args_dict, "ep_num_redundant_experts", 0)
-    monkeypatch.setitem(global_server_args_dict, "enable_dsv41_adaptive_dspark", False)
+    monkeypatch.setitem(global_server_args_dict, "enable_deepseek_v41_adaptive_dspark", False)
     with torch.device("cuda:0"):
         adapter = DeepseekV41ForCausalLMDSpark(
             SimpleNamespace(text_config=config), _mapping(0, 1, 1), _quant()
@@ -2767,7 +2767,7 @@ def test_dspark_warmup_extend_compiles_anchors_and_rows(monkeypatch):
     """
     import importlib.util
 
-    from tokenspeed_kernel.ops.attention.dsv41.triton import (
+    from tokenspeed_kernel.ops.attention.deepseek_v41.triton import (
         _dspark_anchors_kernel,
         _dspark_rows_kernel,
     )
@@ -2835,7 +2835,7 @@ def test_dspark_warmup_extend_compiles_anchors_and_rows(monkeypatch):
     pool = SimpleNamespace(dspark_kv=lambda stage: windows[stage])
     with helper.assert_no_triton_compile(_dspark_anchors_kernel, _dspark_rows_kernel):
         next_tokens = torch.empty((1, 6), dtype=torch.int32, device=device)
-        dsv41.dspark_anchors(
+        deepseek_v41.dspark_anchors(
             torch.tensor([5], dtype=torch.int32, device=device),
             torch.tensor([1], dtype=torch.int32, device=device),
             torch.zeros((0,), dtype=torch.int64, device=device),
@@ -2847,7 +2847,7 @@ def test_dspark_warmup_extend_compiles_anchors_and_rows(monkeypatch):
             decode_query_indptr=None,
         )
         assert (next_tokens == 5).all()
-        dsv41.dspark_anchors(
+        deepseek_v41.dspark_anchors(
             torch.tensor([1, 2, 3, 4, 5, 6], dtype=torch.int32, device=device),
             torch.tensor([2], dtype=torch.int32, device=device),
             torch.tensor([10, 11], dtype=torch.int64, device=device),

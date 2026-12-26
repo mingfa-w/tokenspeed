@@ -897,7 +897,7 @@ def _wrap_deepseek_tokenizer(
         def get_added_vocab(self) -> dict[str, int]:
             return added_vocab.copy()
 
-    _DeepseekTokenizer.__name__ = f"DSV41{tokenizer.__class__.__name__}"
+    _DeepseekTokenizer.__name__ = f"DEEPSEEK_V41{tokenizer.__class__.__name__}"
     wrapped_tokenizer.__class__ = _DeepseekTokenizer
     return wrapped_tokenizer
 

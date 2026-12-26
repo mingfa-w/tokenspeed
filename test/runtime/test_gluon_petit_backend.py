@@ -476,7 +476,7 @@ def _model_config(architecture: str, hf_config: PretrainedConfig) -> SimpleNames
 
 # DeepseekV41TextConfig has no defaults; these are the DeepSeek-V4.1-Flash
 # checkpoint's text_config values.
-_DSV41_FLASH_TEXT = DeepseekV41TextConfig(
+_DEEPSEEK_V41_FLASH_TEXT = DeepseekV41TextConfig(
     n_routed_experts=384,
     num_experts_per_tok=6,
     hidden_size=5120,
@@ -484,12 +484,12 @@ _DSV41_FLASH_TEXT = DeepseekV41TextConfig(
     dspark_n_routed_experts=128,
     dspark_num_experts_per_tok=3,
 )
-_DSV41_FLASH = _model_config(
-    "DeepseekV41ForCausalLM", PretrainedConfig(text_config=_DSV41_FLASH_TEXT)
+_DEEPSEEK_V41_FLASH = _model_config(
+    "DeepseekV41ForCausalLM", PretrainedConfig(text_config=_DEEPSEEK_V41_FLASH_TEXT)
 )
 # The draft worker's config names the DSpark class over the same text_config.
-_DSV41_FLASH_DSPARK = _model_config(
-    "DeepseekV41ForCausalLMDSpark", PretrainedConfig(text_config=_DSV41_FLASH_TEXT)
+_DEEPSEEK_V41_FLASH_DSPARK = _model_config(
+    "DeepseekV41ForCausalLMDSpark", PretrainedConfig(text_config=_DEEPSEEK_V41_FLASH_TEXT)
 )
 
 
@@ -539,7 +539,7 @@ def cdna4():
 )
 def test_petit_caps_an_unset_chunk_at_its_capacity(cdna4, ep_size, overrides, expected):
     args = _chunk_args(ep_size=ep_size, **overrides)
-    resolve_chunked_prefill_size(args, _DSV41_FLASH, _DSV41_FLASH_DSPARK)
+    resolve_chunked_prefill_size(args, _DEEPSEEK_V41_FLASH, _DEEPSEEK_V41_FLASH_DSPARK)
     assert args.chunked_prefill_size == expected
 
 
@@ -552,7 +552,7 @@ def test_petit_validates_the_filled_chunk(cdna4) -> None:
     with pytest.raises(
         ValueError, match=r"at most half of --chunked-prefill-size \(7808\)"
     ):
-        resolve_chunked_prefill_size(args, _DSV41_FLASH, None)
+        resolve_chunked_prefill_size(args, _DEEPSEEK_V41_FLASH, None)
 
 
 def test_petit_leaves_the_chunk_off_cdna4() -> None:
@@ -563,14 +563,14 @@ def test_petit_leaves_the_chunk_off_cdna4() -> None:
         "current_platform",
         return_value=SimpleNamespace(is_cdna4=False),
     ):
-        resolve_chunked_prefill_size(args, _DSV41_FLASH, None)
+        resolve_chunked_prefill_size(args, _DEEPSEEK_V41_FLASH, None)
     assert args.chunked_prefill_size == 8192
 
 
 @pytest.mark.parametrize("chunk", [4096, 7808])
 def test_petit_keeps_an_explicit_chunk_that_fits(cdna4, chunk) -> None:
     args = _chunk_args(ep_size=4, chunk=chunk)
-    resolve_chunked_prefill_size(args, _DSV41_FLASH, None)
+    resolve_chunked_prefill_size(args, _DEEPSEEK_V41_FLASH, None)
     assert args.chunked_prefill_size == chunk
 
 
@@ -578,10 +578,10 @@ def test_petit_refuses_an_explicit_chunk_above_its_capacity(cdna4) -> None:
     with pytest.raises(
         ValueError,
         match="--chunked-prefill-size 8192: Gluon Petit MegaMoE fits at most "
-        "7808 tokens per rank for dsv41_flash at EP4",
+        "7808 tokens per rank for deepseek_v41_flash at EP4",
     ):
         resolve_chunked_prefill_size(
-            _chunk_args(ep_size=4, chunk=8192), _DSV41_FLASH, None
+            _chunk_args(ep_size=4, chunk=8192), _DEEPSEEK_V41_FLASH, None
         )
 
 
@@ -589,14 +589,14 @@ def test_petit_refuses_a_decode_batch_above_its_capacity(cdna4) -> None:
     # 8192 requests over 4 ranks x 6 verify tokens = 12288 rows per rank.
     args = _chunk_args(ep_size=4, max_num_seqs=8192)
     with pytest.raises(ValueError, match="decode batch needs 12288.*--max-num-seqs"):
-        resolve_chunked_prefill_size(args, _DSV41_FLASH, None)
+        resolve_chunked_prefill_size(args, _DEEPSEEK_V41_FLASH, None)
 
 
 @pytest.mark.parametrize(
     "model_config,ep_size,profile",
     [
         # The DSpark draft swaps in its own expert count and top-k.
-        (_DSV41_FLASH_DSPARK, 4, "dsv41_flash_dspark"),
+        (_DEEPSEEK_V41_FLASH_DSPARK, 4, "deepseek_v41_flash_dspark"),
         # Kimi K3's and GPT-OSS's config classes default to their checkpoints;
         # K3's routed experts run at its latent routed_expert_hidden_size.
         (
@@ -622,8 +622,8 @@ def test_petit_capacity_skips_a_draft_without_routed_experts(cdna4) -> None:
     eagle = _model_config("LlamaForCausalLMEagle3", PretrainedConfig())
     args = _chunk_args(ep_size=4)
     assert gluon_petit_model_capacity(
-        args, _DSV41_FLASH, eagle
-    ) == gluon_petit_model_capacity(args, _DSV41_FLASH, None)
+        args, _DEEPSEEK_V41_FLASH, eagle
+    ) == gluon_petit_model_capacity(args, _DEEPSEEK_V41_FLASH, None)
 
 
 def test_petit_capacity_is_the_smallest_among_the_served_models(cdna4) -> None:
@@ -631,9 +631,9 @@ def test_petit_capacity_is_the_smallest_among_the_served_models(cdna4) -> None:
     # either one in the draft's place decides the capacity.
     args = _chunk_args(ep_size=4)
     assert (
-        gluon_petit_model_capacity(args, _DSV41_FLASH, _DSV41_FLASH_DSPARK).profile
-        == gluon_petit_model_capacity(args, _DSV41_FLASH_DSPARK, _DSV41_FLASH).profile
-        == "dsv41_flash"
+        gluon_petit_model_capacity(args, _DEEPSEEK_V41_FLASH, _DEEPSEEK_V41_FLASH_DSPARK).profile
+        == gluon_petit_model_capacity(args, _DEEPSEEK_V41_FLASH_DSPARK, _DEEPSEEK_V41_FLASH).profile
+        == "deepseek_v41_flash"
     )
 
 
@@ -654,4 +654,4 @@ def test_petit_refuses_a_shape_it_does_not_serve(cdna4) -> None:
         match=r"no profile for RoutedExpertShape\(num_experts=384, top_k=6, "
         r"hidden_size=5120, intermediate_size=2304\) at EP2",
     ):
-        resolve_chunked_prefill_size(_chunk_args(ep_size=2), _DSV41_FLASH, None)
+        resolve_chunked_prefill_size(_chunk_args(ep_size=2), _DEEPSEEK_V41_FLASH, None)

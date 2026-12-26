@@ -28,7 +28,7 @@ import torch
 from tokenspeed_kernel.ops.attention.dsa._triton.index_candidates import (
     compact_index_pages,
 )
-from tokenspeed_kernel.ops.attention.dsv41.triton import pack_index_queries
+from tokenspeed_kernel.ops.attention.deepseek_v41.triton import pack_index_queries
 from tokenspeed_kernel.platform import current_platform, pdl_enabled
 from tokenspeed_kernel.profiling import ShapeCapture, kernel_scope
 from tokenspeed_kernel.registry import KernelRegistry

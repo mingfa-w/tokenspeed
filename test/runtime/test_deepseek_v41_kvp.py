@@ -243,7 +243,7 @@ def test_kvp_decode_refresh_has_no_host_history_plan(
     backend.set_cache_pool(pool)
     backend.init_cuda_graph_state(2, max_tokens_per_req=width, overlap_schedule_depth=1)
     tables = _tables("cpu")
-    from tokenspeed_kernel.ops.attention import dsv41
+    from tokenspeed_kernel.ops.attention import deepseek_v41
 
     import tokenspeed.runtime.layers.attention.backends.specific.deepseek_v41 as backend_module
 
@@ -297,17 +297,17 @@ def test_kvp_decode_refresh_has_no_host_history_plan(
         lens.zero_()
 
     monkeypatch.setattr(
-        dsv41,
+        deepseek_v41,
         "local_index_supported",
         lambda q, cache, candidates: local_reindex and candidates is not None,
     )
-    monkeypatch.setattr(dsv41, "index_candidates", local_candidates)
-    monkeypatch.setattr(dsv41, "merge_index_candidates", merge)
+    monkeypatch.setattr(deepseek_v41, "index_candidates", local_candidates)
+    monkeypatch.setattr(deepseek_v41, "merge_index_candidates", merge)
     monkeypatch.setattr(
         backend_module, "all_gather", lambda x, group, dim: torch.cat([x, x], dim=dim)
     )
     monkeypatch.setattr(backend_module, "gather_decode_history", history)
-    monkeypatch.setattr(dsv41, "index_topk", select)
+    monkeypatch.setattr(deepseek_v41, "index_topk", select)
     for lengths in ([130, 65], [7], []):
         backend.refresh_decode_metadata(
             2,
@@ -388,7 +388,7 @@ def test_local_decode_selection_reuse_and_refresh(rank, monkeypatch):
     from dataclasses import replace
     from test.runtime.test_deepseek_v41_cache import _pool, _recipe, _tables
 
-    from tokenspeed_kernel.ops.attention import dsv41
+    from tokenspeed_kernel.ops.attention import deepseek_v41
 
     from tokenspeed.runtime.execution.forward_batch_info import ForwardMode
     from tokenspeed.runtime.layers.attention.backends.specific.deepseek_v41 import (
@@ -420,8 +420,8 @@ def test_local_decode_selection_reuse_and_refresh(rank, monkeypatch):
             out[i, : int(valid[i].sum())] = slots[i, valid[i]]
         return out, valid.sum(-1).int()
 
-    monkeypatch.setattr(dsv41, "compact_slots", compact)
-    monkeypatch.setattr(dsv41, "new_attention_schedule", object)
+    monkeypatch.setattr(deepseek_v41, "compact_slots", compact)
+    monkeypatch.setattr(deepseek_v41, "new_attention_schedule", object)
     slots = torch.tensor([[64, 128, 192, -1], [256, -1, -1, -1]])
     lengths = torch.tensor([3, 1], dtype=torch.int32)
     swa = torch.tensor([128, 64], dtype=torch.int32)

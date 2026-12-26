@@ -403,7 +403,7 @@ and returns None where no kernel serves the weights, so callers keep their
 dequantized BF16 path. `has_grouped_fp8_projection` answers the same question
 from the device and shape alone, before any weight is loaded. The DeepGEMM
 kernel (SM100/SM103) takes activation scales packed four per int32, MN-major
-and TMA-aligned, which is what `dsv41.rope_quantize_fp8_grouped` writes.
+and TMA-aligned, which is what `deepseek_v41.rope_quantize_fp8_grouped` writes.
 `grouped_fp8_projection_quantize_fp8` instead writes E4M3 codes of the
 BF16-rounded result with packed scales in that same layout, which
 `fp8_projection` (a dense E4M3 GEMM, `prepare_fp8_projection` for its weight

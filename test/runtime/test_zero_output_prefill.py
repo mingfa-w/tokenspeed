@@ -244,7 +244,7 @@ def test_nan_and_oov_map_to_original_decode_rows():
 
 def test_dspark_anchors_do_not_read_or_write_incomplete_prefill():
     anchors = load_symbol(
-        "tokenspeed-kernel/python/tokenspeed_kernel/ops/attention/dsv41/__init__.py",
+        "tokenspeed-kernel/python/tokenspeed_kernel/ops/attention/deepseek_v41/__init__.py",
         "dspark_anchors",
     )
     next_tokens = torch.full((3, 3), -7, dtype=torch.int32)

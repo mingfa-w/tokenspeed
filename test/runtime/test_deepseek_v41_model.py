@@ -6707,7 +6707,7 @@ def test_ratio1_wkv_weights_proj_in_place_refresh_and_parity(device):
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
 @torch.inference_mode()
-def test_dsv41_prefill_aux_overlap_and_capture_match_eager(monkeypatch):
+def test_deepseek_v41_prefill_aux_overlap_and_capture_match_eager(monkeypatch):
     """Verify aux_stream overlap and breakable capture match serial eager."""
     from tokenspeed.runtime.execution.breakable_cuda_graph import (
         BreakableCapture,

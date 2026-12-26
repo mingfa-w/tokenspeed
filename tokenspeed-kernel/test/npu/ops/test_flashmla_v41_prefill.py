@@ -26,7 +26,7 @@ import torch
 
 pytest.importorskip("torch_npu")
 pytest.importorskip("flash_mla")
-from tokenspeed_kernel.ops.attention.dsv41 import selected_attention
+from tokenspeed_kernel.ops.attention.deepseek_v41 import selected_attention
 from tokenspeed_kernel.platform import current_platform
 
 pytestmark = pytest.mark.skipif(
@@ -79,20 +79,20 @@ def test_compact_prefill(heads, with_sink):
 
 
 def test_paged_decode_uses_both_cache_fields():
-    from tokenspeed_kernel.numerics.torch.attention.dsv41 import (
-        torch_dsv41_cache_quantize,
+    from tokenspeed_kernel.numerics.torch.attention.deepseek_v41 import (
+        torch_deepseek_v41_cache_quantize,
     )
-    from tokenspeed_kernel.ops.attention import dsv41
+    from tokenspeed_kernel.ops.attention import deepseek_v41
 
     rng = torch.Generator().manual_seed(339)
     fields = []
     keys = []
     for fmt, size in (("swa", 528), ("global", 288)):
         source = torch.randn(80, 512, generator=rng).bfloat16()
-        _, decoded = torch_dsv41_cache_quantize(source, fmt)
+        _, decoded = torch_deepseek_v41_cache_quantize(source, fmt)
         cache = torch.zeros((3, 64, size), device="npu", dtype=torch.uint8)
         slots = torch.arange(80, device="npu") + 64
-        dsv41.cache_scatter(source.npu(), cache, slots, fmt)
+        deepseek_v41.cache_scatter(source.npu(), cache, slots, fmt)
         selection = (torch.arange(128).expand(2, -1) + 64).int().clone()
         selection[0, 13:] = -1
         selection[1, 22:] = -1
@@ -101,14 +101,14 @@ def test_paged_decode_uses_both_cache_fields():
         keys.append(decoded)
     q = (torch.randn(2, 64, 512, generator=rng) * 0.3).bfloat16()
     sink = torch.full((64,), 2.0)
-    out = dsv41.selected_attention(
+    out = deepseek_v41.selected_attention(
         q.npu(),
         *fields,
         sink.npu(),
         512**-0.5,
         None,
         8,
-        dsv41.new_attention_schedule(),
+        deepseek_v41.new_attention_schedule(),
         None,
         None,
         lse=None

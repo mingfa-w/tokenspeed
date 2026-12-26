@@ -32,7 +32,7 @@ import pytest
         "tokenspeed_kernel.ops.kvcache.triton",
         "tokenspeed_kernel.ops.attention.prologue",
         "tokenspeed_kernel.ops.attention.dsa",
-        "tokenspeed_kernel.ops.attention.dsv41",
+        "tokenspeed_kernel.ops.attention.deepseek_v41",
     ],
 )
 def test_attention_import_order(module):

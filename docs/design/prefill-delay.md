@@ -166,7 +166,7 @@ for it, must leave slots free.
 
 ## Optional short-prompt batching on a dedicated prefill replica
 
-On the disaggregated 910B path, setting `TS_DSV41_PREFILL_BURST=1` on
+On the disaggregated 910B path, setting `TS_DEEPSEEK_V41_PREFILL_BURST=1` on
 the frontend owner enables a separate admission window. Leave it unset
 to disable. This requires the prefill role, no attention DP or PP, zero
 in-flight depth, no EPD receive or configured prefill delay, and no
@@ -212,7 +212,7 @@ change low-precision reduction order even at temperature zero.
 
 ### Decode polling for disaggregated 910B service
 
-Set `TS_DSV41_DECODE_POLL=1` on every Decode worker to shorten the
+Set `TS_DEEPSEEK_V41_DECODE_POLL=1` on every Decode worker to shorten the
 receive timeout of idle DP peers while another rank has a live request
 and the last round had no forward. The timeout changes from 10 ms to
 1 ms. A fully idle group goes back to 10 ms. This is opt-in and

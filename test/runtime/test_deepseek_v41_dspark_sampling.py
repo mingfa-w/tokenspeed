@@ -123,7 +123,7 @@ def test_fused_sampled_markov_matches_reference_with_filters_and_graph_replay(
 
     if not current_platform().is_nvidia:
         pytest.skip("FlashInferSamplingBackend sampled DSpark requires NVIDIA CUDA")
-    monkeypatch.setitem(global_server_args_dict, "enable_dsv41_adaptive_dspark", True)
+    monkeypatch.setitem(global_server_args_dict, "enable_deepseek_v41_adaptive_dspark", True)
     monkeypatch.setitem(
         global_server_args_dict, "speculative_rejection_sample_method", "standard"
     )

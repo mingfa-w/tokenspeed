@@ -52,7 +52,7 @@ if not has_optional_package("deep_gemm"):
 
 from tokenspeed_kernel.ops.attention import dsa as dsa_ops  # noqa: E402
 from tokenspeed_kernel.ops.attention.dsa import deep_gemm as dsa_deep_gemm  # noqa: E402
-from tokenspeed_kernel.ops.attention.dsv41.triton import (  # noqa: E402
+from tokenspeed_kernel.ops.attention.deepseek_v41.triton import (  # noqa: E402
     cache_pack,
     cache_unpack,
 )

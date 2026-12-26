@@ -74,7 +74,7 @@ from weakref import WeakKeyDictionary, WeakValueDictionary
 
 import torch
 import torch.nn.functional as F
-from tokenspeed_kernel.ops.attention.dsv41 import (
+from tokenspeed_kernel.ops.attention.deepseek_v41 import (
     IndexKeyInput,
     IndexQueryInput,
     allocate_fp8_output,

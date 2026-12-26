@@ -40,11 +40,11 @@ from tokenspeed.runtime.utils.server_args import prepare_server_args
 
 
 @pytest.mark.parametrize(
-    "flag", ["enable_dsv41_adaptive_dspark", "enable_dp_local_cuda_graph"]
+    "flag", ["enable_deepseek_v41_adaptive_dspark", "enable_dp_local_cuda_graph"]
 )
 def test_adaptive_opt_in_requires_v41_model(monkeypatch, flag):
     model = nn.Linear(1, 1)
-    monkeypatch.setitem(global_server_args_dict, "enable_dsv41_adaptive_dspark", False)
+    monkeypatch.setitem(global_server_args_dict, "enable_deepseek_v41_adaptive_dspark", False)
     monkeypatch.setitem(global_server_args_dict, "enable_dp_local_cuda_graph", False)
     assert get_drafter_impl("DSPARK", model) is DSpark
     monkeypatch.setitem(global_server_args_dict, flag, True)
@@ -55,9 +55,9 @@ def test_adaptive_opt_in_requires_v41_model(monkeypatch, flag):
 @pytest.mark.parametrize(
     "option,value",
     [
-        ("--dsv41-dspark-confidence-threshold", "0"),
-        ("--dsv41-dspark-verify-costs", "costs.json"),
-        ("--dsv41-dspark-verify-graph-token-step", "16"),
+        ("--deepseek_v41-dspark-confidence-threshold", "0"),
+        ("--deepseek_v41-dspark-verify-costs", "costs.json"),
+        ("--deepseek_v41-dspark-verify-graph-token-step", "16"),
     ],
 )
 def test_removed_experimental_options_are_rejected(option, value):
@@ -93,7 +93,7 @@ def test_native_drafter_query_capacity(bs, width):
 
 @pytest.mark.parametrize("width", [4, 6])
 def test_oversized_adaptive_buckets_keep_native_capture(width):
-    from tokenspeed_kernel.ops.attention.dsv41 import VERIFY_LAYOUT_MAX_TOKENS
+    from tokenspeed_kernel.ops.attention.deepseek_v41 import VERIFY_LAYOUT_MAX_TOKENS
 
     drafter = DeepseekV41DSpark.__new__(DeepseekV41DSpark)
     drafter.dp_local_graph = False

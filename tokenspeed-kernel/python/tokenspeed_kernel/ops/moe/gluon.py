@@ -3427,8 +3427,8 @@ _KIMI_K3_PROFILE = _Profile(
     has_bias=False,
     activation="situ",
 )
-_DSV41_FLASH_PROFILE = _Profile(
-    name="dsv41_flash",
+_DEEPSEEK_V41_FLASH_PROFILE = _Profile(
+    name="deepseek_v41_flash",
     num_experts=384,
     top_k=6,
     model_dim=5120,
@@ -3438,8 +3438,8 @@ _DSV41_FLASH_PROFILE = _Profile(
     activation="silu_clamped",
     world_sizes=frozenset({4, 8}),
 )
-_DSV41_FLASH_DSPARK_PROFILE = _Profile(
-    name="dsv41_flash_dspark",
+_DEEPSEEK_V41_FLASH_DSPARK_PROFILE = _Profile(
+    name="deepseek_v41_flash_dspark",
     num_experts=128,
     top_k=3,
     model_dim=5120,
@@ -3463,8 +3463,8 @@ _PROFILES = (
     _GPT_OSS_120B_PROFILE,
     _DSV4_PROFILE,
     _KIMI_K3_PROFILE,
-    _DSV41_FLASH_PROFILE,
-    _DSV41_FLASH_DSPARK_PROFILE,
+    _DEEPSEEK_V41_FLASH_PROFILE,
+    _DEEPSEEK_V41_FLASH_DSPARK_PROFILE,
     _MUSE_SPARK_PROFILE,
 )
 # Union over profiles, for checks made before the model is known: kernel
@@ -3543,7 +3543,7 @@ class GluonPetitCapacity(NamedTuple):
 
     Attributes:
         profile: Name of the Petit profile that serves the shape, such as
-            ``"dsv41_flash"``.
+            ``"deepseek_v41_flash"``.
         max_tokens_per_rank: Most tokens one rank may send per call, a
             multiple of Petit's 32-row sorted-token block.
     """

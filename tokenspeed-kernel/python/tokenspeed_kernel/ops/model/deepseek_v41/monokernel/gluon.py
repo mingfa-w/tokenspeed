@@ -41,10 +41,10 @@ if importlib.util.find_spec("tokenspeed_kernel_amd") is not None:
         _extract_gluon_raw_w,
     )
     from tokenspeed_kernel_amd.ops.gfx950.monokernel.deepseek_v41 import (
-        dims as _dsv41_dims,
+        dims as _deepseek_v41_dims,
     )
     from tokenspeed_kernel_amd.ops.gfx950.monokernel.deepseek_v41 import (
-        layer as _dsv41_layer,
+        layer as _deepseek_v41_layer,
     )
 
     _GFX950 = CapabilityRequirement(
@@ -53,16 +53,16 @@ if importlib.util.find_spec("tokenspeed_kernel_amd") is not None:
         vendors=frozenset({"amd"}),
     )
     _SIGNATURES = format_signatures("h", "dense", {torch.bfloat16})
-    _TRAITS = {"rows": frozenset(range(1, _dsv41_layer.MAX_ROWS + 1))}
+    _TRAITS = {"rows": frozenset(range(1, _deepseek_v41_layer.MAX_ROWS + 1))}
     # The constants the kernel bakes in.
     _CONSTANTS = {
-        "rms_eps": _dsv41_layer.RMS_EPS,
-        "hc_eps": _dsv41_layer.HC_EPS,
+        "rms_eps": _deepseek_v41_layer.RMS_EPS,
+        "hc_eps": _deepseek_v41_layer.HC_EPS,
         "sinkhorn_iters": 20,
-        "routed_scale": _dsv41_dims.ROUTED_SCALE,
+        "routed_scale": _deepseek_v41_dims.ROUTED_SCALE,
         # Plain SwiGLU: the MoE layer leaves alpha and beta unset.
-        "swiglu": (None, _dsv41_dims.SWIGLU_LIMIT, None),
-        "top_k": _dsv41_dims.TOP_K,
+        "swiglu": (None, _deepseek_v41_dims.SWIGLU_LIMIT, None),
+        "top_k": _deepseek_v41_dims.TOP_K,
         "hash_routing": False,
     }
 
@@ -90,7 +90,7 @@ if importlib.util.find_spec("tokenspeed_kernel_amd") is not None:
         w13, s13, w2, s2 = t["shared"]
         H = norm.shape[0]
         inter = w13.shape[0] // 2
-        E = _dsv41_dims.EXPERTS
+        E = _deepseek_v41_dims.EXPERTS
         _require(fn.dtype == torch.float32 and fn.shape == (24, 4 * H), "hc_fn")
         _require(scale.dtype == torch.float32 and scale.shape == (3,), "hc_scale")
         _require(base.dtype == torch.float32 and base.shape == (24,), "hc_base")
@@ -133,7 +133,7 @@ if importlib.util.find_spec("tokenspeed_kernel_amd") is not None:
             _require(tensor.is_contiguous(), "a weight is not contiguous")
         tail = t.get("tail")
         if tail is not None:
-            _require(tail["rms_eps"] == _dsv41_layer.RMS_EPS, "next norm's rms_eps")
+            _require(tail["rms_eps"] == _deepseek_v41_layer.RMS_EPS, "next norm's rms_eps")
             tail = (tail["hc_fn"], tail["hc_scale"], tail["hc_base"], tail["norm"])
             for tensor, like in zip(tail, (fn, scale, base, norm)):
                 _require(
@@ -143,7 +143,7 @@ if importlib.util.find_spec("tokenspeed_kernel_amd") is not None:
                     "the next layer's attention boundary",
                 )
         return _Weights(
-            dims=_dsv41_dims.Dims(hidden=H, inter=inter, world=world),
+            dims=_deepseek_v41_dims.Dims(hidden=H, inter=inter, world=world),
             hc=(fn, scale, base),
             norm_ops=(norm,),
             router_ops=(gate, bias),
@@ -218,7 +218,7 @@ if importlib.util.find_spec("tokenspeed_kernel_amd") is not None:
         """
         weights = _pack(tensors, world)
         # Every row count lays the mailbox out alike; the widest needs the most.
-        plan = _dsv41_layer.ffn_plan(
+        plan = _deepseek_v41_layer.ffn_plan(
             weights.dims, max_rows, 1, weights.tail is not None
         )
         return weights, plan.scratch_pairs
@@ -263,8 +263,8 @@ if importlib.util.find_spec("tokenspeed_kernel_amd") is not None:
         """
         tail = tail_outputs is not None
         _require(not tail or weights.tail is not None, "no next layer's boundary")
-        plan = _dsv41_layer.ffn_plan(weights.dims, attn_part.shape[0], 1, tail)
-        _dsv41_layer.launch_gluon_deepseek_v41_ffn_gfx950(
+        plan = _deepseek_v41_layer.ffn_plan(weights.dims, attn_part.shape[0], 1, tail)
+        _deepseek_v41_layer.launch_gluon_deepseek_v41_ffn_gfx950(
             plan,
             scratch=scratch,
             step=step,
@@ -320,7 +320,7 @@ if importlib.util.find_spec("tokenspeed_kernel_amd") is not None:
         res = torch.empty(rows, 4, H, dtype=torch.bfloat16, device=device)
         mix = torch.empty(rows, 4, dtype=torch.float32, device=device)
         comb = torch.empty(rows, 4, 4, dtype=torch.float32, device=device)
-        plan = _dsv41_layer.ffn_plan(weights.dims, rows, 1, tail)
+        plan = _deepseek_v41_layer.ffn_plan(weights.dims, rows, 1, tail)
         seam_ops = _seam_ops(weights, part, res, mix, comb, mix, (res, mix, mix, comb))
         if tail:
             fn, scale, base = weights.hc
@@ -331,9 +331,9 @@ if importlib.util.find_spec("tokenspeed_kernel_amd") is not None:
                 torch.empty(rows, H // 32, dtype=torch.uint8, device=device),
             )
         else:
-            tail_ops = _dsv41_layer.unread_tail_ops(seam_ops, weights.norm_ops)
+            tail_ops = _deepseek_v41_layer.unread_tail_ops(seam_ops, weights.norm_ops)
         compile_ahead(
-            _dsv41_layer.gluon_deepseek_v41_ffn_gfx950,
+            _deepseek_v41_layer.gluon_deepseek_v41_ffn_gfx950,
             torch.empty(16, dtype=torch.int64, device=device),
             torch.zeros(1, dtype=torch.int32, device=device),
             0,
@@ -348,8 +348,8 @@ if importlib.util.find_spec("tokenspeed_kernel_amd") is not None:
             None,
             plan.key,
             rank,
-            _dsv41_layer.RMS_EPS,
-            _dsv41_layer.HC_EPS,
-            num_warps=_dsv41_layer.NUM_WARPS,
+            _deepseek_v41_layer.RMS_EPS,
+            _deepseek_v41_layer.HC_EPS,
+            num_warps=_deepseek_v41_layer.NUM_WARPS,
             **extern_compile_options(),
         )

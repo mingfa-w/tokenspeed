@@ -26,7 +26,7 @@ import torch
 from tokenspeed_kernel.ops.attention.dsa.triton import (
     index_k_layernorm_fp8_scatter_and_quantize_query,
 )
-from tokenspeed_kernel.ops.attention.dsv41.triton import (
+from tokenspeed_kernel.ops.attention.deepseek_v41.triton import (
     index_k_layernorm_scatter_and_pack_query,
 )
 from tokenspeed_kernel.ops.attention.prologue.types import RopeStyle

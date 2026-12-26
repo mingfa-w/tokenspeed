@@ -1851,7 +1851,7 @@ inside the core, costs more than either core.
 ### DeepSeek V4.1 dense prefill
 
 The gfx950 and gfx1250 packages provide dense-workspace selected prefill
-(`dsv41_dense_prefill`), which DeepSeek V4.1 calls for its dense-workspace prefill.
+(`deepseek_v41_dense_prefill`), which DeepSeek V4.1 calls for its dense-workspace prefill.
 
 #### Contract
 
@@ -2324,17 +2324,17 @@ prefill: workspace rows ascending), the same set as `"selection"`.
 ### DeepSeek V4.1 CSA2 index selection
 
 CSA2 picks, for each query, the KV rows its sparse attention reads. The
-`tokenspeed-kernel` adapter (`run_dsv41_csa2_index_topk`) owns query
+`tokenspeed-kernel` adapter (`run_deepseek_v41_csa2_index_topk`) owns query
 preparation, validation and tiling, and runs two steps per query tile: a
 scorer writes one row of FP32 logits per query, one per candidate column, and
 a selector turns each row into that query's sorted list of logical KV row ids.
-gfx950 runs both steps in Gluon (`gluon_dsv41_index_qtile_gfx950` when all
+gfx950 runs both steps in Gluon (`gluon_deepseek_v41_index_qtile_gfx950` when all
 queries of a tile share one page-table row, otherwise
 `gluon_index_topk_gfx950`, then `gluon_index_topk_select_gfx950`),
-and gfx1250 does the same (`gluon_dsv41_index_qtile_gfx1250` for Full
+and gfx1250 does the same (`gluon_deepseek_v41_index_qtile_gfx1250` for Full
 scoring, `gluon_index_topk_gfx1250` for candidate rows, then
 `gluon_index_topk_select_gfx1250`). gfx950 selects candidate blocks with
-`gluon_dsv41_index_block_max_gfx950` followed by its row selector; gfx1250
+`gluon_deepseek_v41_index_block_max_gfx950` followed by its row selector; gfx1250
 uses the portable Triton radix select (`tokenspeed_kernel`
 `index_block_select`). Both scorers take queries packed as MXFP4 values with
 one E8M0 scale per 32 values; the adapter packs a call's queries once.
@@ -2461,14 +2461,14 @@ sort is needed.
 `gluon_selected_attention_gfx950` reads the page-planar SWA
 (E4M3 values, E8M0 per 32) and global (E2M1 values, E4M3 per 16) caches
 directly and runs one online softmax over both segments with a single sink.
-Dense-workspace prefill calls are forwarded to `dsv41_dense_prefill`.
+Dense-workspace prefill calls are forwarded to `deepseek_v41_dense_prefill`.
 
 #### Contract
 
 - BF16 queries `(tokens, heads, 512)`, any head count; FP32 sinks. Caches are
   uint8 `[pages, 64, 528]` / `[pages, 64, 288]` views with contiguous page
   bytes and 16-byte aligned page strides (arena padding allowed).
-- Slots and lengths follow `dsv41.selected_attention`: holes, out-of-range
+- Slots and lengths follow `deepseek_v41.selected_attention`: holes, out-of-range
   slots and positions past the length are skipped; empty selections write 0.
 - Grid, split count and workspace depend only on tensor shapes; nothing reads
   device lengths on the host, and the token count is never a compile key.
@@ -2549,7 +2549,7 @@ so SWA-only calls, which have two tiles, never split.
 each output row back with the FP32 inverse table at the row's position before
 its store, so the unrotated output never reaches memory. Unlike gfx950, rows
 that do not split (from about 129 decode rows) rotate after the main kernel,
-in `gluon_dsv41_output_rope_gfx1250`, because rotating in its epilogue cost
+in `gluon_deepseek_v41_output_rope_gfx1250`, because rotating in its epilogue cost
 that register-heavy kernel 7 us at 129 and 192 rows. That pass covers 16
 heads per program and loads even and odd dims separately, so the rotation
 needs no lane swap; it costs no more than `rope_inplace` over the real heads.

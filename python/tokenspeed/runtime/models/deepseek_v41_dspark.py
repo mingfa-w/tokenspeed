@@ -37,8 +37,8 @@ from dataclasses import dataclass, replace
 from types import SimpleNamespace
 
 import torch
-from tokenspeed_kernel.ops.attention import dsv41
-from tokenspeed_kernel.ops.attention.dsv41 import rope_inplace
+from tokenspeed_kernel.ops.attention import deepseek_v41
+from tokenspeed_kernel.ops.attention.deepseek_v41 import rope_inplace
 from tokenspeed_kernel.ops.gemm import dsv4_linear_fp32
 from tokenspeed_kernel.platform import current_platform
 from torch import nn
@@ -86,7 +86,7 @@ class _WindowSelection:
     through ``indices``). ``indices`` is the int32 ``[batch * block, width]``
     selection into the compact per-request workspace ``[history rows, block
     rows]``: history columns are -1 where the slot is invalid, the block's own
-    rows are always visible. All three come from ``dsv41.dspark_block`` and
+    rows are always visible. All three come from ``deepseek_v41.dspark_block`` and
     are shared by every stage.
     """
 
@@ -149,7 +149,7 @@ class _WindowAttention:
         """
         batch, block = self.history_slots.shape[0], self.block_size
         if swa.is_cuda and swa.shape[-1] == 512:
-            return dsv41.dspark_workspace(
+            return deepseek_v41.dspark_workspace(
                 swa,
                 swa_norm_weight,
                 swa_norm_eps if swa_norm_weight is not None else None,
@@ -208,7 +208,7 @@ class _WindowAttention:
             swa, positions, swa_rope_cache, swa_norm_weight, swa_norm_eps
         )
         if fused_decode_groups is not None:
-            return dsv41.selected_attention_fp8(
+            return deepseek_v41.selected_attention_fp8(
                 q,
                 None,
                 None,
@@ -241,7 +241,7 @@ class _WindowAttention:
         matching ``-inf``-padded sink; the caller slices the real heads. No
         paged cache is involved, so the SWA/global arguments are all None.
         """
-        return dsv41.selected_attention(
+        return deepseek_v41.selected_attention(
             q,
             None,
             None,
@@ -431,7 +431,7 @@ class DeepseekV41DSparkModel(DeepseekV41Model):
             stage_kv = kv[:, stage * head_dim : (stage + 1) * head_dim]
             if kv.is_cuda and head_dim == 512:
                 layer.attn.rotary_emb._prepare_cache(kv.device)
-                dsv41.dspark_rows(
+                deepseek_v41.dspark_rows(
                     stage_kv,
                     layer.attn.kv_norm.weight,
                     layer.attn.kv_norm.variance_epsilon,
@@ -468,7 +468,7 @@ class DeepseekV41DSparkModel(DeepseekV41Model):
         # Every stage's window field shares the SWA page geometry, so the
         # history addressing and the workspace selection are built once.
         ids, positions, pre_mix, request_indices, page, row, indices = (
-            dsv41.dspark_block(
+            deepseek_v41.dspark_block(
                 bonus_token_ids,
                 start_pos,
                 history_slots,

@@ -110,7 +110,7 @@ def test_shared_paths_require_every_group(path):
         "test/ci_system/install_kernel_deps_rocm.sh",
         "test/ci_system/verify_rocm_stack.py",
         f"{KERNEL}/ops/attention/mha/gluon.py",
-        f"{KERNEL}/ops/attention/dsv41/_gluon/indexer.py",
+        f"{KERNEL}/ops/attention/deepseek_v41/_gluon/indexer.py",
         f"{KERNEL}/ops/moe/gluon.py",
         f"{KERNEL}/ops/communication/iris.py",
     ],

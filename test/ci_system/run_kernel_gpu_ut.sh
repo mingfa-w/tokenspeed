@@ -42,12 +42,12 @@ python3 -m pytest \
     tokenspeed-kernel/test/nvidia/ops/communication/test_projection_tp.py \
     -k 'not tp8' -v --junitxml=/tmp/kernel-projection-tp.xml
 check_reports /tmp/kernel-projection-tp.xml
-python3 -m pytest tokenspeed-kernel/test/ops/test_attention_dsv41_index_scan.py \
+python3 -m pytest tokenspeed-kernel/test/ops/test_attention_deepseek_v41_index_scan.py \
     -k 'not tp4' -v --junitxml=/tmp/kernel-index-scan.xml
 check_reports /tmp/kernel-index-scan.xml
 
 TOKENSPEED_TEST_TP4=1 run_distributed tp4 \
-    tokenspeed-kernel/test/ops/test_attention_dsv41_index_scan.py -k tp4
+    tokenspeed-kernel/test/ops/test_attention_deepseek_v41_index_scan.py -k tp4
 run_distributed marlin \
     tokenspeed-kernel/test/nvidia/ops/moe/test_marlin_deepep_distributed.py
 run_distributed mnnvl \
@@ -63,7 +63,7 @@ ignores=(
     --ignore=tokenspeed-kernel/test/nvidia/thirdparty/test_trtllm_comm.py
     --ignore=tokenspeed-kernel/test/nvidia/thirdparty/test_cuda.py
     --ignore=tokenspeed-kernel/test/ops/test_communcation.py
-    --ignore=tokenspeed-kernel/test/ops/test_attention_dsv41_index_scan.py
+    --ignore=tokenspeed-kernel/test/ops/test_attention_deepseek_v41_index_scan.py
     --ignore=tokenspeed-kernel/test/nvidia/ops/moe/test_marlin_deepep_distributed.py
     --ignore=tokenspeed-kernel/test/nvidia/thirdparty/test_trtllm_mnnvl_comm.py
     --ignore=tokenspeed-kernel/test/nvidia/thirdparty/test_trtllm_mnnvl_twoshot.py

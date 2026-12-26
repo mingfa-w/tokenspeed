@@ -1279,7 +1279,7 @@ def test_dynamic_mxfp4_activation_moe_gfx1250(decode: bool, num_tokens: int) -> 
         pytest.param(128, 3, 4, True, id="e128-decode-m4"),
     ],
 )
-def test_dynamic_mxfp4_activation_moe_gfx1250_dsv41_shapes(
+def test_dynamic_mxfp4_activation_moe_gfx1250_deepseek_v41_shapes(
     num_experts: int,
     top_k: int,
     num_tokens: int,

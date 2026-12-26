@@ -49,10 +49,10 @@ import tokenspeed_kernel.ops.attention.dsa.cuda as _attention_cuda_dsa
 import tokenspeed_kernel.ops.attention.dsa.deep_gemm as _attention_deep_gemm_dsa
 import tokenspeed_kernel.ops.attention.dsa.flashinfer as _attention_flashinfer_dsa
 import tokenspeed_kernel.ops.attention.dsa.gluon as _attention_gluon_dsa
-import tokenspeed_kernel.ops.attention.dsv41 as _attention_dsv41_pkg
-import tokenspeed_kernel.ops.attention.dsv41.flash_mla as _attention_flash_mla_dsv41
-import tokenspeed_kernel.ops.attention.dsv41.gluon as _attention_gluon_dsv41
-import tokenspeed_kernel.ops.attention.dsv41.triton as _attention_triton_dsv41
+import tokenspeed_kernel.ops.attention.deepseek_v41 as _attention_deepseek_v41_pkg
+import tokenspeed_kernel.ops.attention.deepseek_v41.flash_mla as _attention_flash_mla_deepseek_v41
+import tokenspeed_kernel.ops.attention.deepseek_v41.gluon as _attention_gluon_deepseek_v41
+import tokenspeed_kernel.ops.attention.deepseek_v41.triton as _attention_triton_deepseek_v41
 import tokenspeed_kernel.ops.attention.gdn as _attention_gdn_pkg
 import tokenspeed_kernel.ops.attention.gdn.flashinfer as _attention_flashinfer_gdn
 import tokenspeed_kernel.ops.attention.kda as _attention_kda_pkg
@@ -114,8 +114,8 @@ import tokenspeed_kernel.ops.transform.gluon as _transform_gluon
 import tokenspeed_kernel.ops.transform.triton as _transform_triton
 import torch
 from tokenspeed_kernel.ops.attention.dsa import triton as _attention_triton_dsa
-from tokenspeed_kernel.ops.attention.dsv41._triton import (
-    dense_prefill as _attention_triton_dsv41_dense,
+from tokenspeed_kernel.ops.attention.deepseek_v41._triton import (
+    dense_prefill as _attention_triton_deepseek_v41_dense,
 )
 from tokenspeed_kernel.ops.attention.gdn import GdnChunkPrefillResult
 from tokenspeed_kernel.ops.attention.gdn import triton as _attention_triton_gdn
@@ -159,7 +159,7 @@ from utils import is_amd
 
 _ATTENTION_GLUON_MODULES = [
     _attention_gluon_dsa,
-    _attention_gluon_dsv41,
+    _attention_gluon_deepseek_v41,
     _attention_gluon_kda,
     _attention_gluon_mha,
     _attention_gluon_qsa,
@@ -173,7 +173,7 @@ if _attention_gluon_kpool is not None:
 _RELOAD_MODULES = [
     # Attention registration modules.
     _attention_cuda_dsa,
-    _attention_flash_mla_dsv41,
+    _attention_flash_mla_deepseek_v41,
     _attention_flashinfer_dsa,
     _attention_deep_gemm_dsa,
     _attention_deep_gemm_kpool,
@@ -190,8 +190,8 @@ _RELOAD_MODULES = [
     _attention_triton_kpool,
     _attention_triton_rel_mha,
     _attention_triton_merge_state,
-    _attention_triton_dsv41_dense,
-    _attention_triton_dsv41,
+    _attention_triton_deepseek_v41_dense,
+    _attention_triton_deepseek_v41,
     _attention_triton_dsa,
     _attention_triton_gdn,
     # Variant packages own public result classes imported by other test modules.
@@ -2144,13 +2144,13 @@ def _attention_dsa_decode() -> object:
     )
 
 
-def _attention_dsv41_dense_prefill(width: int, heads: int) -> object:
+def _attention_deepseek_v41_dense_prefill(width: int, heads: int) -> object:
     q = torch.empty((1, heads, 512), dtype=torch.bfloat16)
     kv = torch.empty((width, 512), dtype=torch.bfloat16)
     indices = torch.arange(width, dtype=torch.int32).unsqueeze(0)
     lens = torch.tensor([width], dtype=torch.int32)
     attn_sink = torch.empty((heads,), dtype=torch.float32)
-    return _attention_dsv41_pkg.dense_prefill(
+    return _attention_deepseek_v41_pkg.dense_prefill(
         q,
         kv,
         indices,
@@ -2164,18 +2164,18 @@ def _attention_dsv41_dense_prefill(width: int, heads: int) -> object:
     )
 
 
-def _attention_dsv41_dense_prefill_short() -> object:
-    return _attention_dsv41_dense_prefill(128, 16)
+def _attention_deepseek_v41_dense_prefill_short() -> object:
+    return _attention_deepseek_v41_dense_prefill(128, 16)
 
 
-def _attention_dsv41_dense_prefill_h64() -> object:
-    return _attention_dsv41_dense_prefill(640, 64)
+def _attention_deepseek_v41_dense_prefill_h64() -> object:
+    return _attention_deepseek_v41_dense_prefill(640, 64)
 
 
-def _attention_dsv41_dense_prefill_i64() -> object:
+def _attention_deepseek_v41_dense_prefill_i64() -> object:
     q = torch.empty((1, 16, 512), dtype=torch.bfloat16)
     kv = torch.empty((640, 512), dtype=torch.bfloat16)
-    return _attention_dsv41_pkg.dense_prefill(
+    return _attention_deepseek_v41_pkg.dense_prefill(
         q,
         kv,
         torch.arange(640, dtype=torch.int32).unsqueeze(0),
@@ -2486,7 +2486,7 @@ def _attention_index_topk(
     heads: int, process_group: object, row_bytes: int
 ) -> object:
     q = torch.empty((2, heads, 128), dtype=torch.bfloat16)
-    return _attention_dsv41_pkg.index_topk(
+    return _attention_deepseek_v41_pkg.index_topk(
         q,
         torch.empty((2, heads), dtype=torch.bfloat16),
         torch.empty((4, 64, row_bytes), dtype=torch.uint8),
@@ -5031,7 +5031,7 @@ def test_kimi3_mxfp4_situ_tp_selection_on_cdna5(
     assert plan["support_routing"] is False
 
 
-def test_dsv41_mxfp4_swiglu_tp_selection_on_cdna5(
+def test_deepseek_v41_mxfp4_swiglu_tp_selection_on_cdna5(
     mi450_platform: PlatformInfo,
 ) -> None:
     kernel_name = "gluon_mxfp4_gfx1250_precomputed_moe_apply"
@@ -6277,9 +6277,9 @@ _CASES = [
             _is_hopper_plus_with_flashmla_prefill,
             "hopper-plus",
             "attention",
-            "dsv41_dense_prefill",
-            f"{solution}_dsv41_dense_prefill",
-            partial(_attention_dsv41_dense_prefill, width=640, heads=heads),
+            "deepseek_v41_dense_prefill",
+            f"{solution}_deepseek_v41_dense_prefill",
+            partial(_attention_deepseek_v41_dense_prefill, width=640, heads=heads),
             id_suffix=f"heads{heads}",
         )
         for heads, solution in (
@@ -6460,54 +6460,54 @@ _CASES = [
         _is_cdna4,
         "cdna4",
         "attention",
-        "dsv41_dense_prefill",
-        "gluon_dsv41_dense_prefill_gfx950",
-        partial(_attention_dsv41_dense_prefill, width=640, heads=16),
+        "deepseek_v41_dense_prefill",
+        "gluon_deepseek_v41_dense_prefill_gfx950",
+        partial(_attention_deepseek_v41_dense_prefill, width=640, heads=16),
         id_suffix="width640",
     ),
     _case(
         _is_cdna4,
         "cdna4",
         "attention",
-        "dsv41_dense_prefill",
-        "gluon_dsv41_dense_prefill_gfx950",
-        _attention_dsv41_dense_prefill_h64,
+        "deepseek_v41_dense_prefill",
+        "gluon_deepseek_v41_dense_prefill_gfx950",
+        _attention_deepseek_v41_dense_prefill_h64,
         id_suffix="width640-h64",
     ),
     _case(
         _is_cdna4,
         "cdna4",
         "attention",
-        "dsv41_dense_prefill",
-        "triton_dsv41_dense_prefill",
-        _attention_dsv41_dense_prefill_i64,
+        "deepseek_v41_dense_prefill",
+        "triton_deepseek_v41_dense_prefill",
+        _attention_deepseek_v41_dense_prefill_i64,
         id_suffix="width640-int64-metadata",
     ),
     _case(
         _is_cdna4,
         "cdna4",
         "attention",
-        "dsv41_dense_prefill",
-        "gluon_dsv41_dense_prefill_gfx950",
-        _attention_dsv41_dense_prefill_short,
+        "deepseek_v41_dense_prefill",
+        "gluon_deepseek_v41_dense_prefill_gfx950",
+        _attention_deepseek_v41_dense_prefill_short,
         id_suffix="width128",
     ),
     _case(
         _is_cdna5,
         "cdna5",
         "attention",
-        "dsv41_dense_prefill",
-        "gluon_dsv41_dense_prefill_gfx1250",
-        partial(_attention_dsv41_dense_prefill, width=640, heads=16),
+        "deepseek_v41_dense_prefill",
+        "gluon_deepseek_v41_dense_prefill_gfx1250",
+        partial(_attention_deepseek_v41_dense_prefill, width=640, heads=16),
         id_suffix="width640",
     ),
     _case(
         _is_cdna5,
         "cdna5",
         "attention",
-        "dsv41_dense_prefill",
-        "gluon_dsv41_dense_prefill_gfx1250",
-        _attention_dsv41_dense_prefill_short,
+        "deepseek_v41_dense_prefill",
+        "gluon_deepseek_v41_dense_prefill_gfx1250",
+        _attention_deepseek_v41_dense_prefill_short,
         id_suffix="width128",
     ),
     _case(
@@ -7952,7 +7952,7 @@ def selected_kernel_spy(monkeypatch):
                     torch.empty((rows, 512), dtype=torch.int32),
                     torch.empty((rows,), dtype=torch.int32),
                 )
-            if case.mode == "dsv41_select_verify_budget":
+            if case.mode == "deepseek_v41_select_verify_budget":
                 return None
             if case.mode == "index_topk":
                 index_q = args[0]
@@ -8827,17 +8827,17 @@ def test_index_topk_fp8_rows_select_triton(
         registry.clear_cache()
 
 
-def test_dsv41_select_verify_budget_selects_triton(
+def test_deepseek_v41_select_verify_budget_selects_triton(
     b300_platform, mi350_platform, selected_kernel_spy
 ):
-    """Verify dsv41.select_verify_budget resolves to the Triton kernel."""
+    """Verify deepseek_v41.select_verify_budget resolves to the Triton kernel."""
     case = _case(
         lambda _platform: True,
         "portable",
         "attention",
-        "dsv41_select_verify_budget",
-        "triton_dsv41_select_verify_budget",
-        lambda: _attention_dsv41_pkg.select_verify_budget(
+        "deepseek_v41_select_verify_budget",
+        "triton_deepseek_v41_select_verify_budget",
+        lambda: _attention_deepseek_v41_pkg.select_verify_budget(
             torch.zeros((8, 5), dtype=torch.float32),
             request_slots=torch.arange(4, dtype=torch.int32),
             seq_lens=torch.full((4,), 128, dtype=torch.int32),
@@ -8918,8 +8918,8 @@ _CASE_REGISTRATION_MODULES = {
 
 
 def test_selection_fixture_reloads_available_case_registrations():
-    assert _attention_gluon_dsv41 in _RELOAD_MODULES
-    assert _attention_triton_dsv41 in _RELOAD_MODULES
+    assert _attention_gluon_deepseek_v41 in _RELOAD_MODULES
+    assert _attention_triton_deepseek_v41 in _RELOAD_MODULES
     registry = KernelRegistry.get()
     missing = {
         name: module

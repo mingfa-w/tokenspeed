@@ -71,7 +71,7 @@ MI355X GPUs or NVFP4 on B300 GPUs.
 ### DeepSeek
 
 - [Serve DeepSeek V4.1-Flash](deepseek-v4-1-flash.md): Tune MoE, speculative decoding, and Engram tables for your deployment.
-- [Configure adaptive DSpark verification for DeepSeek V4.1](../guides/dsv41-adaptive-dspark.md): Estimate startup costs and verify runtime behavior for a supported DSpark deployment.
+- [Configure adaptive DSpark verification for DeepSeek V4.1](../guides/deepseek_v41-adaptive-dspark.md): Estimate startup costs and verify runtime behavior for a supported DSpark deployment.
 
 ### GPT-OSS
 

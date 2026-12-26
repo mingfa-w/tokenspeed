@@ -128,8 +128,8 @@ def test_warmup_forwards_unsupported_launch_options(warming):
 
 def test_finish_write_selection_warmup_compiles_sparse_reindex_and_full_variants():
     """Verifies warmup covers all finish_write_selection serving variants."""
-    from tokenspeed_kernel.ops.attention import dsv41
-    from tokenspeed_kernel.ops.attention.dsv41.triton import (
+    from tokenspeed_kernel.ops.attention import deepseek_v41
+    from tokenspeed_kernel.ops.attention.deepseek_v41.triton import (
         _finish_write_selection,
         finish_write_selection,
     )
@@ -164,7 +164,7 @@ def test_finish_write_selection_warmup_compiles_sparse_reindex_and_full_variants
             dtype=torch.int32,
             device=device,
         )
-        return dsv41.SelectionSlots(
+        return deepseek_v41.SelectionSlots(
             torch.full((n, k), -9, dtype=torch.int32, device=device),
             positions,
             requests,

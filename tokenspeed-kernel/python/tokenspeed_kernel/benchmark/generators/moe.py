@@ -56,7 +56,7 @@ __all__ = [
 
 _IMPLEMENTED_MODEL_PROFILES = frozenset(
     {
-        "dsv41_flash_tp4",
+        "deepseek_v41_flash_tp4",
         "glm53_flash_tp4",
         "glm53_tp4",
         "glm53_tp8",

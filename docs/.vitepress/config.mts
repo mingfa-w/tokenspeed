@@ -84,7 +84,7 @@ export default defineConfig({
           },
           {
             text: "Adaptive DSpark verification for DeepSeek V4.1",
-            link: "/guides/dsv41-adaptive-dspark"
+            link: "/guides/deepseek_v41-adaptive-dspark"
           },
           { text: "GLM 5.3", link: "/recipes/glm-5-3" },
           { text: "GLM 5.3 Flash", link: "/recipes/glm-5-3-flash" },

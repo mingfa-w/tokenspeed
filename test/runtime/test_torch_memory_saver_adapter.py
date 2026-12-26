@@ -717,7 +717,7 @@ def _check_v41_prefill_graph_inputs_on_cuda():
     from test.runtime import test_deepseek_v41_cache as cache
     from test.runtime.test_deepseek_v41_model import _ctx
 
-    from tokenspeed_kernel.ops.attention import dsv41
+    from tokenspeed_kernel.ops.attention import deepseek_v41
 
     from tokenspeed.runtime.execution.breakable_cuda_graph import (
         BreakableCapture,
@@ -775,7 +775,7 @@ def _check_v41_prefill_graph_inputs_on_cuda():
             saver, [(t, t.data_ptr(), t.cpu()) for t in tensors]
         )
         torch.testing.assert_close(stage.positions[:rows], meta.positions)
-        dsv41.snapshot_swa_prefix(pool.swa(0), stage.descriptor, backend.swa_format)
+        deepseek_v41.snapshot_swa_prefix(pool.swa(0), stage.descriptor, backend.swa_format)
         assert torch.count_nonzero(stage.prefix) == 0
         with active_forward(ctx):
             capture.replay()
@@ -2636,8 +2636,8 @@ def _build_dspark_adaptive_budget_drafter(saver):
         ),
     )
     with pytest.MonkeyPatch.context() as patch:
-        patch.setitem(global_server_args_dict, "enable_dsv41_adaptive_dspark", True)
-        patch.setitem(global_server_args_dict, "dsv41_dspark_min_batch_size", 2)
+        patch.setitem(global_server_args_dict, "enable_deepseek_v41_adaptive_dspark", True)
+        patch.setitem(global_server_args_dict, "deepseek_v41_dspark_min_batch_size", 2)
         with saver.named_region("runtime_states"):
             states = RuntimeStates(
                 req_pool_size=pool_rows,

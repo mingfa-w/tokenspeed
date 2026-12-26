@@ -87,7 +87,7 @@ def _cpu_constructor(monkeypatch):
 def test_sampled_adaptive_dspark_rejects_unsupported_modes(
     monkeypatch, stream, method, synthetic_length
 ):
-    monkeypatch.setitem(global_server_args_dict, "enable_dsv41_adaptive_dspark", True)
+    monkeypatch.setitem(global_server_args_dict, "enable_deepseek_v41_adaptive_dspark", True)
     monkeypatch.setitem(
         global_server_args_dict, "speculative_rejection_sample_method", method
     )
@@ -110,7 +110,7 @@ def test_flashinfer_preserves_supported_construction_modes(
     monkeypatch, adaptive, sampled, stream, method, synthetic_length
 ):
     monkeypatch.setitem(
-        global_server_args_dict, "enable_dsv41_adaptive_dspark", adaptive
+        global_server_args_dict, "enable_deepseek_v41_adaptive_dspark", adaptive
     )
     monkeypatch.setitem(
         global_server_args_dict, "speculative_rejection_sample_method", method
@@ -121,15 +121,15 @@ def test_flashinfer_preserves_supported_construction_modes(
 
 
 def test_flashinfer_requires_adaptive_dspark_configuration(monkeypatch):
-    monkeypatch.delitem(global_server_args_dict, "enable_dsv41_adaptive_dspark")
-    with pytest.raises(KeyError, match="enable_dsv41_adaptive_dspark"):
+    monkeypatch.delitem(global_server_args_dict, "enable_deepseek_v41_adaptive_dspark")
+    with pytest.raises(KeyError, match="enable_deepseek_v41_adaptive_dspark"):
         fi.FlashInferSamplingBackend(
             _config(sampled=True, stream="per-request", synthetic_length=None)
         )
 
 
 def test_flashinfer_rejects_packed_offsets_outside_sampled_adaptive_dspark(monkeypatch):
-    monkeypatch.setitem(global_server_args_dict, "enable_dsv41_adaptive_dspark", False)
+    monkeypatch.setitem(global_server_args_dict, "enable_deepseek_v41_adaptive_dspark", False)
     monkeypatch.setitem(
         global_server_args_dict, "speculative_rejection_sample_method", "standard"
     )

@@ -25,7 +25,7 @@ from test.runtime.test_deepseek_v41_cache import _tables, _verify_backend
 
 import pytest
 import torch
-from tokenspeed_kernel.ops.attention import dsv41
+from tokenspeed_kernel.ops.attention import deepseek_v41
 
 from tokenspeed.runtime.execution.forward_batch_info import ForwardMode
 
@@ -47,7 +47,7 @@ def test_packed_decode_rows_preserve_reserved_window_origin(device):
     requests = torch.empty_like(positions)
     lengths = torch.empty(3, dtype=torch.int32, device=device)
     pool_rows = torch.empty(3, dtype=torch.int64, device=device)
-    dsv41.decode_rows(
+    deepseek_v41.decode_rows(
         seq,
         pools,
         positions,
@@ -234,7 +234,7 @@ def test_packed_anchors_keep_fixed_output_stride(device):
     indptr = torch.tensor([0, 1, 4, 6], device=device)
     proposals = torch.full((5, 6), -7, dtype=torch.int32, device=device)
     starts = torch.empty(3, dtype=torch.int64, device=device)
-    dsv41.dspark_anchors(
+    deepseek_v41.dspark_anchors(
         tokens,
         accepted,
         positions,
@@ -261,7 +261,7 @@ def test_packed_anchors_replay_with_new_lengths():
     starts = torch.empty(2, dtype=torch.int64, device=device)
 
     def run():
-        dsv41.dspark_anchors(
+        deepseek_v41.dspark_anchors(
             tokens,
             accepted,
             positions,

@@ -44,7 +44,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING
 
 import torch
-from tokenspeed_kernel.ops.attention import dsv41
+from tokenspeed_kernel.ops.attention import deepseek_v41
 
 from tokenspeed.runtime.distributed.process_group_manager import (
     process_group_manager as pg_manager,
@@ -311,13 +311,13 @@ class DeepseekV41DSpark(BaseDrafter):
         )
 
         self.adaptive_min_batch_size = global_server_args_dict[
-            "dsv41_dspark_min_batch_size"
+            "deepseek_v41_dspark_min_batch_size"
         ]
         self.verify_graph_token_step: int | None = None
         self._verify_budget_counts: dict[tuple[int, int, str], int] = {}
         self._verify_budget_context_bounds: tuple[int, int] | None = None
         self.adaptive_verify: AdaptiveVerifyController | None = None
-        if global_server_args_dict["enable_dsv41_adaptive_dspark"]:
+        if global_server_args_dict["enable_deepseek_v41_adaptive_dspark"]:
             self.adaptive_verify = self._new_adaptive_verify(
                 VerifyBudgetPolicy(
                     enabled=True,
@@ -504,7 +504,7 @@ class DeepseekV41DSpark(BaseDrafter):
     def decode_graph_query_capacities(self, bs: int) -> tuple[int, ...]:
         if (
             bs < self.adaptive_min_batch_size
-            or bs * self.spec_num_tokens > dsv41.VERIFY_LAYOUT_MAX_TOKENS
+            or bs * self.spec_num_tokens > deepseek_v41.VERIFY_LAYOUT_MAX_TOKENS
         ):
             return (bs * self.spec_num_tokens,)
         if self.confidence_scores is None or self.verify_graph_token_step is None:
@@ -519,7 +519,7 @@ class DeepseekV41DSpark(BaseDrafter):
         if (
             self.confidence_scores is None
             or self.verify_graph_token_step is None
-            or bs * self.spec_num_tokens > dsv41.VERIFY_LAYOUT_MAX_TOKENS
+            or bs * self.spec_num_tokens > deepseek_v41.VERIFY_LAYOUT_MAX_TOKENS
         ):
             return super().prepare_decode_graph_token_capture_layout(
                 bs=bs, query_tokens=query_tokens
@@ -883,7 +883,7 @@ class DeepseekV41DSpark(BaseDrafter):
     @property
     def _verification_host_group(self):
         return pg_manager.get_process_group(
-            "gloo", self._verification_group, name="dsv41_verify_metadata"
+            "gloo", self._verification_group, name="deepseek_v41_verify_metadata"
         )
 
     def _record_verify_budget(
@@ -1054,7 +1054,7 @@ class DeepseekV41DSpark(BaseDrafter):
                 packet,
                 src=self.tp_group[0],
                 group=pg_manager.get_process_group(
-                    "gloo", self.tp_group, name="dsv41_verify_tp_metadata"
+                    "gloo", self.tp_group, name="deepseek_v41_verify_tp_metadata"
                 ),
             )
             selected = int(packet[0].item())
@@ -1084,11 +1084,11 @@ class DeepseekV41DSpark(BaseDrafter):
         """
         if self.adaptive_verify is None or graph_bs < self.adaptive_min_batch_size:
             return
-        if graph_bs * self.spec_num_tokens > dsv41.VERIFY_LAYOUT_MAX_TOKENS:
+        if graph_bs * self.spec_num_tokens > deepseek_v41.VERIFY_LAYOUT_MAX_TOKENS:
             logger.info(
                 f"Adaptive DSpark retains native verification for capture bucket: "
                 f"batch_size={graph_bs}, verify_width={self.spec_num_tokens}, "
-                f"layout_limit={dsv41.VERIFY_LAYOUT_MAX_TOKENS}"
+                f"layout_limit={deepseek_v41.VERIFY_LAYOUT_MAX_TOKENS}"
             )
             return
         if graph_bs in self._verify_budget_buffers:
@@ -1097,11 +1097,11 @@ class DeepseekV41DSpark(BaseDrafter):
             pg_manager.init_process_group(
                 self._verification_group,
                 backend="gloo",
-                name="dsv41_verify_metadata",
+                name="deepseek_v41_verify_metadata",
             )
         if self.tp_group and len(self.tp_group) > 1:
             pg_manager.init_process_group(
-                self.tp_group, backend="gloo", name="dsv41_verify_tp_metadata"
+                self.tp_group, backend="gloo", name="deepseek_v41_verify_tp_metadata"
             )
         packet_size = 3 + graph_bs * self.block_size
         with self.memory_saver_adapter.named_region("runtime_states"):
@@ -1158,7 +1158,7 @@ class DeepseekV41DSpark(BaseDrafter):
 
             def _allocate() -> None:
                 """Launch verify_layout for the current capacity bucket."""
-                dsv41.verify_layout(
+                deepseek_v41.verify_layout(
                     buffers.scores,
                     query_capacity=capacity,
                     rows_out=self._verify_rows[:capacity],
@@ -1206,7 +1206,7 @@ class DeepseekV41DSpark(BaseDrafter):
             # matches serving when graph_bs >= 416 (>128 candidates).
             n_cap = max(len(self.decode_graph_query_capacities(graph_bs)) - 1, 1)
             with torch.cuda.stream(stream):
-                dsv41.select_verify_budget(
+                deepseek_v41.select_verify_budget(
                     self.confidence_scores,
                     request_slots=torch.zeros(1, dtype=torch.int32, device=self.device),
                     seq_lens=torch.ones(1, dtype=torch.int32, device=self.device),
@@ -1476,7 +1476,7 @@ class DeepseekV41DSpark(BaseDrafter):
                 )
             slots = self.input_buffers.req_pool_indices_buf[: ctx.bs]
             seq_lens = self.input_buffers.seq_lens_buf[: ctx.bs]
-            dsv41.select_verify_budget(
+            deepseek_v41.select_verify_budget(
                 self.confidence_scores,
                 request_slots=slots,
                 seq_lens=seq_lens,
@@ -1722,7 +1722,7 @@ class DeepseekV41DSpark(BaseDrafter):
             return next_tokens
 
         num_prefill_outputs = base_ctx.output_layout.num_prefill_outputs
-        dsv41.dspark_anchors(
+        deepseek_v41.dspark_anchors(
             output_tokens,
             accept_lengths,
             view.metadata.positions[prefill_tokens:rows],
@@ -1763,7 +1763,7 @@ class DeepseekV41DSpark(BaseDrafter):
         device, width = self.device, self.spec_num_tokens
         accept_lengths = torch.ones((1,), dtype=torch.int32, device=device)
         next_tokens = torch.empty((1, width), dtype=torch.int32, device=device)
-        dsv41.dspark_anchors(
+        deepseek_v41.dspark_anchors(
             torch.zeros((1,), dtype=torch.int32, device=device),
             accept_lengths,
             torch.zeros((0,), dtype=torch.int64, device=device),
@@ -1774,7 +1774,7 @@ class DeepseekV41DSpark(BaseDrafter):
             num_prefill_outputs=1,
             decode_query_indptr=None,
         )
-        dsv41.dspark_anchors(
+        deepseek_v41.dspark_anchors(
             torch.zeros((width,), dtype=torch.int32, device=device),
             accept_lengths,
             torch.zeros((1,), dtype=torch.int64, device=device),

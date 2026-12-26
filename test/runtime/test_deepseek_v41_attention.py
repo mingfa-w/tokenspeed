@@ -48,8 +48,8 @@ from types import SimpleNamespace
 import pytest
 import torch
 import torch.nn.functional as F
-from tokenspeed_kernel.ops.attention import dsv41
-from tokenspeed_kernel.ops.attention.dsv41.triton import pack_index_inputs
+from tokenspeed_kernel.ops.attention import deepseek_v41
+from tokenspeed_kernel.ops.attention.deepseek_v41.triton import pack_index_inputs
 from tokenspeed_kernel.platform import current_platform, pdl_enabled
 from torch import nn
 
@@ -153,9 +153,9 @@ def _assert_indexer_outputs(actual, expected):
 
 
 def _consume_indexer_inputs(query, weights, key, positions, slots, cache):
-    assert isinstance(query, dsv41.IndexQueryInput)
-    assert isinstance(key, dsv41.IndexKeyInput)
-    packed, scaled_weights = dsv41.index_query_rope_quant(
+    assert isinstance(query, deepseek_v41.IndexQueryInput)
+    assert isinstance(key, deepseek_v41.IndexKeyInput)
+    packed, scaled_weights = deepseek_v41.index_query_rope_quant(
         query.values,
         weights,
         query.positions,
@@ -163,7 +163,7 @@ def _consume_indexer_inputs(query, weights, key, positions, slots, cache):
         query.weight_scale,
         torch.bfloat16,
     )
-    dsv41.index_key_norm_rope_scatter(
+    deepseek_v41.index_key_norm_rope_scatter(
         key.values,
         key.norm_weight,
         positions,
@@ -181,7 +181,7 @@ def _reference_packed_indexer(indexer, rotary, x, qr, latent, positions, slots):
     )
     packed, scaled_weights = pack_index_inputs(q, weights, torch.bfloat16)
     projected_key, _ = indexer.wk(latent, block_scale=None, output_dtype=None)
-    key = dsv41.index_key_norm_rope(
+    key = deepseek_v41.index_key_norm_rope(
         projected_key,
         indexer.k_norm.weight,
         positions,
@@ -192,7 +192,7 @@ def _reference_packed_indexer(indexer, rotary, x, qr, latent, positions, slots):
     # packed cache byte-for-byte with the original kernel sequence.
     torch.testing.assert_close(key, reference_key, rtol=1e-2, atol=8e-3)
     cache = torch.full((1, 64, 68), 0xA7, device=x.device, dtype=torch.uint8)
-    dsv41.cache_scatter(key, cache, slots, "index")
+    deepseek_v41.cache_scatter(key, cache, slots, "index")
     return *packed, scaled_weights, cache
 
 
@@ -211,8 +211,8 @@ def test_indexer_fused_forward_and_key(monkeypatch, tokens, compress_ratio):
     )
     q, weights = indexer(x, qr, None, positions, rotary, precomputed_weights=None)
     key = indexer.key(latent, positions, rotary)
-    assert isinstance(q, dsv41.IndexQueryInput)
-    assert isinstance(key, dsv41.IndexKeyInput)
+    assert isinstance(q, deepseek_v41.IndexQueryInput)
+    assert isinstance(key, deepseek_v41.IndexKeyInput)
     assert q.values.shape == (tokens, 32, 128)
     assert weights.shape == (tokens, 32)
     assert key.values.shape == (tokens, 128)
@@ -492,7 +492,7 @@ def test_ratio2_prefill_replay_preserves_prefix_kv():
 
     # Query 134 still needs row 7 when row 135 overwrites its SWA slot.
     slot = tables[SWA][0, :1].long() * 64 + 7
-    old_row = dsv41.cache_gather(pool.swa(2), slot, backend.swa_format, None)
+    old_row = deepseek_v41.cache_gather(pool.swa(2), slot, backend.swa_format, None)
     check(2, 134, 0)
     assert torch.equal(backend.prefill_stage.prefix[:1], old_row)
 

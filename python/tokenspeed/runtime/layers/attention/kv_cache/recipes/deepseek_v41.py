@@ -299,7 +299,7 @@ class DeepseekV41Recipe(CacheRecipe):
         BF16 KV rows for an entire prefill at once. Candidate/top-k ids still
         live for every scheduled query across Reindex/Reuse layers.
         """
-        from tokenspeed_kernel.ops.attention.dsv41 import (
+        from tokenspeed_kernel.ops.attention.deepseek_v41 import (
             index_logit_rows,
             prefill_indexer_batching_supported,
             tiled_index_logit_bytes,
