@@ -168,6 +168,23 @@ timestamps from the default UTC (`...Z`) to the machine's local time with
 an explicit UTC offset (`...+08:00`); truthy values are `1`, `true`, `on`
 and `yes`, case-insensitive, matching dynamo's `DYN_LOG_USE_LOCAL_TZ`.
 
+### Staging a prebuilt engine
+
+For a source-only deployment on a machine without a build toolchain, stage the
+native files into a fresh checkout before switching to it. Use the serving
+interpreter and a trusted build of the same engine revision, scheduler,
+architecture and Python ABI.
+
+```bash
+python tokenspeed-engine/stage_native.py "$BUILT_PACKAGE" \
+    tokenspeed-engine/python/tokenspeed_engine
+```
+
+Set `BUILT_PACKAGE` to the built `tokenspeed_engine` package directory. The
+script checks both extension filenames and the executable `bin/ts-host` before
+copying. It preserves permissions and refuses to overwrite existing artifacts.
+It cannot verify build provenance. Rebuild when the engine or its ABI changes.
+
 ## CPU benchmark
 
 The [Rust engine CPU benchmark](crates/ts-control/benches/README.md) measures
