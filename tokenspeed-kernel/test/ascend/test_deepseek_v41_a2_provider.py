@@ -49,8 +49,20 @@ def test_host_uses_requested_providers(monkeypatch):
 
     def select():
         return deepseek_v41.index_topk(
-            query, weights, bank, table, visible, None, 512, 0, 8, 256, 256,
-            None, None, None,
+            query,
+            weights,
+            bank,
+            table,
+            visible,
+            None,
+            512,
+            0,
+            8,
+            256,
+            256,
+            None,
+            None,
+            None,
         )
 
     ids, lengths, _, _ = select()
@@ -70,3 +82,29 @@ def test_host_uses_requested_providers(monkeypatch):
         deepseek_v41.cache_gather(bank, slots, "index", None)
     with pytest.raises(DispatchError, match="disabled"):
         select()
+
+
+@pytest.mark.parametrize("contiguous_rows", [True, False])
+def test_prefill_indices_rebase_only_selected_queries(contiguous_rows):
+    pytest.importorskip("torch_npu")
+    from tokenspeed_kernel.ops.attention import deepseek_v41
+
+    device = torch.device("npu", torch.npu.current_device())
+    swa = torch.arange(2 * 128, dtype=torch.int32).view(2, 128)
+    logical = torch.arange(3 * 512, dtype=torch.int32).view(3, 512)
+    slots = logical.clone()
+    logical[2, 0] = -1
+    slots[2, 1] = -1
+    base = torch.tensor([100, 200], dtype=torch.int64)
+    # Contiguous slices use the native kernel. Reordered rows use tensor indexing.
+    rows = slice(1, 3) if contiguous_rows else torch.tensor([2, 0], device=device)
+    actual = deepseek_v41.prefill_indices(
+        swa.to(device), logical.to(device), slots.to(device), rows, base.to(device)
+    )
+
+    selected = [1, 2] if contiguous_rows else [2, 0]
+    history = logical[selected] + base[:, None]
+    history[selected.index(2), :2] = -1
+    expected = torch.cat((swa, history.int()), dim=1)
+    assert actual.dtype == torch.int32 and actual.is_contiguous()
+    assert torch.equal(actual.cpu(), expected)

@@ -35,6 +35,12 @@ NPU request positions and fused decode input preparation dispatch to
 calling conventions; device arithmetic and Triton launches belong to uni-ops.
 This applies to eager execution and captured NPU graphs.
 
+For sparse prefill, `deepseek_v41.prefill_indices` calls
+`uni_ops.prepare_prefill_workspace_indices`. Its history offset vector follows
+the selected query order, even when the history table spans several requests.
+The executor supplies temporary storage through the workspace pool getter
+registered by the serving plugin. The returned indices own their storage.
+
 ## QCP integration
 
 The integrated workspace recipe reserves per-query scratch for the maximum
