@@ -20,6 +20,7 @@
 
 #pragma once
 
+#include <array>
 #include <cstdint>
 #include <cstddef>
 #include <memory>
@@ -32,15 +33,23 @@
 
 namespace tokenspeed {
 
+// The memory an event concerns: the GPU cache, the pinned Host cache (Host
+// L2), or the Disk tier (docs/rfcs/0006-disk-tier.md). A consumer reading no
+// medium takes the Device.
+enum class KvEventMedium : std::uint8_t { kDevice = 0, kHost = 1, kDisk = 2 };
+inline constexpr std::size_t kNumKvEventMedia = 3;
+
 struct KvBlockStoredEvent {
     std::vector<std::uint64_t> block_hashes;
     std::optional<std::uint64_t> parent_block_hash;
     std::vector<std::int32_t> token_ids;
     std::int32_t block_size;
+    KvEventMedium medium{KvEventMedium::kDevice};
 };
 
 struct KvBlockRemovedEvent {
     std::vector<std::uint64_t> block_hashes;
+    KvEventMedium medium{KvEventMedium::kDevice};
 };
 
 using KvCacheEvent = std::variant<KvBlockStoredEvent, KvBlockRemovedEvent>;
@@ -57,8 +66,11 @@ using KvEventDescriptorRef = std::shared_ptr<const KvEventDescriptor>;
 
 struct KvEventMutation {
     std::uint64_t block_hash;
-    // Null means that this boundary is no longer locally publishable.
+    // Null means that this boundary is no longer publishable on any medium.
     KvEventDescriptorRef stored;
+    // Where it is publishable: every routing history group caches it there.
+    // At least one is set exactly when `stored` is set.
+    std::array<bool, kNumKvEventMedia> resident{};
 };
 
 // An independent, owned snapshot. Offsets address contiguous columns, so moving
@@ -71,8 +83,8 @@ public:
     std::size_t ByteSize() const noexcept;
     void Reserve(std::size_t events, std::size_t hashes, std::size_t tokens);
     void Store(std::span<const std::uint64_t> hashes, std::optional<std::uint64_t> parent,
-               std::span<const std::int32_t> tokens, std::int32_t block_size);
-    void Remove(std::span<const std::uint64_t> hashes);
+               std::span<const std::int32_t> tokens, std::int32_t block_size, KvEventMedium medium);
+    void Remove(std::span<const std::uint64_t> hashes, KvEventMedium medium);
     // Compatibility at the Python/diagnostic boundary; the engine consumes
     // the columns directly. All event forms, including multi-hash events,
     // retain the existing wire representation.
@@ -87,11 +99,14 @@ public:
     std::span<const std::size_t> TokenOffsets() const noexcept { return token_offsets_; }
     std::span<const std::uint64_t> Hashes() const noexcept { return hashes_; }
     std::span<const std::int32_t> Tokens() const noexcept { return tokens_; }
+    // KvEventMedium values, one per event.
+    std::span<const std::uint8_t> Media() const noexcept { return media_; }
 
 private:
     void Append(bool stored, std::span<const std::uint64_t> hashes, std::optional<std::uint64_t> parent,
-                std::span<const std::int32_t> tokens, std::int32_t block_size);
+                std::span<const std::int32_t> tokens, std::int32_t block_size, KvEventMedium medium);
     std::vector<std::uint8_t> stored_;
+    std::vector<std::uint8_t> media_;
     std::vector<std::uint8_t> has_parent_;
     std::vector<std::uint64_t> parents_;
     std::vector<std::int32_t> block_sizes_;
@@ -101,34 +116,80 @@ private:
     std::vector<std::int32_t> tokens_;
 };
 
-// Projects per-boundary Device residency onto a prefix-closed routing view.
-// This owns only event metadata, never cache blocks or eviction decisions.
+struct KvEventPrefixViewTestAccess;
+
+// Projects per-boundary residency onto prefix-closed routing views, one per
+// medium. A Device boundary is out when its parent is out on the Device, as
+// before Host events existed. A Host or Disk boundary is out when its parent
+// is out on any medium: under write-back the tiers hold complementary parts
+// of a prefix, and a router continues a match into a lower tier from wherever
+// the parent is. This owns only event metadata, never cache blocks or
+// eviction decisions.
 class KvEventPrefixView {
 public:
+    KvEventPrefixView() = default;
+    KvEventPrefixView(const KvEventPrefixView&) = delete;
+    KvEventPrefixView& operator=(const KvEventPrefixView&) = delete;
+    KvEventPrefixView(KvEventPrefixView&&) = default;
+    KvEventPrefixView& operator=(KvEventPrefixView&&) = default;
+
     // One ordering point: removals leaf-first, stores parent-first. Mutations
     // may arrive in any order, including children before missing parents.
     KvEventBatch ApplyMutations(std::span<const KvEventMutation> mutations);
     std::vector<KvCacheEvent> Apply(std::vector<KvCacheEvent> events);
 
 private:
+    friend struct KvEventPrefixViewTestAccess;
+
+    struct ApplyStats {
+        std::size_t visited_nodes{0};
+    };
+    template <bool TrackStats>
+    KvEventBatch applyMutationsImpl(std::span<const KvEventMutation> mutations, ApplyStats* stats);
+    KvEventBatch applyMutationsForTest(std::span<const KvEventMutation> mutations, ApplyStats& stats);
+
     struct Node {
-        KvEventDescriptorRef resident;
+        std::uint64_t hash{0};
+        // Set while the boundary is resident on any medium.
+        KvEventDescriptorRef descriptor;
+        std::array<bool, kNumKvEventMedia> resident{};
         std::optional<std::uint64_t> parent;
+        Node* parent_ptr{nullptr};
         std::unordered_set<std::uint64_t> children;
         std::int32_t depth{0};
+        std::int32_t was_depth{0};
         bool registered{false};
-        bool visible{false};
-        bool was_visible{false};
-        std::uint64_t changed_round{0};
+        std::array<bool, kNumKvEventMedia> visible{};
+        std::array<bool, kNumKvEventMedia> was_visible{};
+        std::uint64_t updated_round{0};
+        std::uint64_t visited_round{0};
+        // Per-round intrusive singly-linked list of mutated children under this
+        // node when both parent and child mutate in the same batch.
+        std::uint64_t updated_child_round{0};
+        Node* first_updated_child{nullptr};
+        Node* next_updated_sibling{nullptr};
     };
-    void Reconcile(std::uint64_t hash);
+    struct RemovedEntry {
+        std::int32_t depth{0};
+        std::uint8_t medium{0};
+        std::uint64_t hash{0};
+    };
+    struct StoredEntry {
+        std::int32_t depth{0};
+        std::uint8_t medium{0};
+        std::uint64_t hash{0};
+        const Node* node{nullptr};
+    };
     void Prune(std::uint64_t hash);
     std::unordered_map<std::uint64_t, Node> nodes_;
     std::uint64_t round_{0};
-    // Reused work arrays replace a temporary hash-map entry/allocation for
-    // every visibility change and a fresh traversal vector per mutation.
-    std::vector<std::uint64_t> changed_;
-    std::vector<std::uint64_t> pending_;
+    // Reused scratch buffers avoid per-round hash tables and heap allocations.
+    std::vector<std::uint64_t> removed_candidates_;
+    std::vector<Node*> updated_order_;
+    std::vector<Node*> pending_;
+    std::vector<Node*> visited_;
+    std::vector<RemovedEntry> removed_;
+    std::vector<StoredEntry> stored_;
 };
 
 std::uint64_t HashKvBlock(std::span<const std::int32_t> token_ids, std::optional<std::uint64_t> parent_hash);

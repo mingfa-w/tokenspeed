@@ -47,6 +47,7 @@ register_cuda_ci(
     suite="runtime-2gpu",
     disabled_on_runners=["amd-*"],
     disabled_on_runners_reason="the row-shard sparse prefill runs on NVIDIA only",
+    exclusive_group="process-groups",
 )
 
 _HEADS = 96
@@ -74,6 +75,7 @@ def _leaf(pool, rank: int):
         index_head_dim=128,
         index_n_heads=32,
         index_k_format="fp8_scaled",
+        indexer_logits_dtype=torch.float32,
     )
     config = AttnConfig(
         device="cuda",
@@ -82,6 +84,7 @@ def _leaf(pool, rank: int):
         kernel_page_size=None,
         context_len=4096,
         max_bs=4,
+        max_resident_requests=4,
         kv_cache_quant_method=None,
         speculative_num_draft_tokens=1,
         attn_tp_rank=rank,

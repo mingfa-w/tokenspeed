@@ -14,7 +14,7 @@ from ci_system.ci_register import register_cuda_ci
 
 register_cuda_ci(est_time=5, suite="runtime-1gpu")
 
-ts = pytest.importorskip("tokenspeed_scheduler")
+ts = pytest.importorskip("tokenspeed_engine.scheduler")
 torch = pytest.importorskip("torch")
 
 
@@ -26,6 +26,7 @@ def _scheduler(*, mixed: bool = False):
     cfg.num_snapshot_pages = 1
     cfg.max_scheduled_tokens = 64
     cfg.max_batch_size = 8
+    cfg.max_resident_requests = 8
     cfg.enable_l3_storage = False
     cfg.disable_l2_cache = True
     cfg.disable_prefix_cache = True
@@ -180,6 +181,46 @@ def test_device_packing_keeps_absolute_rows_and_host_mirror(device_type):
         op, device_type, host_tables=True, num_reqs=len(op.request_ids)
     )
     _assert_packed_matches_absolute(op, result)
+
+
+@pytest.mark.parametrize("host_tables", [True, False])
+def test_npu_packing_bypasses_compact_kernel_for_prefill_and_decode(
+    monkeypatch, host_tables
+):
+    pytest.importorskip("torch_npu")
+    if not torch.npu.is_available():
+        pytest.skip("npu device unavailable")
+
+    from tokenspeed.runtime.engine import scheduler_utils
+
+    def _forbid_compact_kernel(*_args, **_kwargs):
+        raise AssertionError("NPU packing must not call _expand_packed_windows")
+
+    monkeypatch.setattr(
+        scheduler_utils, "_expand_packed_windows", _forbid_compact_kernel
+    )
+
+    op = _decode_op(stop_token=16, include_prefill=host_tables)
+    legacy = op.block_tables_arrays()
+    result = scheduler_utils.packed_block_tables_from_forward_op(
+        op, "npu", host_tables=host_tables, num_reqs=len(op.request_ids)
+    )
+    assert list(result.tables) == list(legacy)
+    non_empty_ptrs = {
+        tensor.untyped_storage().data_ptr()
+        for tensor in result.tables.values()
+        if tensor.numel() > 0
+    }
+    assert len(non_empty_ptrs) == 1
+    for group_id, expected in legacy.items():
+        assert result.tables[group_id].dtype == torch.int32
+        assert result.tables[group_id].cpu().tolist() == expected.tolist()
+    if host_tables:
+        assert list(result.tables_cpu) == list(legacy)
+        for group_id, expected in legacy.items():
+            assert result.tables_cpu[group_id].tolist() == expected.tolist()
+    else:
+        assert result.tables_cpu == {}
 
 
 def test_decode_window_compacts_long_reclaimed_prefix():
@@ -374,25 +415,26 @@ def test_total_table_elements_must_fit_int32_before_allocation():
         )
 
 
-def test_ragged_windows_rebuild_absolute_padding():
+@pytest.mark.parametrize("rows", [1, 2])
+def test_ragged_windows_rebuild_absolute_padding(rows):
     from tokenspeed.runtime.engine.scheduler_utils import (
         packed_block_tables_from_forward_op,
     )
 
     op = _window_op(
-        np.array([[4, 5], [6, -1]], dtype=np.int32),
+        np.array([[4, 5], [6, -1]], dtype=np.int32)[:rows],
         3,
-        np.array([[1, 3], [0, 1]], dtype=np.int32),
+        np.array([[1, 3], [0, 1]], dtype=np.int32)[:rows],
     )
     result = packed_block_tables_from_forward_op(
         op,
         "cpu",
         host_tables=True,
-        num_reqs=2,
+        num_reqs=rows,
         expected_group_ids=("full",),
         max_page_id=8,
     )
-    expected = [[0, 4, 5], [6, -1, -1]]
+    expected = [[0, 4, 5], [6, -1, -1]][:rows]
     assert result.tables["full"].tolist() == expected
     assert result.tables_cpu["full"].tolist() == expected
 

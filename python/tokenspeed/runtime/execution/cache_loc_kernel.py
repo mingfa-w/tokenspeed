@@ -32,7 +32,7 @@ from tokenspeed.runtime.utils.triton import tl, triton
 logger = get_colorful_logger(__name__)
 
 
-@triton.jit(do_not_specialize=["max_pages"])
+@triton.jit(do_not_specialize=["max_pages", "uniform_input_length"])
 def compute_out_cache_loc_kernel(
     # Input pointers
     input_lengths_ptr,  # [batch_size] or None for uniform mode
@@ -74,10 +74,11 @@ def compute_out_cache_loc_kernel(
     width. It only feeds the overflow test, the clamp and the row stride,
     none of which need a compile-time constant.
     """
+    tl.static_assert(out_cache_loc_ptr.dtype.element_ty == tl.int64)
     # Program ID represents which request we're processing
-    req_idx = tl.program_id(0)
+    req_idx = tl.program_id(0).to(tl.int64)
 
-    valid_cache_len = tl.load(cache_start_ptr + req_idx)
+    valid_cache_len = tl.load(cache_start_ptr + req_idx).to(tl.int64)
 
     if input_lengths_ptr is not None:
         input_length = tl.load(input_lengths_ptr + req_idx)
@@ -111,7 +112,7 @@ def compute_out_cache_loc_kernel(
 
         # Load page IDs from the batch-ordered page table.
         page_ptrs = page_table_ptr + req_idx * max_pages + page_indices
-        page_ids = tl.load(page_ptrs, mask=mask, other=0)
+        page_ids = tl.load(page_ptrs, mask=mask, other=0).to(tl.int64)
 
         # Compute physical cache locations
         cache_locs = page_ids * page_size + offsets_in_page
@@ -127,7 +128,7 @@ def compute_out_cache_loc_kernel(
         tl.store(output_ptrs, cache_locs, mask=mask)
 
 
-@triton.jit(do_not_specialize=["max_pages"])
+@triton.jit(do_not_specialize=["uniform_input_length"])
 def fused_decode_input_prep_kernel(
     # Inputs
     req_pool_indices_ptr,  # [batch_size]
@@ -184,6 +185,19 @@ def fused_decode_input_prep(
     seq_lens, reading `valid_cache_lengths[pool_idx]` directly so the
     per-iter indexSelect + add are gone too.
     """
+    if req_pool_indices.device.type == "npu":
+        from uni_ops.ops.metadata.sequence_metadata.triton.sequence_metadata import (
+            fused_decode_input_prep as npu_decode_input_prep,
+        )
+
+        return npu_decode_input_prep(
+            positions_ptr,
+            seq_lens_out_ptr,
+            req_pool_indices,
+            valid_cache_lengths,
+            uniform_input_length,
+        )
+
     batch_size = req_pool_indices.shape[0]
     BLOCK_SIZE = 128
     grid = (batch_size,)
@@ -197,7 +211,7 @@ def fused_decode_input_prep(
     )
 
 
-@triton.jit(do_not_specialize=["max_pages"])
+@triton.jit(do_not_specialize=["max_draft_prefix"])
 def dflash_prepare_decode_kernel(
     output_tokens_ptr,
     accept_lengths_ptr,

@@ -89,6 +89,9 @@ def _profile_rank_tag(attn_mapping) -> str:
 _TRACE_HEAD = re.compile(rb'"baseTimeNanoseconds":\s*(\d+),\s*"traceEvents":\s*\[\s*')
 # Bytes searched for that head: the device and distributed metadata before it.
 _TRACE_HEAD_BYTES = 1 << 20
+# Host span thread ids from here up are lane rows, not threads
+# (ts_scheduler::profile::LANE_TID_BASE).
+_LANE_TID_BASE = 1 << 40
 
 
 def _export_with_host_spans(
@@ -163,7 +166,8 @@ def _merge_host_spans(
         ]
         # Named as torch names the threads it saw (by the kernel's thread
         # name); the control thread runs no torch op, so only this names
-        # its lane.
+        # its lane. A lane row (ts_scheduler::profile::Lanes), no thread,
+        # goes by its name alone.
         recorded = {tid for _, _, tid, _, _ in spans}
         events += [
             {
@@ -171,7 +175,11 @@ def _merge_host_spans(
                 "name": "thread_name",
                 "pid": pid,
                 "tid": tid,
-                "args": {"name": f"thread {tid} ({thread})"},
+                "args": {
+                    "name": (
+                        thread if tid >= _LANE_TID_BASE else f"thread {tid} ({thread})"
+                    )
+                },
             }
             for tid, thread in threads
             if tid in recorded
@@ -346,7 +354,7 @@ class Profiler:
                     "the server with --expert-distribution-recorder-mode stat.",
                 )
 
-        if {"CPU", "GPU"} & set(activities):
+        if {"CPU", "GPU"} & set(activities) and self.server_args.device != "npu":
             try:
                 _all_thread_profile_config()
             except RuntimeError as exc:
@@ -403,18 +411,42 @@ class Profiler:
 
         if torchprof_activities:
             try:
-                experimental_config = _all_thread_profile_config()
+                experimental_config = (
+                    None
+                    if self.server_args.device == "npu"
+                    else _all_thread_profile_config()
+                )
             except RuntimeError as exc:
                 return ProfileReqOutput(
                     success=False,
                     message=f"This PyTorch runtime cannot provide all-thread phase profiling: {exc}",
                 )
-            self.torch_profiler = torch.profiler.profile(
-                activities=torchprof_activities,
-                with_stack=with_stack if with_stack is not None else True,
-                record_shapes=record_shapes if record_shapes is not None else False,
-                experimental_config=experimental_config,
-            )
+            if self.server_args.device == "npu":
+                import torch_npu
+                from torch_npu.profiler import ProfilerActivity, ProfilerLevel
+
+                trace_root = os.path.join(self.profiler_output_dir, self.profile_id)
+                self.torch_profiler = torch_npu.profiler.profile(
+                    activities=[ProfilerActivity.CPU, ProfilerActivity.NPU],
+                    with_stack=with_stack if with_stack is not None else True,
+                    record_shapes=record_shapes if record_shapes is not None else False,
+                    experimental_config=torch_npu.profiler._ExperimentalConfig(
+                        profiler_level=ProfilerLevel.Level1,
+                        data_simplification=False,
+                    ),
+                    on_trace_ready=torch_npu.profiler.tensorboard_trace_handler(
+                        trace_root,
+                        worker_name=self.profile_rank_tag,
+                        analyse_flag=False,
+                    ),
+                )
+            else:
+                self.torch_profiler = torch.profiler.profile(
+                    activities=torchprof_activities,
+                    with_stack=with_stack if with_stack is not None else True,
+                    record_shapes=record_shapes if record_shapes is not None else False,
+                    experimental_config=experimental_config,
+                )
             self.torch_profiler.start()
             if self._host_spans is not None:
                 self._host_spans.start()
@@ -511,7 +543,15 @@ class Profiler:
                 self.profiler_output_dir,
                 f"{self.profile_id}-{self.profile_rank_tag}{stage_suffix}.trace.json.gz",
             )
-            if self._host_spans is None:
+            if self.server_args.device == "npu":
+                if self._host_spans is not None:
+                    self._host_spans.stop()
+                logger.info(
+                    "NPU raw profile saved under %s/%s",
+                    self.profiler_output_dir,
+                    self.profile_id,
+                )
+            elif self._host_spans is None:
                 self.torch_profiler.export_chrome_trace(trace_path)
             else:
                 spans, threads = self._host_spans.stop()

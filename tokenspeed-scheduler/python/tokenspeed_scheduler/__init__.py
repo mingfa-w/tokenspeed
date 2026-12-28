@@ -46,10 +46,13 @@ from tokenspeed_scheduler.tokenspeed_scheduler_ext import (  # Core; Execution p
     CapacityModel,
     ExecutionEvent,
     ExecutionPlan,
+    LocalProbePlan,
     RequestSpec,
     Scheduler,
     SchedulerAbort,
     SchedulerConfig,
+    SharedL2Config,
+    SharedL2Pool,
 )
 
 StorageStats = _ext.StorageStats
@@ -57,6 +60,10 @@ HostCacheStats = _ext.HostCacheStats
 StorageConfig = _ext.StorageConfig
 StoragePressure = _ext.StoragePressure
 StorageKind = _ext.StorageKind
+PeerConfig = _ext.PeerConfig
+PeerLandingTier = _ext.PeerLandingTier
+DiskConfig = _ext.DiskConfig
+DiskStats = _ext.DiskStats
 
 PD = _ext.PD
 Cache = _ext.Cache
@@ -86,12 +93,19 @@ __all__ = [
     # Core
     "Scheduler",
     "SchedulerConfig",
+    "SharedL2Config",
+    "SharedL2Pool",
     "StorageConfig",
     "StoragePressure",
     "StorageStats",
     "HostCacheStats",
     "StorageKind",
+    "PeerConfig",
+    "PeerLandingTier",
+    "DiskConfig",
+    "DiskStats",
     "RequestSpec",
+    "LocalProbePlan",
     "AttnKind",
     "CacheGroupConfig",
     "CacheTransferPolicy",

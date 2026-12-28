@@ -34,12 +34,15 @@ def hash_params(device):
         primes,
         engram_hash_reciprocals(primes),
         primes.flatten(1).cumsum(-1) - primes.flatten(1),
-        torch.tensor([[13, 17, 23, 29], [31, 37, 41, 43]], device=device),
+        # The second layer exercises 64-bit products beyond exact FP64 integers.
+        torch.tensor(
+            [[13, 17, 23, 29], [2**53 + 1, 2**54 - 1, 2**55 - 3, 43]], device=device
+        ),
         2,
     )
 
 
-@pytest.mark.parametrize("device", ["cpu", "cuda"])
+@pytest.mark.parametrize("device", ["cpu", "cuda", "npu"])
 @pytest.mark.parametrize(
     "bs,max_length",
     [(1, 1), (16, 1), (16, 4), (16, 256), (128, 3), (3, 2731), (5000, 3)],
@@ -49,8 +52,12 @@ def hash_params(device):
 def test_ngram_preparation(bs, max_length, graph, device, uniform):
     if device == "cuda" and not torch.cuda.is_available():
         pytest.skip("requires CUDA")
+    if device == "npu":
+        pytest.importorskip("torch_npu")
+        if not torch.npu.is_available():
+            pytest.skip("requires an NPU")
     if graph and device == "cpu":
-        pytest.skip("CUDA graph")
+        pytest.skip("requires a device graph")
     generator = torch.Generator().manual_seed(1043317292)
     width, vocab, pool = 3, 128, bs + 3
     slots = torch.randperm(pool, generator=generator)[:bs]
@@ -123,13 +130,18 @@ def test_ngram_preparation(bs, max_length, graph, device, uniform):
     uniform_length = max_length if uniform else 0
     prepare_ngram_inputs(*gpu, prefix, hashes, total, vocab, uniform_length, params)
     if graph:
-        capture = torch.cuda.CUDAGraph()
-        with torch.cuda.graph(capture):
+        # Capture different token IDs so replay must read the refreshed inputs.
+        gpu[8].fill_(-1)
+        backend = torch.npu if device == "npu" else torch.cuda
+        capture = backend.NPUGraph() if device == "npu" else backend.CUDAGraph()
+        with backend.graph(capture):
             prepare_ngram_inputs(
                 *gpu, prefix, hashes, total, vocab, uniform_length, params
             )
         for target, source in zip(gpu, inputs):
             target.copy_(source)
+        hashes.fill_(-1)
+        prefix.fill_(-2)
         capture.replay()
     for actual, expected in [
         (gpu[6], tail),
@@ -584,3 +596,23 @@ def test_ngram_hash_matches_reference_at_production_scale():
     prepare_ngram_inputs(*gpu, prefix, hashes, tokens, vocab, tokens, gpu_params)
     expected = params.hash(ids, gpu[9].cpu(), gpu[10].cpu())
     torch.testing.assert_close(hashes.cpu(), expected, rtol=0, atol=0)
+
+
+def test_registered_device_backend_receives_prepare_and_commit(monkeypatch):
+    from types import SimpleNamespace
+
+    from tokenspeed_kernel.ops.metadata import ngram
+
+    calls = []
+    ids = SimpleNamespace(device=SimpleNamespace(type="test_device"))
+    monkeypatch.setattr(ngram, "_NGRAM_BACKENDS", {})
+    ngram.register_ngram_backend(
+        "test_device",
+        prepare=lambda *args: calls.append(("prepare", args[8])),
+        commit=lambda *args: calls.append(("commit", args[3])),
+    )
+    ngram.prepare_ngram_inputs(*([None] * 8), ids, *([None] * 8))
+    ngram.commit_ngram_inputs(*([None] * 3), ids, *([None] * 8))
+    ngram.unregister_ngram_backend("test_device")
+    assert calls == [("prepare", ids), ("commit", ids)]
+    assert "test_device" not in ngram._NGRAM_BACKENDS

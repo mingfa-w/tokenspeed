@@ -74,6 +74,7 @@ from tokenspeed.runtime.execution.breakable_cuda_graph import (
 )
 from tokenspeed.runtime.execution.forward_batch_info import ForwardMode
 from tokenspeed.runtime.execution.query_shard import QueryShardPlan
+from tokenspeed.runtime.execution.slot_state import stream_scope
 from tokenspeed.runtime.layers.attention.backends.base import (
     AttentionBackend,
     reject_bounded_replay,
@@ -328,7 +329,7 @@ class InklingAttnBackend(AttentionBackend):
         conv_pool = InklingConvStatePool(
             num_layers=num_layers,
             # Row 0 is reserved; the additional slot covers padding.
-            num_slots=attn_config.max_bs + 2,
+            num_slots=attn_config.max_resident_requests + 2,
             conv_dim=inkling_conv_total_dim(
                 text_config, attn_config.component(SoftmaxAttnConfig).attn_tp_size
             ),
@@ -338,7 +339,7 @@ class InklingAttnBackend(AttentionBackend):
         )
         logger.info(
             f"Inkling {('draft ' if is_draft else '')!s}conv state pool: {num_layers:d} "
-            f"layers x {attn_config.max_bs + 2:d} slots, "
+            f"layers x {attn_config.max_resident_requests + 2:d} slots, "
             f"{conv_pool.mem_usage_bytes() / (1 << 20):.1f} MiB",
         )
         kv_dequant_scratch = None
@@ -425,6 +426,12 @@ class InklingAttnBackend(AttentionBackend):
             raise AttributeError("conv_columns is learnt by set_cache_pool")
         return getattr(self.inner, name)
 
+    def model_binding(self, layer_id, binding_type):
+        return self.inner.model_binding(layer_id, binding_type)
+
+    def prefill_request_layout(self):
+        return self.inner.prefill_request_layout()
+
     def child_backends(self) -> tuple[AttentionBackend, ...]:
         return (self.inner,)
 
@@ -498,6 +505,15 @@ class InklingAttnBackend(AttentionBackend):
     def prepare_remote_cache_slots(self, slot_indices: list[int]) -> None:
         """Clear stale hydration state before publishing RDMA destinations."""
         self.conv_pool.remote_restore_pending[slot_indices] = False
+
+    def initialize_local_decode_slots(
+        self, request_slots: torch.Tensor, *, stream: torch.Stream
+    ) -> None:
+        super().initialize_local_decode_slots(request_slots, stream=stream)
+        with stream_scope(stream):
+            # Position zero masks the old ring. A local seed must not hydrate
+            # the previous owner's remote checkpoint before that masked read.
+            self.conv_pool.remote_restore_pending.index_fill_(0, request_slots, False)
 
     def mark_remote_cache_ready(self, slot_index: int) -> None:
         """Arm endpoint hydration after the complete remote transfer succeeds."""

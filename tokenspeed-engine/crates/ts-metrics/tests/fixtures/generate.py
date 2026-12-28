@@ -37,6 +37,7 @@ multiprocess files in ``DIR``; it needs only ``prometheus_client``.
 
 from __future__ import annotations
 
+import importlib.util
 import os
 import subprocess
 import sys
@@ -59,10 +60,17 @@ RELAY_EVENT = [
 
 def render(directory: str) -> str:
     """The sorted exposition of the multiprocess files in ``directory``."""
-    from prometheus_client import CollectorRegistry, generate_latest, multiprocess
+    from prometheus_client import CollectorRegistry, generate_latest
+
+    # Use the production collector without importing GPU runtime dependencies.
+    path = FIXTURE_DIR.parents[4] / "python/tokenspeed/runtime/metrics/multiprocess.py"
+    spec = importlib.util.spec_from_file_location("ts_metrics_multiprocess", path)
+    module = importlib.util.module_from_spec(spec)
+    sys.modules[spec.name] = module
+    spec.loader.exec_module(module)
 
     registry = CollectorRegistry()
-    multiprocess.MultiProcessCollector(registry, path=directory)
+    module.MultiProcessCollector(registry, path=directory)
     lines = generate_latest(registry).decode().splitlines()
     return "\n".join(sorted(lines)) + "\n"
 
@@ -99,6 +107,8 @@ def _run_scenario() -> None:
     engine.record_spec_decode_step(
         num_decode_slots=4, accepted_draft_tokens=5, draft_width=3
     )
+    engine.observe_request_spec_decode_accept_length(2.0)
+    engine.observe_request_spec_decode_accept_length(3.0)
     engine.record_jit_compiles(
         CompileStats(
             startup_compiles=9,
@@ -127,13 +137,18 @@ def _run_scenario() -> None:
     engine.observe_decode_time(1.2)
     engine.observe_time_per_output_token(float("inf"))
     engine.observe_time_per_output_token(0.02)
+    engine.observe_e2e_time_per_output_token(0.03)
     engine.record_completion_tokens(5)
+    engine.observe_request_completion_tokens(0)
+    engine.observe_request_completion_tokens(5)
+    engine.record_decode_prefix_hits(100, 20)
     engine.record_grammar_queue(2)
     engine.record_prefix_hits(
         prompt_tokens=100,
         device_hit_tokens=40,
         host_hit_tokens=30,
         l3_hit_tokens=10,
+        peer_hit_tokens=12,
     )
 
     transfer = KVTransferMetrics(

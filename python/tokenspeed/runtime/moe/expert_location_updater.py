@@ -59,7 +59,6 @@ import torch.distributed as dist
 from tokenspeed.runtime.distributed.process_group_manager import (
     process_group_manager as pg_manager,
 )
-from tokenspeed.runtime.layers.moe.expert import MoELayer
 from tokenspeed.runtime.moe.expert_location import (
     ExpertLocationMetadata,
     ModelConfigForExpertLocation,
@@ -132,6 +131,13 @@ class ExpertLocationUpdater:
 
     def _reserve_staging(self) -> tuple[torch.Tensor, ...]:
         """One layer's worth of slot tensors; every layer must share their layout."""
+        from tokenspeed.runtime.moe.eplb_hooks import active_eplb_hooks
+
+        for hooks in active_eplb_hooks():
+            if hooks.reserve_staging is not None:
+                staged = hooks.reserve_staging(self)
+                if staged is not None:
+                    return staged
         if not self._weights_of_layer:
             raise ValueError("the model exposes no routed expert weights to rebalance")
         num_local = self._placement.num_local_physical_experts
@@ -174,6 +180,11 @@ class ExpertLocationUpdater:
 
     def prewarm(self) -> None:
         """Exchange one element with every peer so the first rebalance pays no channel setup."""
+        from tokenspeed.runtime.moe.eplb_hooks import active_eplb_hooks
+
+        for hooks in active_eplb_hooks():
+            if hooks.prewarm is not None and hooks.prewarm(self):
+                return
         ep_size = len(self._peer_ranks)
         if ep_size == 1:
             return
@@ -208,6 +219,13 @@ class ExpertLocationUpdater:
                 committed placement.
             moves_by_layer: This rank's ``SlotMoves`` per layer.
         """
+        from tokenspeed.runtime.moe.eplb_hooks import active_eplb_hooks
+
+        for hooks in active_eplb_hooks():
+            if hooks.apply is not None and hooks.apply(
+                self, layer_ids, new_rows, moves_by_layer
+            ):
+                return
         # The host side of the switch (inverse rows, valid counts, static map
         # rows) is derived once for the chunk; each layer then switches with
         # a few device copies right after its weights landed.
@@ -257,9 +275,9 @@ class ExpertLocationUpdater:
 def _all_to_all_ep(model: torch.nn.Module) -> bool:
     """Whether the model's MoE layers own all-to-all dispatch (uniform over layers)."""
     flags = {
-        module.supports_all_to_all_ep
+        flag
         for module in model.modules()
-        if isinstance(module, MoELayer)
+        if (flag := getattr(module, "supports_all_to_all_ep", None)) is not None
     }
     if len(flags) != 1:
         raise ValueError(
@@ -293,7 +311,7 @@ def build_expert_location_updater(
         process_group=pg_manager.get_device_process_group(mapping.moe.ep_group),
         peer_ranks=mapping.moe.ep_group,
         ep_rank=mapping.moe.ep_rank,
-        all_to_all_ep=_all_to_all_ep(model),
+        all_to_all_ep=placement.load_rows.local_rows or _all_to_all_ep(model),
         num_groups=ModelConfigForExpertLocation.from_model_config(
             model_config
         ).num_groups,

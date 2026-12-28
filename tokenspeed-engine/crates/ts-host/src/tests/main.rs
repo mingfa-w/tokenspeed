@@ -87,6 +87,37 @@ pub(super) fn run_in_child(test: &str, child: impl FnOnce()) {
     assert!(test_child(test).wait().success());
 }
 
+/// Capture a real process-exit path while keeping failure cleanup bounded.
+pub(super) fn captured_child(test: &str) -> std::process::Output {
+    let mut child = TestChild(
+        Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", test])
+            .env(CHILD, test)
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap(),
+    );
+    let mut stdout = child.0.stdout.take().unwrap();
+    let mut stderr = child.0.stderr.take().unwrap();
+    let out = thread::spawn(move || {
+        let mut bytes = Vec::new();
+        stdout.read_to_end(&mut bytes).unwrap();
+        bytes
+    });
+    let err = thread::spawn(move || {
+        let mut bytes = Vec::new();
+        stderr.read_to_end(&mut bytes).unwrap();
+        bytes
+    });
+    let status = child.wait();
+    std::process::Output {
+        status,
+        stdout: out.join().unwrap(),
+        stderr: err.join().unwrap(),
+    }
+}
+
 #[derive(Clone)]
 struct LogWriter(Arc<Mutex<Vec<u8>>>);
 
@@ -226,10 +257,99 @@ pub(super) fn assert_no_launcher_notification(test: &str, child: impl FnOnce()) 
 }
 
 #[test]
+fn control_panic_publishes_fatal_before_local_cleanup() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use ts_control::health::{Health, HealthLifecycle};
+
+    struct Cleanup<'a> {
+        health: &'a Health,
+        saw_fatal: &'a AtomicBool,
+    }
+
+    impl Drop for Cleanup<'_> {
+        fn drop(&mut self) {
+            self.saw_fatal.store(
+                self.health.snapshot().lifecycle == HealthLifecycle::Fatal,
+                Ordering::Relaxed,
+            );
+        }
+    }
+
+    let health = Arc::new(Health::new(Duration::from_secs(45), Instant::now()));
+    health.mark_serving(Instant::now());
+    let launcher = LauncherFailure {
+        notification: OnceLock::new(),
+        logged: Default::default(),
+        parent: None,
+        health: Mutex::new(None),
+    };
+    launcher.register_health(health.clone());
+    let saw_fatal = AtomicBool::new(false);
+    let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let _cleanup = Cleanup {
+            health: &health,
+            saw_fatal: &saw_fatal,
+        };
+        let _notice = super::PanicNotice(&launcher);
+        panic!("control thread panic");
+    }));
+    assert!(panicked.is_err());
+    assert!(saw_fatal.load(Ordering::Relaxed));
+    assert!(!health.check(Instant::now()));
+}
+
+#[test]
+fn ordinary_scope_exit_does_not_publish_a_panic_failure() {
+    use ts_control::health::{Health, HealthLifecycle};
+
+    let health = Arc::new(Health::new(Duration::from_secs(45), Instant::now()));
+    health.mark_serving(Instant::now());
+    let launcher = LauncherFailure {
+        notification: OnceLock::new(),
+        logged: Default::default(),
+        parent: None,
+        health: Mutex::new(None),
+    };
+    launcher.register_health(health.clone());
+    {
+        let _notice = super::PanicNotice(&launcher);
+    }
+    // Idle readiness needs compute evidence; this guard only preserves lifecycle.
+    assert_eq!(health.snapshot().lifecycle, HealthLifecycle::Serving);
+}
+
+#[test]
+fn fatal_health_is_published_before_serving_cleanup() {
+    use ts_control::health::{Health, HealthLifecycle};
+
+    let health = Arc::new(Health::new(Duration::from_secs(45), Instant::now()));
+    health.mark_serving(Instant::now());
+    let launcher = LauncherFailure {
+        notification: OnceLock::new(),
+        logged: Default::default(),
+        parent: None,
+        health: Mutex::new(None),
+    };
+    launcher.register_health(health.clone());
+    let error = finish_serving(
+        Err(LoopError::Scheduler("serving failed".to_owned())),
+        &launcher,
+        || {
+            assert_eq!(health.snapshot().lifecycle, HealthLifecycle::Fatal);
+            assert!(!health.check(Instant::now()));
+            Ok(())
+        },
+    )
+    .unwrap_err();
+    assert!(matches!(error, HostError::Loop(LoopError::Scheduler(_))));
+}
+
+#[test]
 fn cleanup_failure_is_logged_without_replacing_the_serving_error() {
     // No owning launcher in this in-process diagnostic test.
     let launcher = LauncherFailure {
         notification: OnceLock::new(),
+        health: Mutex::new(None),
         logged: Default::default(),
         parent: None,
     };
@@ -261,6 +381,7 @@ fn cleanup_failure_is_logged_without_replacing_the_serving_error() {
 fn cleanup_failure_after_success_still_propagates() {
     let launcher = LauncherFailure {
         notification: OnceLock::new(),
+        health: Mutex::new(None),
         logged: Default::default(),
         parent: None,
     };
@@ -279,6 +400,7 @@ fn reports_keep_distinct_errors_without_repeating_propagated_failures() {
 
     let launcher = LauncherFailure {
         notification: OnceLock::new(),
+        health: Mutex::new(None),
         logged: Default::default(),
         parent: None,
     };
@@ -453,4 +575,55 @@ trace_provider = resolve
         assert!(super::trace_provider(module.as_any()).unwrap().is_none());
         modules.del_item("ts_context_test").unwrap();
     });
+}
+
+#[test]
+fn bootstrap_selects_the_memory_protocol_for_the_rank() {
+    use pyo3::{
+        prelude::*,
+        types::{PyModule, PyString},
+    };
+
+    run_in_child(
+        "tests::bootstrap_selects_the_memory_protocol_for_the_rank",
+        || {
+            Python::initialize();
+            Python::attach(|py| {
+                let outbox = PyString::new(py, "outbox");
+                let spans = PyString::new(py, "host spans");
+                let peer = PyString::new(py, "peer");
+                let shared = PyString::new(py, "shared L2");
+                let source = c"def prepare_bootstrap(fd):\n    return capability, lambda outbox, protocol, spans, peer, shared: (fd, outbox, protocol, spans, peer, shared)";
+                let module =
+                    PyModule::from_code(py, source, c"bootstrap_test.py", c"bootstrap_test")
+                        .unwrap();
+                for capability in [false, true] {
+                    module.setattr("capability", capability).unwrap();
+                    let (worker, enabled) = super::bootstrap_worker(
+                        &module,
+                        7,
+                        outbox.as_any(),
+                        spans.as_any(),
+                        peer.as_any(),
+                        shared.as_any(),
+                    )
+                    .unwrap();
+                    assert_eq!(enabled, capability);
+                    assert_eq!(
+                        worker
+                            .extract::<(i32, String, u32, String, String, String)>()
+                            .unwrap(),
+                        (
+                            7,
+                            "outbox".to_owned(),
+                            if capability { 3 } else { 2 },
+                            "host spans".to_owned(),
+                            "peer".to_owned(),
+                            "shared L2".to_owned()
+                        )
+                    );
+                }
+            });
+        },
+    );
 }

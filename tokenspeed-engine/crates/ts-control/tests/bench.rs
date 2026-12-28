@@ -25,7 +25,7 @@
 
 use std::collections::BTreeSet;
 use std::ffi::CString;
-use std::sync::{mpsc, Once};
+use std::sync::{mpsc, Arc, Once};
 use std::time::{Duration, Instant};
 
 use pyo3::{prelude::*, types::PyDict};
@@ -33,8 +33,8 @@ use ts_collective::{Group, Listener, Mesh};
 use ts_control::batch_log::BatchLogConfig;
 use ts_control::control::ControlConfig;
 use ts_control::event_loop::{
-    DataPlane, DataPlaneError, Dispatch, DpRound, EventLoop, Frontend, Load, LoopConfig, Ranks,
-    Subsystems,
+    CompletedForward, DataPlane, DataPlaneError, Dispatch, DpRound, EventLoop, Frontend, Load,
+    LoopConfig, Ranks, Subsystems,
 };
 use ts_control::ingress::{Admission, IngressLimits, LogprobServability};
 use ts_control::output::{FinishLog, ForwardResult, OutputProcessor, Role, StreamedOutput};
@@ -52,7 +52,6 @@ static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
 const NO_FINISH_LOG: FinishLog = FinishLog {
     enabled: false,
     request_stats: false,
-    ttft_percentage: 0,
 };
 
 /// (rid, input_length, extend_prefix_len, prefill_length)
@@ -70,11 +69,13 @@ fn batch(rows: &[(&str, i32, i32, i32)], num_extends: usize) -> ForwardBatchView
 
 fn result(tokens: &[i32], lengths: &[i32]) -> ForwardResult {
     ForwardResult {
+        full_vocab_topk: None,
         output_tokens: tokens.to_vec(),
         output_lengths: lengths.to_vec(),
         output_logprobs: None,
         output_token_cumulative_probs: None,
         nan_flags: None,
+        request_ends: None,
         next_input_ids: None,
         serving_compiles: None,
         grammar_terminated_at: None,
@@ -98,6 +99,7 @@ fn bench_commit_decode() {
         1,
         Some(1 << 24),
         Role::Plain,
+        false,
         NO_FINISH_LOG,
         false,
         None,
@@ -187,6 +189,7 @@ cfg = ts.SchedulerConfig()
 cfg.prefix_granularity = {page}
 cfg.max_scheduled_tokens = {tokens}
 cfg.max_batch_size = {rows}
+cfg.max_resident_requests = {rows}
 cfg.num_device_pages = {pages} + 1
 cfg.num_snapshot_pages = 1
 cfg.cache_groups = [ts.CacheGroupConfig(group_id="full_attention", block_granularity={page},
@@ -259,15 +262,26 @@ impl DataPlane for InstantDevice {
         }))
     }
 
-    fn complete(&mut self, pending: ForwardResult) -> Result<ForwardResult, DataPlaneError> {
-        Ok(pending)
+    fn complete(&mut self, pending: ForwardResult) -> Result<CompletedForward, DataPlaneError> {
+        Ok(CompletedForward {
+            result: pending,
+            completed_at: Instant::now(),
+        })
     }
 
     fn poll_cache_events(&mut self) -> Result<Vec<CacheEvent>, DataPlaneError> {
         Ok(Vec::new())
     }
 
-    fn release(&mut self, _: &[String]) -> Result<(), DataPlaneError> {
+    fn replay_retirement_enabled(&self) -> bool {
+        false
+    }
+
+    fn poll_replay_retirement(&mut self) -> Result<u64, DataPlaneError> {
+        unreachable!("no recurrent State in the benchmark")
+    }
+
+    fn release(&mut self, _: &[String], _: Option<u64>) -> Result<(), DataPlaneError> {
         Ok(())
     }
 
@@ -301,6 +315,14 @@ impl DataPlane for InstantDevice {
         unreachable!("no control operation in the benchmark")
     }
 
+    fn check_memory_transition(
+        &mut self,
+        _: &[String],
+        _: bool,
+    ) -> Result<(bool, String), DataPlaneError> {
+        unreachable!("no control operation in the benchmark")
+    }
+
     fn release_memory(&mut self, _: &[String]) -> Result<(), DataPlaneError> {
         unreachable!("no control operation in the benchmark")
     }
@@ -313,8 +335,11 @@ impl DataPlane for InstantDevice {
         unreachable!("no control operation in the benchmark")
     }
 
-    #[allow(clippy::type_complexity)]
-    fn snapshot_expert_load(&mut self) -> Result<(Vec<Vec<i64>>, Vec<Vec<i32>>), DataPlaneError> {
+    fn finish_memory_resume(&mut self) -> Result<(), DataPlaneError> {
+        unreachable!("no control operation in the benchmark")
+    }
+
+    fn snapshot_expert_load(&mut self) -> Result<ts_control::eplb::ExpertLoad, DataPlaneError> {
         unreachable!("no expert rebalance in the benchmark")
     }
 
@@ -322,12 +347,20 @@ impl DataPlane for InstantDevice {
         unreachable!("no grammar in the benchmark")
     }
 
-    fn epd_publish(&mut self, _: &[ts_pd::LandedRequest]) -> Result<(), DataPlaneError> {
+    fn epd_publish(&mut self, _: &[ts_pd::LandedItems]) -> Result<(), DataPlaneError> {
+        unreachable!("no EPD in the benchmark")
+    }
+
+    fn epd_rebuild(&mut self, _: &[(String, Vec<usize>)]) -> Result<(), DataPlaneError> {
         unreachable!("no EPD in the benchmark")
     }
 
     fn epd_released(&mut self) -> Result<Vec<usize>, DataPlaneError> {
         unreachable!("no EPD in the benchmark")
+    }
+
+    fn set_expert_recording(&mut self, _: bool) -> Result<(), DataPlaneError> {
+        unreachable!("no expert rebalance in the benchmark")
     }
 
     fn apply_expert_placement(
@@ -399,6 +432,7 @@ fn round_loop_config(shape: &RoundShape, pages: usize) -> LoopConfig {
         in_flight_depth: 1,
         prefill_delay: None,
         limits: IngressLimits {
+            probe_prefill_tokens: 1,
             vocab_size: 1 << 17,
             eos_token_ids: vec![2],
             top_k_exclusive_max: Some(ts_control::sampling::TOP_K_FUSED_MAX),
@@ -411,8 +445,10 @@ fn round_loop_config(shape: &RoundShape, pages: usize) -> LoopConfig {
             reasoning: None,
             reasoning_usage: None,
             logprobs: LogprobServability {
+                full_vocab_top_k: 0,
                 supports_prompt_logprobs: true,
                 logprob_order: "torch".to_owned(),
+                blockwise_logprob_order: false,
                 pipeline_parallel: false,
                 disaggregated: false,
                 lm_head_tp_under_dp: false,
@@ -425,9 +461,11 @@ fn round_loop_config(shape: &RoundShape, pages: usize) -> LoopConfig {
         request_token_history: false,
         request_token_history_lookback: None,
         controls: ControlConfig {
+            backup_device_kv: false,
             memory_saver: false,
+            replica_memory_transitions: false,
             memory_regions: Vec::new(),
-            l3_weight_version: None,
+            shared_weight_version: None,
             allow_reload_forward: false,
         },
         batch_log: BatchLogConfig {
@@ -441,6 +479,7 @@ fn round_loop_config(shape: &RoundShape, pages: usize) -> LoopConfig {
             log_spec_accept_lengths: false,
         },
         kv_events: false,
+        epd_admission: None,
         epd_receive_enabled: false,
         eager_grammar: false,
     }
@@ -477,7 +516,7 @@ fn bench_rounds(name: &str, shape: RoundShape) {
     });
     let config = round_loop_config(&shape, pages);
     let mut event_loop = EventLoop::new(
-        round_scheduler(&shape, pages),
+        Arc::new(parking_lot::Mutex::new(round_scheduler(&shape, pages))),
         InstantDevice {
             plans,
             verify_width: shape.verify_width,
@@ -495,6 +534,7 @@ fn bench_rounds(name: &str, shape: RoundShape) {
             1,
             Some(1 << 24),
             Role::Plain,
+            false,
             NO_FINISH_LOG,
             false,
             None,

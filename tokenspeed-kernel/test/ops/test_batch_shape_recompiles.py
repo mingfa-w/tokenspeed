@@ -418,10 +418,10 @@ def test_dsa_local_topk_to_global_slots_table_width():
     run(1)
 
 
-def test_dsv41_index_topk_table_width():
-    from test_attention_dsv41_index_scan import _inputs
-    from tokenspeed_kernel.ops.attention import dsv41
-    from tokenspeed_kernel.ops.attention.dsv41 import triton as implementation
+def test_index_topk_table_width():
+    from test_attention_deepseek_v41_index_scan import _inputs
+    from tokenspeed_kernel.ops.attention import deepseek_v41
+    from tokenspeed_kernel.ops.attention.deepseek_v41 import triton as implementation
 
     q, w, _, cache, table, visible = _inputs(DEVICE, torch.bfloat16)
     visible.copy_(torch.tensor([65, 513, 0], device=DEVICE))
@@ -430,7 +430,7 @@ def test_dsv41_index_topk_table_width():
         pages = torch.full((3, 2 * cols), -1, dtype=torch.int32, device=DEVICE)
         pages = pages[:, ::2]
         pages[:, :128].copy_(table)
-        return dsv41.index_topk(
+        return deepseek_v41.index_topk(
             q,
             w,
             cache,
@@ -459,8 +459,8 @@ def test_dsv41_index_topk_table_width():
 
 @pytest.mark.parametrize("with_candidates", [False, True])
 @pytest.mark.parametrize("sort_positions", [False, True])
-def test_dsv41_finish_selection_width(with_candidates, sort_positions):
-    from tokenspeed_kernel.ops.attention.dsv41 import triton as implementation
+def test_deepseek_v41_finish_selection_width(with_candidates, sort_positions):
+    from tokenspeed_kernel.ops.attention.deepseek_v41 import triton as implementation
 
     scores = torch.ones((2, 128), device=DEVICE)
     scores[:, 3] = -torch.inf
@@ -500,8 +500,8 @@ def test_dsv41_finish_selection_width(with_candidates, sort_positions):
 
 
 @pytest.mark.parametrize("with_candidates", [False, True])
-def test_dsv41_write_selection_width(with_candidates):
-    from tokenspeed_kernel.ops.attention.dsv41 import triton as implementation
+def test_deepseek_v41_write_selection_width(with_candidates):
+    from tokenspeed_kernel.ops.attention.deepseek_v41 import triton as implementation
 
     def run(k, c):
         selected = torch.arange(k, dtype=torch.int32, device=DEVICE).repeat(2, 1)
@@ -547,13 +547,13 @@ def test_dsv41_write_selection_width(with_candidates):
             run(k, k if with_candidates else 0)
 
 
-def test_dsv41_page_table_geometry():
-    """The dsv41 address kernels take the page table's rows, columns,
+def test_deepseek_v41_page_table_geometry():
+    """The deepseek_v41 address kernels take the page table's rows, columns,
     strides and pool capacity as runtime scalars. Rows follow the batch and
     columns the longest request, so a lone request (one row, which Triton
     otherwise folds into a constant) or a width crossing a multiple of 16
     must not recompile."""
-    from tokenspeed_kernel.ops.attention.dsv41 import triton as dsv41
+    from tokenspeed_kernel.ops.attention.deepseek_v41 import triton as deepseek_v41
     from tokenspeed_kernel.ops.attention.mla._triton import page_table
 
     base = torch.tensor([3, 1, 7, 2], dtype=torch.int32, device=DEVICE)
@@ -574,7 +574,7 @@ def test_dsv41_page_table_geometry():
             torch.empty((n, 128), dtype=torch.int32, device=DEVICE),
             torch.empty(n, dtype=torch.int32, device=DEVICE),
         )
-        dsv41.decode_window(positions, requests, *window, table, pages)
+        deepseek_v41.decode_window(positions, requests, *window, table, pages)
         compressor = tuple(
             torch.empty(n, dtype=dtype, device=DEVICE)
             for dtype in (
@@ -586,12 +586,12 @@ def test_dsv41_page_table_geometry():
                 torch.int64,
             )
         )
-        dsv41.compressor_metadata(positions, requests, table, pages, *compressor)
-        selection, lengths = dsv41.selection_table(positions, requests, table, 4)
+        deepseek_v41.compressor_metadata(positions, requests, table, pages, *compressor)
+        selection, lengths = deepseek_v41.selection_table(positions, requests, table, 4)
         assert (selection[:, 4:] == -1).all()
         return (
             page_table.bounded_group_slots(positions, requests, table, 64, 1, 1, pages),
-            dsv41.global_slots(selected, positions, requests, table, 4, pages),
+            deepseek_v41.global_slots(selected, positions, requests, table, 4, pages),
             selection[:, :4],
             lengths,
             *window,
@@ -603,10 +603,10 @@ def test_dsv41_page_table_geometry():
     assert expected[0][[1, 3, 4, 6]].tolist() == [197, 64, 450, -1]
     with assert_no_triton_compile(
         page_table._group_slots_kernel,
-        dsv41._global_slots_kernel,
-        dsv41._selection_table_kernel,
-        dsv41._decode_window_kernel,
-        dsv41._compressor_metadata,
+        deepseek_v41._global_slots_kernel,
+        deepseek_v41._selection_table_kernel,
+        deepseek_v41._decode_window_kernel,
+        deepseek_v41._compressor_metadata,
     ):
         for rows, cols, col_stride, pages in (
             (1, 4, 1, 9),
@@ -622,24 +622,24 @@ def test_dsv41_page_table_geometry():
                 torch.testing.assert_close(got, want, rtol=0, atol=0)
 
 
-def test_dsv41_cache_pack_row_count():
-    from tokenspeed_kernel.ops.attention.dsv41 import triton as dsv41
+def test_cache_pack_row_count():
+    from tokenspeed_kernel.ops.attention.deepseek_v41 import triton as deepseek_v41
 
     # Packing index queries gives each row its own slot, so the slot bound is
     # the row count. Rows are independent: a shorter batch is a prefix.
     x = torch.randn(1500, 128, device=DEVICE, dtype=torch.bfloat16)
-    full_packed = dsv41.cache_pack(x, "index", None)
-    full_unpacked = dsv41.cache_unpack(full_packed, "index", None)
+    full_packed = deepseek_v41.cache_pack(x, "index", None)
+    full_unpacked = deepseek_v41.cache_unpack(full_packed, "index", None)
 
     def run(rows):
-        packed = dsv41.cache_pack(x[:rows], "index", None)
-        unpacked = dsv41.cache_unpack(full_packed[:rows], "index", None)
+        packed = deepseek_v41.cache_pack(x[:rows], "index", None)
+        unpacked = deepseek_v41.cache_unpack(full_packed[:rows], "index", None)
         torch.testing.assert_close(packed, full_packed[:rows], rtol=0, atol=0)
         torch.testing.assert_close(unpacked, full_unpacked[:rows], rtol=0, atol=0)
 
     run(32)
     run(33)
-    with assert_no_triton_compile(dsv41._pack_kernel, dsv41._gather_kernel):
+    with assert_no_triton_compile(deepseek_v41._pack_kernel, deepseek_v41._gather_kernel):
         for rows in (48, 97, 130, 1483):
             run(rows)
 
@@ -655,47 +655,6 @@ def _capacity_sweep(max_sequences):
             cases.append((tuple(lengths), capacity))
     cases.append(((1,), 1))
     return cases
-
-
-def test_kda_prepare_capacity_scan_token_and_sequence_counts():
-    from tokenspeed_kernel.ops.attention.kda._triton import prefill_scan_inputs as scan
-
-    heads, dim = 2, 128
-
-    def run(case, boundary_dtype=torch.int64):
-        lengths, capacity = case
-        live, sequences = sum(lengths), len(lengths)
-
-        def randn(*shape):
-            return torch.randn(1, capacity, *shape, device=DEVICE).bfloat16()
-
-        q, k, v, gate = (randn(heads, dim) for _ in range(4))
-        beta = randn(heads)
-        bounds = F.pad(torch.tensor(lengths).cumsum(0), (1, 0)).to(DEVICE)
-        bounds = bounds.to(boundary_dtype)
-        oq, ok, ov, og, ob, chunks, chunk_rows = scan.prepare_capacity_scan(
-            q, k, v, gate, beta, bounds
-        )
-        rows = torch.arange(capacity, device=DEVICE) < live
-        for got, x in ((oq, q), (ok, k), (ov, v), (og, gate.float())):
-            assert torch.equal(got, x * rows[None, :, None, None])
-        assert torch.equal(ob, beta * rows[None, :, None])
-        counts = [triton_cdiv(n, 16) for n in lengths]
-        expected = [s for s, c in enumerate(counts) for _ in range(c)]
-        expected += [sequences - 1] * (chunk_rows.numel() - len(expected))
-        assert chunks.tolist() == [0, *torch.tensor(counts).cumsum(0).tolist()]
-        assert chunk_rows.tolist() == expected
-
-    # One launch compiles the kernel; token, sequence and chunk counts then
-    # sweep every integer class and several fixed-width sequence tiles.
-    sweep = _capacity_sweep(130)
-    run(sweep[-1])
-    with assert_no_triton_compile(scan._prepare_capacity_scan_kernel):
-        for case in sweep:
-            run(case)
-    # Serving passes int64 boundaries; int32 ones compile their own binary.
-    for case in sweep[::5]:
-        run(case, torch.int32)
 
 
 def test_causal_conv1d_capacity_metadata_counts():
@@ -725,74 +684,6 @@ def test_causal_conv1d_capacity_metadata_counts():
     with assert_no_triton_compile(causal_conv1d_metadata._refresh_conv_capacity_kernel):
         for case in sweep:
             run(case)
-
-
-def test_kda_commit_conv_window_batch_size():
-    from tokenspeed_kernel.ops.attention.kda._triton.recurrent import (
-        batched_kda_commit_conv_window_kernel,
-    )
-
-    layers, steps, conv_dim, pages = 2, 4, 3 * 2 * 128, 160
-    generator = torch.Generator(device="cpu").manual_seed(0)
-    qkv = torch.randn(layers, 64 * steps, conv_dim, generator=generator).bfloat16()
-    pools = torch.randn(layers, pages, conv_dim, 3, generator=generator).bfloat16()
-    qkv, pools = qkv.to(DEVICE), pools.to(DEVICE)
-
-    def run(batch):
-        conv = pools.clone()
-        # Per-layer descriptors: raw QKV at slot 0, convolution history at slot 2.
-        addresses = torch.tensor(
-            [
-                [qkv[i].data_ptr(), 0, conv[i].data_ptr()] + [0] * 7
-                for i in range(layers)
-            ],
-            dtype=torch.uint64,
-            device=DEVICE,
-        )
-        # Reads come from the first 80 pages and writes go to the rest; -1 skips.
-        reads = torch.randint(-1, 80, (layers, batch), generator=generator)
-        writes = 80 + torch.randperm(80, generator=generator)[:batch].repeat(layers, 1)
-        writes[:, 1::5] = -1
-        accepted = torch.randint(-1, steps + 2, (batch,), generator=generator)
-        batched_kda_commit_conv_window_kernel[
-            (layers, batch, triton_cdiv(conv_dim, 128))
-        ](
-            addresses,
-            qkv,
-            conv,
-            torch.arange(layers, dtype=torch.int32, device=DEVICE),
-            reads.int().to(DEVICE),
-            writes.int().to(DEVICE),
-            accepted.int().to(DEVICE),
-            batch,
-            T=steps,
-            STRIDE_QKV=conv_dim,
-            STRIDE_CONV=3 * conv_dim,
-            CONV_DIM=conv_dim,
-            BLOCK=128,
-            num_warps=1,
-        )
-        expected = pools.clone()
-        for layer in range(layers):
-            for request in range(batch):
-                read, write = int(reads[layer, request]), int(writes[layer, request])
-                if write < 0:
-                    continue
-                window = (
-                    pools[layer, read]
-                    if read >= 0
-                    else torch.zeros_like(pools[layer, 0])
-                )
-                taken = min(max(int(accepted[request]), 0), steps)
-                rows = qkv[layer, request * steps : request * steps + taken]
-                history = torch.cat((window, rows.transpose(0, 1)), dim=1)
-                expected[layer, write] = history[:, -3:]
-        assert torch.equal(conv, expected)
-
-    run(3)
-    with assert_no_triton_compile(batched_kda_commit_conv_window_kernel):
-        for batch in (1, 2, 16, 17, 32, 48, 63, 64):
-            run(batch)
 
 
 def test_dp_sampling_kernels_bucket_size():
@@ -900,8 +791,7 @@ def test_mha_decode_and_extend_table_width():
     kv_lens = [64, 130, 17, 191]
     k_cache, v_cache, table = _paged_kv(kv_lens, 2, 64, 64)
     seqlens = torch.tensor(kv_lens, dtype=torch.int32, device=DEVICE)
-    # 8 query heads over 2 KV heads take the grouped decode kernel, 2 over 2
-    # the per-head one.
+    # 8 query heads over 2 KV heads fold 4 heads into a program, 2 over 2 one.
     q_grouped = torch.randn(4, 8, 64, device=DEVICE, dtype=torch.bfloat16)
     q_per_head = torch.randn(4, 2, 64, device=DEVICE, dtype=torch.bfloat16)
     q_lens = torch.tensor([1, 3, 2, 4], dtype=torch.int32, device=DEVICE)
@@ -921,6 +811,8 @@ def test_mha_decode_and_extend_table_width():
                 max_seqlen_q=1,
                 max_seqlen_k=256,
                 solution="triton",
+                block_draft=False,
+                batch_invariant=False,
             )
             for q in (q_grouped, q_per_head)
         ]
@@ -941,8 +833,8 @@ def test_mha_decode_and_extend_table_width():
     expected = run(table.shape[1])
     run(16)
     with assert_no_triton_compile(
-        decode._fwd_kernel_stage1,
-        decode._fwd_grouped_kernel_stage1,
+        decode._fwd_folded_kernel_stage1,
+        decode._fwd_folded_kernel_stage2,
         prefill._fwd_kernel,
     ):
         for cols in (5, 7, 19, 40):
@@ -1113,6 +1005,29 @@ def test_kpool_dense_scores_width():
             got = run(extra_pools, extra_cols)
             torch.testing.assert_close(got[:, :num_pools], expected, rtol=0, atol=0)
             assert torch.all(got[:, num_pools:] == -float("inf"))
+
+
+def test_kpool_decode_metadata_token_count_and_query_rows():
+    from tokenspeed_kernel.ops.attention.kpool import triton as kpool_triton
+
+    seq_lens = torch.arange(100, 100 + 300, dtype=torch.int32, device=DEVICE)
+
+    def run(requests, q_len):
+        req_ids, causal_lens = kpool_triton._prepare_kpool_decode_metadata(
+            seq_lens, requests * q_len, q_len
+        )
+        tokens = torch.arange(requests * q_len, device=DEVICE)
+        expected_reqs = tokens // q_len
+        expected_lens = seq_lens[expected_reqs] - (q_len - 1) + tokens % q_len
+        assert torch.equal(req_ids, expected_reqs.to(torch.int32))
+        assert torch.equal(causal_lens, expected_lens.clamp_min(0).to(torch.int32))
+
+    run(4, 4)
+    # Draft (one row a request) and verify (K + 1 rows) forwards and every
+    # batch size share the warmed binary.
+    with assert_no_triton_compile(kpool_triton._kpool_decode_metadata_kernel):
+        for requests, q_len in ((1, 1), (3, 4), (17, 6), (300, 1), (64, 8)):
+            run(requests, q_len)
 
 
 def test_compact_kvp_pages_table_width():

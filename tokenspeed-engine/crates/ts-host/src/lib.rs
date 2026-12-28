@@ -23,12 +23,20 @@
 //! The launching Python interpreter imports this extension and enters the
 //! scheduling loop on its main thread with the GIL released. The forward
 //! thread runs the Python data plane; completion queries acquire the GIL.
+//!
+//! The extension also serves a shared L2 pool's owner, which is no rank
+//! (`shared_l2_owner`).
 
+mod cache_events;
 mod data_plane;
 mod encode;
+mod health_config;
 mod host_spans;
 mod logging;
 mod pd;
+mod peer;
+mod shared_l2;
+mod shared_l2_owner;
 
 use std::{
     collections::HashSet,
@@ -37,10 +45,13 @@ use std::{
         Arc, Mutex, OnceLock,
     },
     thread,
-    time::Duration,
+    time::{Duration, Instant},
 };
 
-use pyo3::{prelude::*, types::PyBytes};
+use pyo3::{
+    prelude::*,
+    types::{PyBytes, PyTuple},
+};
 use ts_collective::{Group, Listener, Mesh};
 use ts_control::{
     batch_log::BatchLogConfig,
@@ -48,6 +59,7 @@ use ts_control::{
     eplb::{Algorithm, Controller, EplbConfig, EplbSpecs, COMMIT_DELAY_FORWARDS},
     event_loop::{EventLoop, LoopConfig, LoopError, PrefillDelay, Ranks, Subsystems},
     grammar::{GrammarConfig, Grammars, ReasoningGrammar},
+    health::Health,
     ingress::{IngressLimits, LogprobServability},
     json_framing::{JsonFraming, MessageBoundary},
     kv_events::{KvEventPublisher, KvEventsConfig},
@@ -56,7 +68,8 @@ use ts_control::{
     transport::{EngineTransport, TransportError},
 };
 use ts_metrics::{
-    EngineLabels, EngineMetrics, Exporter, KvTransferMetrics, L3Labels, L3Metrics, MetricsConfig,
+    DiskMetrics, EngineLabels, EngineMetrics, Exporter, KvTransferMetrics, L3Labels, L3Metrics,
+    MetricsConfig,
 };
 use ts_scheduler::Scheduler;
 use ts_wire::EngineCoreReadyResponse;
@@ -78,12 +91,17 @@ static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
 /// to connect.
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(600);
 
+// Protocol 3 extends weight-load agreement with replica-wide memory transitions.
+const WEIGHT_UPDATE_PROTOCOL: u32 = 2;
+const WEIGHT_UPDATE_WITH_MEMORY_TRANSITIONS_PROTOCOL: u32 = 3;
+
 /// Collective group ids. Replicas are disjoint, and so are pipelines, so each
 /// kind shares one id.
 const DP_GROUP: u32 = 0;
 const REPLICA_GROUP: u32 = 1;
 const PP_GROUP: u32 = 2;
 const EP_GROUP: u32 = 3;
+const PEER_NODE_GROUP: u32 = 4;
 
 #[derive(Debug, thiserror::Error)]
 enum HostError {
@@ -105,14 +123,138 @@ enum HostError {
     KvEvents(#[from] ts_control::kv_events::KvEventsError),
     #[error("the L3 store: {0}")]
     Storage(#[from] ts_mooncake::Error),
+    #[error("the Disk tier: {0}")]
+    Disk(#[from] ts_control::disk::DiskError),
     #[error(transparent)]
     Loop(#[from] LoopError),
     #[error("the EPD embedding sender: {0}")]
     Sender(#[from] ts_pd::StartError),
     #[error("the encode loop: {0}")]
     Encode(#[from] ts_control::encode::EncodeError),
+    #[error("peer prefix sharing: {0}")]
+    Peer(String),
     #[error("{0}")]
     Io(#[from] std::io::Error),
+}
+
+/// The data plane's `DiskSettings` (`cache/disk.py`), or None without the
+/// Disk tier. Storage mismatches raise ValueError. Python inspection
+/// exceptions propagate to the caller.
+fn disk_settings(settings: &Bound<'_, PyAny>) -> PyResult<Option<ts_control::disk::DiskSettings>> {
+    if settings.is_none() {
+        return Ok(None);
+    }
+    let backend: String = settings.getattr("backend")?.extract()?;
+    let backend = match backend.as_str() {
+        "io_uring" => ts_disk::Backend::IoUring,
+        "psync" => ts_disk::Backend::Psync,
+        other => {
+            return Err(pyo3::exceptions::PyValueError::new_err(format!(
+                "unsupported Disk tier I/O backend {other:?}"
+            )))
+        }
+    };
+    let groups: Vec<(usize, usize, usize)> = settings.getattr("groups")?.extract()?;
+    let layout = |num_lcm_blocks: usize| -> PyResult<ts_l3::HostLayout> {
+        Ok(ts_l3::HostLayout {
+            groups: groups
+                .iter()
+                .map(|&(packing, block_bytes, shard_count)| ts_l3::GroupLayout {
+                    packing,
+                    block_bytes,
+                    shard_count,
+                })
+                .collect(),
+            lcm_block_bytes: settings.getattr("lcm_block_bytes")?.extract()?,
+            num_lcm_blocks,
+            owner_rank: settings.getattr("owner_rank")?.extract()?,
+            tp_rank: settings.getattr("tp_rank")?.extract()?,
+        })
+    };
+    let host_buffer: usize = settings.getattr("host_buffer")?.extract()?;
+    let host_buffer_bytes: usize = settings.getattr("host_buffer_bytes")?.extract()?;
+    let host_owner = settings.getattr("host_owner")?;
+    let matches_host_buffer =
+        || -> PyResult<bool> {
+            let torch = settings.py().import("torch")?;
+            if !host_owner.is_instance(&torch.getattr("Tensor")?)?
+                || host_owner
+                    .getattr("device")?
+                    .getattr("type")?
+                    .extract::<String>()?
+                    != "cpu"
+                || !host_owner
+                    .getattr("layout")?
+                    .eq(torch.getattr("strided")?)?
+                || !host_owner
+                    .call_method0("is_contiguous")?
+                    .extract::<bool>()?
+                || host_owner.call_method0("is_neg")?.extract::<bool>()?
+                || host_owner.call_method0("is_conj")?.extract::<bool>()?
+            {
+                return Ok(false);
+            }
+            let address = host_owner.call_method0("data_ptr")?.extract::<usize>()?;
+            let elements = host_owner.call_method0("numel")?.extract::<usize>()?;
+            let element_bytes = host_owner
+                .call_method0("element_size")?
+                .extract::<usize>()?;
+            Ok(address == host_buffer
+                && elements.checked_mul(element_bytes) == Some(host_buffer_bytes))
+        };
+    if !matches_host_buffer()? {
+        return Err(pyo3::exceptions::PyValueError::new_err(
+            "host_owner must be a contiguous CPU tensor matching host_buffer and host_buffer_bytes",
+        ));
+    }
+    // The tensor can be rebound independently of the registered address.
+    let untyped_storage = host_owner.call_method0("untyped_storage")?;
+    let storage_nbytes = untyped_storage.call_method0("nbytes")?.extract::<usize>()?;
+    if storage_nbytes < host_buffer_bytes {
+        return Err(pyo3::exceptions::PyValueError::new_err(
+            "host_owner storage is smaller than host_buffer_bytes",
+        ));
+    }
+    if host_buffer_bytes > 0 {
+        let storage_ptr = untyped_storage
+            .call_method0("data_ptr")?
+            .extract::<usize>()?;
+        let in_storage = host_buffer != 0
+            && storage_ptr != 0
+            && host_buffer >= storage_ptr
+            && host_buffer
+                .checked_add(host_buffer_bytes)
+                .zip(storage_ptr.checked_add(storage_nbytes))
+                .is_some_and(|(buffer_end, storage_end)| buffer_end <= storage_end);
+        if !in_storage {
+            return Err(pyo3::exceptions::PyValueError::new_err(
+                "host_buffer byte range must lie within host_owner storage",
+            ));
+        }
+    }
+    let host_owner = PyTuple::new(settings.py(), [&host_owner, &untyped_storage])?
+        .into_any()
+        .unbind();
+    Ok(Some(ts_control::disk::DiskSettings {
+        file: std::path::PathBuf::from(settings.getattr("file")?.extract::<String>()?),
+        file_bytes: settings.getattr("file_bytes")?.extract()?,
+        executor: ts_disk::ExecutorConfig {
+            backend,
+            queue_depth: settings.getattr("queue_depth")?.extract()?,
+            write_queue_depth: settings.getattr("write_queue_depth")?.extract()?,
+            max_io_bytes: settings.getattr("max_io_bytes")?.extract()?,
+            write_bytes_per_second: settings.getattr("write_bytes_per_second")?.extract()?,
+        },
+        host: ts_l3::HostBuffer {
+            base: host_buffer,
+            len: host_buffer_bytes,
+        },
+        host_owner: Arc::new(host_owner),
+        host_layout: layout(settings.getattr("num_host_lcm_blocks")?.extract()?)?,
+        disk_layout: layout(settings.getattr("num_disk_lcm_blocks")?.extract()?)?,
+        max_operations: settings.getattr("max_operations")?.extract()?,
+        push_ring_bytes: settings.getattr("push_ring_bytes")?.extract()?,
+    }))
 }
 
 fn python_error(py: Python<'_>, error: PyErr) -> HostError {
@@ -122,6 +264,8 @@ fn python_error(py: Python<'_>, error: PyErr) -> HostError {
 struct Args {
     control_fd: i32,
     enable_async_logging: bool,
+    cache_events: Option<cache_events::Settings>,
+    health_timeout: Duration,
 }
 
 /// The control and forward threads report to the same launcher.
@@ -131,6 +275,19 @@ struct LauncherFailure {
     notification: OnceLock<()>,
     logged: Mutex<HashSet<String>>,
     parent: Option<libc::pid_t>,
+    health: Mutex<Option<Arc<Health>>>,
+}
+
+// Declare after EventLoop: publish a panic before its data-plane destructor
+// can block while joining a forward thread. The outer handler logs the error.
+struct PanicNotice<'a>(&'a LauncherFailure);
+
+impl Drop for PanicNotice<'_> {
+    fn drop(&mut self) {
+        if thread::panicking() {
+            let _ = self.0.notify();
+        }
+    }
 }
 
 impl LauncherFailure {
@@ -142,13 +299,29 @@ impl LauncherFailure {
             notification: OnceLock::new(),
             logged: Mutex::new(HashSet::new()),
             parent: (parent > 0).then_some(parent),
+            health: Mutex::new(None),
         }
+    }
+
+    fn register_health(&self, health: Arc<Health>) {
+        *self
+            .health
+            .lock()
+            .unwrap_or_else(|error| error.into_inner()) = Some(health);
     }
 
     /// Wait for the first signal attempt. Only its caller receives the error,
     /// so it can report it after publishing any failure state.
     #[allow(unsafe_code)]
     fn notify(&self) -> std::io::Result<bool> {
+        if let Some(health) = self
+            .health
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .as_ref()
+        {
+            health.mark_fatal();
+        }
         let mut result = Ok(false);
         self.notification.get_or_init(|| {
             // Keep logging and Python outside this initialization: concurrent
@@ -261,17 +434,21 @@ struct HostConfig {
     kv_events_publisher: Option<KvEventsConfig>,
     /// With the L3 storage tier, the executor's settings.
     l3: Option<ts_l3::Settings>,
+    /// With the Disk tier, its file and executor's settings.
+    disk: Option<ts_control::disk::DiskSettings>,
     /// `--enable-eplb`: the rebalance's settings.
     eplb: Option<Eplb>,
     /// An EPD prefill node: it receives image embeddings from encode
     /// workers.
     epd_receive_enabled: bool,
+    epd_admission: Option<(usize, std::time::Duration)>,
     /// Grammar-constrained decoding's settings, if it is on.
     grammar: Option<GrammarConfig>,
     /// The data plane fills bitmasks from the matchers' committed state.
     eager_grammar: bool,
     /// The fused role's prefill-delay gate, `(attempt_interval,
-    /// any_interval)` in rounds, when `--prefill-attempt-interval` is set.
+    /// any_interval)` in rounds plus `--prefill-single-round`, when
+    /// `--prefill-attempt-interval` is set.
     prefill_delay: Option<PrefillDelay>,
 }
 
@@ -283,12 +460,8 @@ struct Eplb {
 }
 
 impl Eplb {
-    fn from_python(eplb: &Bound<'_, PyAny>) -> PyResult<Option<Self>> {
-        if eplb.is_none() {
-            return Ok(None);
-        }
-        let specs = eplb.getattr("specs")?;
-        let specs = EplbSpecs {
+    fn specs(specs: &Bound<'_, PyAny>) -> PyResult<EplbSpecs> {
+        Ok(EplbSpecs {
             num_layers: specs.getattr("num_layers")?.extract()?,
             num_logical_experts: specs.getattr("num_logical_experts")?.extract()?,
             num_physical_experts: specs.getattr("num_physical_experts")?.extract()?,
@@ -298,7 +471,15 @@ impl Eplb {
             all_to_all_ep: specs.getattr("all_to_all_ep")?.extract()?,
             num_groups: specs.getattr("num_groups")?.extract()?,
             num_nodes: specs.getattr("num_nodes")?.extract()?,
-        };
+        })
+    }
+
+    fn from_python(eplb: &Bound<'_, PyAny>) -> PyResult<Option<Self>> {
+        if eplb.is_none() {
+            return Ok(None);
+        }
+        let specs = Self::specs(&eplb.getattr("specs")?)?;
+        let draft_specs = eplb.getattr("draft_specs")?;
         let algorithm: String = eplb.getattr("algorithm")?.extract()?;
         let algorithm = Algorithm::resolve(
             &algorithm,
@@ -310,7 +491,13 @@ impl Eplb {
         Ok(Some(Self {
             config: EplbConfig {
                 specs,
+                draft_specs: if draft_specs.is_none() {
+                    None
+                } else {
+                    Some(Self::specs(&draft_specs)?)
+                },
                 rebalance_num_iterations: eplb.getattr("rebalance_num_iterations")?.extract()?,
+                window_size: eplb.getattr("window_size")?.extract()?,
                 layers_per_chunk: eplb.getattr("layers_per_chunk")?.extract()?,
                 algorithm,
                 commit_delay_forwards: COMMIT_DELAY_FORWARDS,
@@ -326,12 +513,23 @@ fn reasoning_grammar(reasoning: &Bound<'_, PyAny>) -> PyResult<Option<ReasoningG
         return Ok(None);
     }
     let boundary = reasoning.getattr("boundary")?;
+    let markers: Option<(i32, i32)> = reasoning.getattr("markers")?.extract()?;
+    let bounded: Option<String> = reasoning.getattr("bounded")?.extract()?;
+    if markers.is_some() != bounded.is_some() {
+        return Err(pyo3::exceptions::PyValueError::new_err(
+            "ReasoningGrammar needs a bounded tag exactly when it has block markers",
+        ));
+    }
     Ok(Some(ReasoningGrammar {
         continues: reasoning.getattr("continues")?.extract()?,
         may_open: reasoning.getattr("may_open")?.extract()?,
         schema_slot: reasoning.getattr("schema_slot")?.extract()?,
-        markers: reasoning.getattr("markers")?.extract()?,
-        implicit_closer: reasoning.getattr("implicit_closer")?.extract()?,
+        bounded,
+        budget_slot: reasoning.getattr("budget_slot")?.extract()?,
+        markers,
+        implicit_closer: reasoning
+            .getattr("implicit_closer")?
+            .extract::<Vec<i32>>()?,
         boundary: if boundary.is_none() {
             None
         } else {
@@ -374,6 +572,8 @@ struct Metrics {
     transfer: bool,
     /// The L3 tier's metrics, on every rank with the tier.
     l3: bool,
+    /// The Disk tier's metrics, on every rank with the tier.
+    disk: bool,
     labels: EngineLabels,
     /// The L3 metrics' extra labels: the attention-TP rank and the role.
     tp_rank: i64,
@@ -393,6 +593,7 @@ impl Metrics {
             engine: config.getattr("engine_metrics")?.extract()?,
             transfer: config.getattr("transfer_metrics")?.extract()?,
             l3: config.getattr("l3_metrics")?.extract()?,
+            disk: config.getattr("disk_metrics")?.extract()?,
             labels: EngineLabels {
                 model_name: config.getattr("metrics_model_name")?.extract()?,
                 app_key: config.getattr("metrics_app_key")?.extract()?,
@@ -403,27 +604,36 @@ impl Metrics {
         })
     }
 
+    /// The storage metrics' labels.
+    fn storage_labels(&self) -> L3Labels {
+        L3Labels {
+            model_name: self.labels.model_name.clone(),
+            app_key: self.labels.app_key.clone(),
+            dp_rank: self.labels.dp_rank,
+            tp_rank: self.tp_rank,
+            engine_role: self.engine_role.clone(),
+        }
+    }
+
     /// The L3 tier's metrics, on a rank that reports them.
     fn l3_metrics(&self, exporter: Option<&Arc<Exporter>>) -> Option<L3Metrics> {
-        exporter.filter(|_| self.l3).map(|exporter| {
-            L3Metrics::new(
-                exporter,
-                &L3Labels {
-                    model_name: self.labels.model_name.clone(),
-                    app_key: self.labels.app_key.clone(),
-                    dp_rank: self.labels.dp_rank,
-                    tp_rank: self.tp_rank,
-                    engine_role: self.engine_role.clone(),
-                },
-            )
-        })
+        exporter
+            .filter(|_| self.l3)
+            .map(|exporter| L3Metrics::new(exporter, &self.storage_labels()))
+    }
+
+    /// The Disk tier's metrics, on a rank that reports them.
+    fn disk_metrics(&self, exporter: Option<&Arc<Exporter>>) -> Option<DiskMetrics> {
+        exporter
+            .filter(|_| self.disk)
+            .map(|exporter| DiskMetrics::new(exporter, &self.storage_labels()))
     }
 
     /// The exporter, when any metric of this rank is on.
     fn exporter(&self) -> Result<Option<Arc<Exporter>>, ts_metrics::MetricsError> {
         let any_output =
             self.outputs.prometheus_dir.is_some() || self.outputs.relay_endpoint.is_some();
-        if !any_output || !(self.engine || self.transfer || self.l3) {
+        if !any_output || !(self.engine || self.transfer || self.l3 || self.disk) {
             return Ok(None);
         }
         Exporter::new(&self.outputs).map(Some)
@@ -437,6 +647,7 @@ impl HostConfig {
         config: &Bound<'_, PyAny>,
         requires_bootstrap: bool,
         role: Role,
+        replica_memory_transitions: bool,
     ) -> PyResult<Self> {
         let l3 = {
             let l3 = config.getattr("l3")?;
@@ -459,6 +670,7 @@ impl HostConfig {
             in_flight_depth: config.getattr("in_flight_depth")?.extract()?,
             limits: IngressLimits {
                 vocab_size: config.getattr("vocab_size")?.extract()?,
+                probe_prefill_tokens: config.getattr("probe_prefill_tokens")?.extract()?,
                 eos_token_ids: config.getattr("eos_token_ids")?.extract()?,
                 top_k_exclusive_max: config.getattr("top_k_exclusive_max")?.extract()?,
                 max_model_len: config.getattr("max_model_len")?.extract()?,
@@ -483,6 +695,10 @@ impl HostConfig {
                             .getattr("supports_prompt_logprobs")?
                             .extract()?,
                         logprob_order: servability.getattr("logprob_order")?.extract()?,
+                        blockwise_logprob_order: servability
+                            .getattr("blockwise_logprob_order")?
+                            .extract()?,
+                        full_vocab_top_k: servability.getattr("full_vocab_top_k")?.extract()?,
                         pipeline_parallel: servability.getattr("pipeline_parallel")?.extract()?,
                         disaggregated: servability.getattr("disaggregated")?.extract()?,
                         lm_head_tp_under_dp: config.getattr("lm_head_tp_under_dp")?.extract()?,
@@ -524,13 +740,27 @@ impl HostConfig {
             collective_bind_host: config.getattr("collective_bind_host")?.extract()?,
             controls: ControlConfig {
                 memory_saver: config.getattr("memory_saver")?.extract()?,
+                replica_memory_transitions,
                 memory_regions: config.getattr("memory_regions")?.extract()?,
-                // With L3, the namespace's weight version.
-                l3_weight_version: l3.as_ref().map(|l3| l3.weight_version.clone()),
+                backup_device_kv: config.getattr("backup_device_kv")?.extract()?,
+                // With L3, its namespace's weight version; peer sharing,
+                // which excludes L3, sets its own in `serve`.
+                shared_weight_version: l3.as_ref().map(|l3| l3.weight_version.clone()),
                 allow_reload_forward: config.getattr("allow_reload_forward")?.extract()?,
             },
             l3,
+            disk: disk_settings(&config.getattr("disk")?)?,
             eplb: Eplb::from_python(&config.getattr("eplb")?)?,
+            epd_admission: config
+                .getattr("epd_admission_max_waiting")?
+                .extract::<Option<usize>>()?
+                .map(|limit| -> PyResult<_> {
+                    let secs: f64 = config.getattr("epd_admission_timeout_s")?.extract()?;
+                    let timeout = std::time::Duration::try_from_secs_f64(secs)
+                        .map_err(|e| pyo3::exceptions::PyValueError::new_err(e.to_string()))?;
+                    Ok((limit, timeout))
+                })
+                .transpose()?,
             epd_receive_enabled: config.getattr("epd_receive_enabled")?.extract()?,
             grammar: {
                 let grammar = config.getattr("grammar")?;
@@ -551,10 +781,10 @@ impl HostConfig {
             eager_grammar: config.getattr("eager_grammar")?.extract()?,
             prefill_delay: match config
                 .getattr("prefill_delay")?
-                .extract::<Option<(u64, u64)>>()?
+                .extract::<Option<(u64, u64, bool)>>()?
             {
                 None => None,
-                Some((attempt_interval, any_interval)) => {
+                Some((attempt_interval, any_interval, single_round)) => {
                     if attempt_interval < 1 || any_interval < attempt_interval {
                         return Err(pyo3::exceptions::PyValueError::new_err(format!(
                             "prefill delay needs 1 <= attempt_interval <= any_interval, got \
@@ -564,6 +794,7 @@ impl HostConfig {
                     Some(PrefillDelay {
                         attempt_interval,
                         any_interval,
+                        single_round,
                     })
                 }
             },
@@ -581,9 +812,6 @@ impl HostConfig {
             finish_log: FinishLog {
                 enabled: config.getattr("finish_log")?.extract()?,
                 request_stats: config.getattr("log_request_stats")?.extract()?,
-                ttft_percentage: config
-                    .getattr("ttft_trace_sampling_percentage")?
-                    .extract()?,
             },
             trace: match config
                 .getattr("otlp_traces_endpoint")?
@@ -643,71 +871,165 @@ fn watch_signals(stop: Arc<AtomicBool>) -> std::io::Result<()> {
     Ok(())
 }
 
+/// Select the rank's memory protocol before Python initializes the device.
+fn bootstrap_worker<'py>(
+    runtime: &Bound<'py, pyo3::types::PyModule>,
+    control_fd: i32,
+    outbox: &Bound<'py, PyAny>,
+    host_spans: &Bound<'py, PyAny>,
+    peer_outbox: &Bound<'py, PyAny>,
+    shared_l2_handle: &Bound<'py, PyAny>,
+) -> PyResult<(Bound<'py, PyAny>, bool)> {
+    let prepared = runtime.call_method1("prepare_bootstrap", (control_fd,))?;
+    let (replica_memory_transitions, start): (bool, Py<PyAny>) = prepared.extract()?;
+    let protocol = if replica_memory_transitions {
+        WEIGHT_UPDATE_WITH_MEMORY_TRANSITIONS_PROTOCOL
+    } else {
+        WEIGHT_UPDATE_PROTOCOL
+    };
+    let bootstrap = start.bind(runtime.py()).call1((
+        outbox,
+        protocol,
+        host_spans,
+        peer_outbox,
+        shared_l2_handle,
+    ))?;
+    Ok((bootstrap, replica_memory_transitions))
+}
+
 fn serve(args: &Args, launcher: &LauncherFailure) -> Result<(), HostError> {
+    let cache_writer = args
+        .cache_events
+        .as_ref()
+        .map(|_| {
+            logging::cache_event_writer().ok_or_else(|| {
+                HostError::Interpreter(
+                    "cache observations require the host nonblocking logger".to_owned(),
+                )
+            })
+        })
+        .transpose()?;
     let stop = Arc::new(AtomicBool::new(false));
     watch_signals(stop.clone())?;
 
-    let (bootstrap, outbox, mode) = Python::attach(|py| {
-        let built = (|| {
-            let outbox = Bound::new(py, pd::Outbox::new())?;
-            let host_spans = Bound::new(py, host_spans::HostSpans)?;
-            let bootstrap = py
-                .import("tokenspeed.runtime.engine.rust_host")?
-                .call_method1(
-                    "bootstrap",
-                    (args.control_fd, outbox.clone(), 2_u32, host_spans),
+    let (bootstrap, outbox, peer_outbox, shared_l2_handle, mode, replica_memory_transitions) =
+        Python::attach(|py| {
+            let built = (|| {
+                let outbox = Bound::new(py, pd::Outbox::new())?;
+                let peer_outbox = Bound::new(py, peer::Outbox::new())?;
+                let shared_l2_handle = Bound::new(py, shared_l2::Handle::new())?;
+                let host_spans = Bound::new(py, host_spans::HostSpans)?;
+                let runtime = py.import("tokenspeed.runtime.engine.rust_host")?;
+                let (bootstrap, replica_memory_transitions) = bootstrap_worker(
+                    &runtime,
+                    args.control_fd,
+                    outbox.as_any(),
+                    host_spans.as_any(),
+                    peer_outbox.as_any(),
+                    shared_l2_handle.as_any(),
                 )?;
-            let mode: String = bootstrap.getattr("mode")?.extract()?;
-            Ok((bootstrap.unbind(), outbox.unbind(), mode))
-        })();
-        built.map_err(|error| python_error(py, error))
-    })?;
+                let mode: String = bootstrap.getattr("mode")?.extract()?;
+                Ok((
+                    bootstrap.unbind(),
+                    outbox.unbind(),
+                    peer_outbox.unbind(),
+                    shared_l2_handle.unbind(),
+                    mode,
+                    replica_memory_transitions,
+                ))
+            })();
+            built.map_err(|error| python_error(py, error))
+        })?;
     if mode == "encode" {
-        return encode::serve(bootstrap, &stop);
+        let result = encode::serve(bootstrap, &stop);
+        Python::attach(|py| {
+            if let Err(error) = py
+                .import("tokenspeed.runtime.metrics.service")
+                .and_then(|module| module.getattr("metrics_service"))
+                .and_then(|service| service.call_method1("close", (2.0,)))
+            {
+                tracing::warn!(%error, "closing encode metric sinks failed");
+            }
+        });
+        return result;
     }
 
-    let (bootstrap, scheduler, config, data_plane, role, peers, exporter) = Python::attach(|py| {
-        let built = (|| {
-            let bootstrap = bootstrap.into_bound(py);
-            let outbox = outbox.into_bound(py);
-            let scheduler = Scheduler::from_python(&bootstrap.getattr("scheduler")?)?;
-            let python_config = bootstrap.getattr("config")?;
-            let metrics = Metrics::from_python(&python_config)?;
-            let exporter = metrics
-                .exporter()
-                .map_err(|error| pyo3::exceptions::PyRuntimeError::new_err(error.to_string()))?;
-            let transfer_metrics = exporter
-                .as_ref()
-                .filter(|_| metrics.transfer)
-                .map(|exporter| {
-                    Arc::new(KvTransferMetrics::new(
-                        exporter,
-                        &metrics.labels.model_name,
-                        &metrics.labels.app_key,
-                    ))
-                });
-            let peers = pd::start(
-                py,
-                bootstrap.getattr("transfer_peer")?,
-                bootstrap.getattr("epd_receive")?,
-                outbox.get(),
-                transfer_metrics,
-            )?;
-            let role = peers.role;
-            let config = HostConfig::from_python(&python_config, peers.transfer.is_some(), role)?;
-            let data_plane = bootstrap.getattr("data_plane")?.unbind();
-            Ok((
-                bootstrap.unbind(),
-                scheduler,
-                config,
-                data_plane,
-                role,
-                peers,
-                exporter,
-            ))
-        })();
-        built.map_err(|error| python_error(py, error))
-    })?;
+    let health = Arc::new(Health::new(args.health_timeout, Instant::now()));
+    launcher.register_health(health.clone());
+    let (bootstrap, mut scheduler, config, data_plane, role, peers, peer_sharing, exporter) =
+        Python::attach(|py| {
+            let built = (|| {
+                let bootstrap = bootstrap.into_bound(py);
+                let outbox = outbox.into_bound(py);
+                let scheduler = Scheduler::from_python(&bootstrap.getattr("scheduler")?)?;
+                let peer_sharing =
+                    peer::Settings::from_python(&bootstrap.getattr("peer_sharing")?)?;
+                let python_config = bootstrap.getattr("config")?;
+                let metrics = Metrics::from_python(&python_config)?;
+                let exporter = metrics.exporter().map_err(|error| {
+                    pyo3::exceptions::PyRuntimeError::new_err(error.to_string())
+                })?;
+                let transfer_metrics =
+                    exporter
+                        .as_ref()
+                        .filter(|_| metrics.transfer)
+                        .map(|exporter| {
+                            Arc::new(KvTransferMetrics::new(
+                                exporter,
+                                &metrics.labels.model_name,
+                                &metrics.labels.app_key,
+                            ))
+                        });
+                let peers = pd::start(
+                    py,
+                    bootstrap.getattr("transfer_peer")?,
+                    bootstrap.getattr("epd_receive")?,
+                    outbox.get(),
+                    transfer_metrics,
+                )?;
+                let role = peers.role;
+                let mut config = HostConfig::from_python(
+                    &python_config,
+                    peers.transfer.is_some(),
+                    role,
+                    replica_memory_transitions,
+                )?;
+                if let Some(peer) = &peer_sharing {
+                    config.controls.shared_weight_version = Some(peer.weight_version().to_owned());
+                }
+                let data_plane = bootstrap.getattr("data_plane")?.unbind();
+                Ok((
+                    bootstrap.unbind(),
+                    scheduler,
+                    config,
+                    data_plane,
+                    role,
+                    peers,
+                    peer_sharing,
+                    exporter,
+                ))
+            })();
+            built.map_err(|error| python_error(py, error))
+        })?;
+
+    // Install before startup requests or client admissions. Scheduler RAII
+    // retains this context through the last slot release, including teardown.
+    let cache_events = args
+        .cache_events
+        .clone()
+        .zip(cache_writer)
+        .map(|(settings, writer)| {
+            cache_events::CacheEvents::install(
+                settings,
+                &config.metrics.engine_role,
+                config.metrics.labels.dp_rank,
+                config.rank,
+                writer,
+                &mut scheduler,
+            )
+            .map_err(HostError::Interpreter)
+        })
+        .transpose()?;
 
     // The ranks find each other through the data plane's rendezvous, then
     // connect: every rank is past startup once the mesh is up.
@@ -720,7 +1042,7 @@ fn serve(args: &Args, launcher: &LauncherFailure) -> Result<(), HostError> {
             .map_err(|error| python_error(py, error))
     })?;
     let mesh = Mesh::connect(config.rank, listener, &addresses, HANDSHAKE_TIMEOUT)?;
-    let ranks = Ranks {
+    let mut ranks = Ranks {
         mesh,
         replica: Group::new(REPLICA_GROUP, config.replica_ranks.clone(), config.rank)?,
         pp: config
@@ -762,8 +1084,24 @@ fn serve(args: &Args, launcher: &LauncherFailure) -> Result<(), HostError> {
                 .map_err(|error| python_error(py, error))
         })?;
     }
-    let data_plane =
-        PythonDataPlane::start(data_plane, peers.streams).map_err(HostError::DataPlane)?;
+    let replay_retirement = Python::attach(|py| {
+        data_plane
+            .call_method0(py, "replay_retirement_enabled")?
+            .extract::<bool>(py)
+    })
+    .map_err(|error| Python::attach(|py| python_error(py, error)))?;
+    // With a shared L2 pool as the Host tier, the client the rank started
+    // when it joined the pool at device build is the loop's; the data plane
+    // keeps the handle, for the acknowledgments of the rank's loads.
+    let shared_l2_client = shared_l2_handle.get().take_client();
+    let data_plane = PythonDataPlane::start(
+        data_plane,
+        peers.streams,
+        cache_events,
+        replay_retirement,
+        shared_l2_handle,
+    )
+    .map_err(HostError::DataPlane)?;
     let metrics = exporter
         .as_ref()
         .filter(|_| config.metrics.engine)
@@ -797,10 +1135,12 @@ fn serve(args: &Args, launcher: &LauncherFailure) -> Result<(), HostError> {
         config.stream_interval,
         Some(config.physical_context_len),
         role,
+        scheduler.defers_decode_state(),
         config.finish_log,
         metrics.is_some(),
         trace,
-    );
+    )
+    .with_timing_ranks(config.metrics.labels.dp_rank, config.metrics.tp_rank);
     let loop_config = LoopConfig {
         in_flight_depth: config.in_flight_depth,
         limits: config.limits,
@@ -813,6 +1153,7 @@ fn serve(args: &Args, launcher: &LauncherFailure) -> Result<(), HostError> {
         batch_log: config.batch_log.clone(),
         kv_events: config.kv_events,
         epd_receive_enabled: config.epd_receive_enabled,
+        epd_admission: config.epd_admission,
         eager_grammar: config.eager_grammar,
         prefill_delay: config.prefill_delay,
     };
@@ -827,6 +1168,24 @@ fn serve(args: &Args, launcher: &LauncherFailure) -> Result<(), HostError> {
     );
     // The L3 tier's executor connects its store before serving starts.
     let l3 = config.l3.as_ref().map(ts_l3::Settings::start).transpose()?;
+    // The Disk tier's file is allocated before serving starts.
+    let disk_metrics = config.metrics.disk_metrics(exporter.as_ref());
+    let disk = config
+        .disk
+        .as_ref()
+        .map(|settings| {
+            ts_control::disk::DiskTier::start(
+                settings,
+                disk_metrics.as_ref().map(DiskMetrics::jobs),
+            )
+        })
+        .transpose()?;
+    if let Some(disk) = &disk {
+        // Keep the Python Host cache allocation alive until the Disk executor
+        // confirms every worker exited and every kernel I/O retired.
+        let host_lease = Python::attach(|py| bootstrap.clone_ref(py));
+        disk.retain_until_retired(host_lease);
+    }
     let grammars = config
         .grammar
         .clone()
@@ -844,6 +1203,37 @@ fn serve(args: &Args, launcher: &LauncherFailure) -> Result<(), HostError> {
         .as_ref()
         .map(|publisher| KvEventPublisher::start(publisher, config.metrics.labels.dp_rank))
         .transpose()?;
+    // Its endpoint serves the scheduler between the loop's rounds.
+    let scheduler = Arc::new(parking_lot::Mutex::new(scheduler));
+    let mut peer = peer_sharing
+        .map(|settings| {
+            peer::start(
+                settings,
+                &mut ranks.mesh,
+                &ranks.replica,
+                scheduler.clone(),
+                peer_outbox.get(),
+                disk.as_ref(),
+                config.controls.replica_memory_transitions,
+            )
+        })
+        .transpose()
+        .map_err(HostError::Peer)?;
+    if let Some(peer) = &mut peer {
+        let logical = metrics.as_ref().map(|m| Arc::clone(&m.peer));
+        let physical = exporter
+            .as_ref()
+            .filter(|_| config.metrics.transfer)
+            .map(|exporter| {
+                logical.clone().unwrap_or_else(|| {
+                    Arc::new(ts_metrics::PeerMetrics::new(
+                        exporter,
+                        &config.metrics.labels,
+                    ))
+                })
+            });
+        peer.set_metrics(logical, physical);
+    }
     let mut event_loop = EventLoop::new(
         scheduler,
         data_plane,
@@ -860,8 +1250,14 @@ fn serve(args: &Args, launcher: &LauncherFailure) -> Result<(), HostError> {
             grammars,
             l3_metrics: config.metrics.l3_metrics(exporter.as_ref()),
             l3,
+            shared_l2: shared_l2_client,
+            disk_metrics,
+            disk,
+            peer,
         },
     );
+    event_loop.attach_health(health.clone());
+    let _panic_notice = PanicNotice(launcher);
     // The engine registers only once its own requests ran: no client
     // request can reach it before then.
     let registered = (|| -> Result<bool, HostError> {
@@ -881,15 +1277,17 @@ fn serve(args: &Args, launcher: &LauncherFailure) -> Result<(), HostError> {
         if speaks {
             let mut ready: EngineCoreReadyResponse = ts_wire::decode_bytes(&config.ready_response)?;
             ready.declare_scheduler();
-            *event_loop.frontend_mut() = Some(EngineTransport::connect(
+            *event_loop.frontend_mut() = Some(EngineTransport::connect_with_health(
                 &config.handshake_address,
                 config.engine_index,
                 ready,
                 HANDSHAKE_TIMEOUT,
+                health.clone(),
             )?);
         }
         call("report_ready")?;
         call("enter_serving")?;
+        health.mark_serving(Instant::now());
         Ok(true)
     })();
     let served = match registered {
@@ -897,6 +1295,7 @@ fn serve(args: &Args, launcher: &LauncherFailure) -> Result<(), HostError> {
         // Stopped while serving the startup requests.
         Ok(false) => Ok(()),
         Err(error) => {
+            health.mark_fatal();
             // Startup is not generation serving: its failure reaches the
             // final error handler after cleanup.
             drop(event_loop);
@@ -906,6 +1305,11 @@ fn serve(args: &Args, launcher: &LauncherFailure) -> Result<(), HostError> {
             return Err(error);
         }
     };
+    if served.is_err() {
+        health.mark_fatal();
+    } else {
+        health.begin_maintenance();
+    }
     finish_serving(served, launcher, || {
         // Stops the forward thread and tells the frontend the engine is gone.
         drop(event_loop);
@@ -936,14 +1340,35 @@ fn finish_serving(
 /// Run one rank on the calling (main) thread and exit without Python finalization.
 #[pyfunction]
 fn run_host(py: Python<'_>, control_fd: i32, enable_async_logging: bool) -> PyResult<()> {
-    py.detach(|| {
+    // Reject explicit incompatible settings before any Python model bootstrap.
+    let cache_events = cache_events::Settings::from_env(enable_async_logging)
+        .map_err(pyo3::exceptions::PyValueError::new_err)?;
+    let timeout_value = match std::env::var("TOKENSPEED_HEALTH_TIMEOUT_MS") {
+        Ok(value) => Some(value),
+        Err(std::env::VarError::NotPresent) => None,
+        Err(error) => {
+            return Err(pyo3::exceptions::PyValueError::new_err(format!(
+                "TOKENSPEED_HEALTH_TIMEOUT_MS: {error}"
+            )))
+        }
+    };
+    let health_timeout = health_config::parse_timeout(timeout_value.as_deref())
+        .map_err(pyo3::exceptions::PyValueError::new_err)?;
+    // Triton-Ascend exit handlers may release Python objects even without memory saving.
+    let restore_gil_for_exit = std::env::var("TS_HOST_DEVICE").as_deref() == Ok("npu");
+    let code = py.detach(|| {
         let args = Args {
             control_fd,
             enable_async_logging,
+            cache_events,
+            health_timeout,
         };
         let log_guard = logging::init(args.enable_async_logging);
         let launcher = LAUNCHER_FAILURE.get_or_init(LauncherFailure::for_parent);
         let served = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            // Outside serve: reacquiring the GIL here drains its deferred
+            // bootstrap/scheduler decrefs, so their last ownership callbacks
+            // can finish the cache trace before the native log guard flushes.
             let _python_logs = logging::PythonLogGuard;
             serve(&args, launcher)
         }));
@@ -961,15 +1386,38 @@ fn run_host(py: Python<'_>, control_fd: i32, enable_async_logging: bool) -> PyRe
         // process::exit skips Rust drops and Python finalization. Drain native
         // logging explicitly; stuck Python threads must not keep a rank alive.
         drop(log_guard);
-        std::process::exit(code)
-    })
+        if !restore_gil_for_exit {
+            std::process::exit(code);
+        }
+        code
+    });
+    // Returning through detach restores the calling Python thread's saved
+    // state and GIL before native Ascend exit handlers can release objects.
+    std::process::exit(code)
+}
+
+/// Cache observation protocol implemented by the linked native scheduler.
+/// This probe does not bootstrap a model or initialize a device.
+#[pyfunction]
+fn cache_event_protocol() -> String {
+    cache_events::protocol()
 }
 
 /// The rank's native control loop and its single scheduler implementation.
 #[pymodule]
 fn _host(module: &Bound<'_, pyo3::types::PyModule>) -> PyResult<()> {
     module.add("scheduler", ts_scheduler::python_module(module.py())?)?;
+    module.add_class::<data_plane::CompletionStamp>()?;
+    module.add_function(wrap_pyfunction!(
+        data_plane::synchronize_forward_result,
+        module
+    )?)?;
     module.add_function(wrap_pyfunction!(run_host, module)?)?;
+    module.add_function(wrap_pyfunction!(
+        shared_l2_owner::run_shared_l2_owner,
+        module
+    )?)?;
+    module.add_function(wrap_pyfunction!(cache_event_protocol, module)?)?;
     Ok(())
 }
 

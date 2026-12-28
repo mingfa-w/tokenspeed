@@ -26,14 +26,19 @@ from collections.abc import Mapping, Sequence
 
 import numpy as np
 import torch
+from tokenspeed_kernel import host_memory
 from tokenspeed_kernel.ops.kvcache import zero_byte_ranges
 from tokenspeed_kernel.ops.kvcache.triton import copy_page_fields, zero_page_fields
 
+from tokenspeed.runtime.cache.host_allocation import pages_on_node
 from tokenspeed.runtime.layers.attention.kv_cache.offload import SparseKVOffload
 from tokenspeed.runtime.layers.attention.kv_cache.recipes.cache_runtime import (
     CacheRuntimeContract,
 )
-from tokenspeed.runtime.layers.attention.kv_cache.recipes.plan import CacheMemoryPlan
+from tokenspeed.runtime.layers.attention.kv_cache.recipes.plan import (
+    CacheMemoryPlan,
+    is_flat_kv_plane,
+)
 from tokenspeed.runtime.layers.attention.kv_cache.recipes.spec import (
     CacheGroupSpec,
 )
@@ -131,6 +136,7 @@ class CacheArena:
         cache_group_specs: tuple[CacheGroupSpec, ...],
         token_capacity: int | None = None,
         enable_memory_saver: bool = False,
+        backup_device_kv: bool | None = None,
         storage_plan: CacheStoragePlan | None = None,
     ):
         if not cache_group_specs:
@@ -139,6 +145,15 @@ class CacheArena:
             )
         self.plan = plan
         self.device = device
+        if (
+            enable_memory_saver
+            and str(device).split(":", 1)[0] == "npu"
+            and backup_device_kv is None
+        ):
+            raise ValueError(
+                "An enabled Ascend saver requires the target KV backup policy"
+            )
+        self.backup_device_kv = bool(backup_device_kv)
         # Materialize immutable byte geometry at setup, not on first hand-out.
         # zero_blocks and copy_blocks ship only page ids per call; each group's
         # field table (page-0 offset, page stride, payload bytes) lives on the
@@ -146,33 +161,31 @@ class CacheArena:
         # once here.
         # A group may have no fields on this rank: pipeline parallelism keeps
         # every group but drops the fields of layers another stage owns.
+        self.memory_saver_adapter = TorchMemorySaverAdapter.create(
+            enable=enable_memory_saver, device=device
+        )
         self._zero_field_tables: dict[str, tuple[int, torch.Tensor, int]] = {}
-        for group in plan.groups:
-            page_count, fields = plan.page_field_layout(group.group_id)
-            for base, stride, size in fields:
-                if base + (page_count - 1) * stride + size > plan.arena_bytes:
-                    raise ValueError(
-                        f"cache group {group.group_id!r} field geometry reaches "
-                        f"past the {plan.arena_bytes}-byte arena"
-                    )
-            self._zero_field_tables[group.group_id] = (
-                page_count,
-                torch.tensor(fields, dtype=torch.int64, device=device).reshape(
-                    len(fields), 3
-                ),
-                max((size for _, _, size in fields), default=0),
-            )
+        with self.memory_saver_adapter.named_region("cache_layout"):
+            for group in plan.groups:
+                page_count, fields = plan.page_field_layout(group.group_id)
+                for base, stride, size in fields:
+                    if base + (page_count - 1) * stride + size > plan.arena_bytes:
+                        raise ValueError(
+                            f"cache group {group.group_id!r} field geometry reaches "
+                            f"past the {plan.arena_bytes}-byte arena"
+                        )
+                self._zero_field_tables[group.group_id] = (
+                    page_count,
+                    torch.tensor(fields, dtype=torch.int64, device=device).reshape(
+                        len(fields), 3
+                    ),
+                    max((size for _, _, size in fields), default=0),
+                )
         self._cache_group_specs_by_id = {
             spec.group_id: spec for spec in cache_group_specs
         }
-        # One adapter for the whole arena. The allocation happens inside its
-        # region, so the sleep/wake lifetime is a property of the arena.
-        # Tag as "kv_cache", no CPU backup: cache bytes are discarded on
-        # sleep and rebuilt after wake (paging overwrites; clear() zeros the
-        # remapped pages).
-        self.memory_saver_adapter = TorchMemorySaverAdapter.create(
-            enable=enable_memory_saver
-        )
+        # The payload and geometry share an adapter but have distinct lifetimes.
+        # Preserve bytes only when the target can resume its original weights.
         self.storage_plan = storage_plan or plan_cache_storage(
             plan,
             cache_group_specs,
@@ -182,6 +195,7 @@ class CacheArena:
             plan,
             cache_group_specs,
             offload=self.storage_plan.offload,
+            device=device,
         )
         if self.storage_plan != expected_storage:
             raise ValueError("cache physical binding does not match its memory plan")
@@ -190,16 +204,35 @@ class CacheArena:
         self.regions: dict[str, torch.Tensor] = {}
         # Only device regions live in the memory saver's pool; pinned Host
         # regions (sparse offload history) are ordinary Host allocations and
-        # stay mapped across sleep. Wake zeroes both (clear()).
-        with self.memory_saver_adapter.region(tag="kv_cache", enable_cpu_backup=False):
+        # stay mapped across sleep. An invalidated image clears both on wake.
+        host_node = None
+        if any(r.placement == "host" for r in self.storage_plan.regions):
+            target = torch.device(device)
+            if target.type == "cuda":
+                device_index = (
+                    target.index
+                    if target.index is not None
+                    else torch.cuda.current_device()
+                )
+                # Bind Host KV pages to the GPU's local NUMA node so high-miss
+                # PCIe gathers do not traverse QPI/UPI links.
+                host_node = host_memory.host_numa_node(device_index)
+        with self.memory_saver_adapter.kv_cache_region(
+            device=device,
+            has_device_regions=any(
+                r.placement == "device" for r in self.storage_plan.regions
+            ),
+            enable_cpu_backup=self.backup_device_kv,
+        ):
             for region in self.storage_plan.regions:
                 host = region.placement == "host"
-                self.regions[region.region_id] = torch.zeros(
-                    region.size_bytes,
-                    dtype=torch.uint8,
-                    device="cpu" if host else device,
-                    pin_memory=host,
-                )
+                with pages_on_node(host_node if host else None):
+                    self.regions[region.region_id] = torch.zeros(
+                        region.size_bytes,
+                        dtype=torch.uint8,
+                        device="cpu" if host else device,
+                        pin_memory=host,
+                    )
         self._field_bindings = {b.field_id: b for b in self.storage_plan.fields}
         self._fields: dict[str, torch.Tensor] = {
             field.field_id: self._bind(field) for field in plan.fields
@@ -329,6 +362,33 @@ class CacheArena:
         ):
             token_rows = spec.rows_per_page
         if (
+            is_flat_kv_plane(field.plane_id)
+            and spec.attn_kind == "full_history"
+            and field.shape[0] == spec.rows_per_page
+        ):
+            # History readers use translated atom-page IDs. State and recent
+            # windows retain scheduler IDs and their explicit physical stride.
+            row_bytes = field.payload_bytes // field.shape[0]
+            if field.page_stride_bytes % row_bytes:
+                raise ValueError(
+                    f"cache field {field.field_id!r} stride does not cover "
+                    "a whole number of atom rows"
+                )
+            if field.page_stride_bytes % field.payload_bytes:
+                raise ValueError(
+                    f"cache field {field.field_id!r} stride does not cover "
+                    "a whole number of atom pages"
+                )
+            span_bytes = (
+                group.page_count - 1
+            ) * field.page_stride_bytes + field.payload_bytes
+            pages = pages.as_strided(
+                (span_bytes // field.payload_bytes, *field.shape),
+                (field.payload_bytes // field.element_size, *reversed(element_strides)),
+            )
+            if field.shape[0] != token_rows:
+                return pages
+        elif (
             spec.attn_kind == "state"
             or field.shape[0] != token_rows
             or field.page_stride_bytes != field.payload_bytes
@@ -341,8 +401,9 @@ class CacheArena:
 
         The view is shaped the way the field is addressed. A history field whose
         planned shape leads with the prefix grain stores an entry per token,
-        so its page axis is folded away when pages are contiguous. Padded pages
-        retain the page axis and consumers honor its explicit stride.
+        so its page axis is folded away when pages are contiguous. FlatKV
+        fields expose contiguous atom rows with translated page IDs; other
+        padded pages retain the page axis and its explicit stride.
         Offloaded fields use their group's physical row grain for this fold.
         Other fields (recurrent state, compressor state, block-scaled scale
         planes, V4's byte-shaped planes) retain page-indexed views.
@@ -631,6 +692,20 @@ class CacheArena:
         """
         if self.offload is not None:
             self.offload.synchronize()
+
+    def release_probe_storage(self) -> None:
+        """Discard a quiesced startup probe arena before allocating its replacement.
+
+        The startup caller has synchronized the device and dropped the captured
+        graphs. Cache views can still hold the arena until rebinding, so release
+        the shared storage in place. The retired arena is only a source of
+        geometry until the replacement binds; its fields must not be read or
+        written.
+        """
+        if self.offload is not None:
+            self.offload.release_probe_storage()
+        for buffer in self.regions.values():
+            buffer.untyped_storage().resize_(0)
 
     @torch.no_grad()
     def clear(self) -> None:

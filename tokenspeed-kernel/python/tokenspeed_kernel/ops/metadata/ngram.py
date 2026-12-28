@@ -18,11 +18,29 @@
 # OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 # SOFTWARE.
 
+from collections.abc import Callable
 from dataclasses import dataclass
 
 import torch
 from tokenspeed_kernel._triton import tl, triton
 from tokenspeed_kernel.warmup import kernel_launcher, register_triton_warmup
+
+_NGRAM_BACKENDS: dict[str, tuple[Callable, Callable]] = {}
+
+
+def register_ngram_backend(
+    device_type: str,
+    *,
+    prepare: Callable,
+    commit: Callable,
+) -> None:
+    """Register device-specific native N-gram prepare/commit implementations."""
+    _NGRAM_BACKENDS[str(device_type)] = (prepare, commit)
+
+
+def unregister_ngram_backend(device_type: str) -> None:
+    """Remove a previously registered N-gram backend."""
+    _NGRAM_BACKENDS.pop(str(device_type), None)
 
 
 @dataclass(frozen=True)
@@ -42,7 +60,13 @@ class NGramHashParams:
     pad_id: int
 
     def hash(self, ids: torch.Tensor, previous: torch.Tensor, mask: torch.Tensor):
-        """Reference hash for initialization and CPU execution."""
+        """Use the native NPU hash when the history layout supports it."""
+        if ids.device.type == "npu":
+            from uni_ops.ops.deepseek.v41.engram.ascendc.ngram import try_hash
+
+            result = try_hash(self, ids, previous, mask)
+            if result is not None:
+                return result
         raw = torch.cat((ids.unsqueeze(-1), previous), dim=-1).long()
         dead = raw == -1
         dead[..., 0] |= ~mask
@@ -95,6 +119,7 @@ def _engram_hash_values(
     offsets,
     multipliers,
     layer,
+    NATIVE_REMAINDER: tl.constexpr,
     heads: tl.constexpr,
     pad_id: tl.constexpr,
     ROWS: tl.constexpr,
@@ -116,10 +141,13 @@ def _engram_hash_values(
     column = layer * 3 * heads + head
     prime = tl.load(primes + column, head < 3 * heads, other=1).to(tl.uint64)
     offset = tl.load(offsets + column, head < 3 * heads, other=0).to(tl.uint64)
-    reciprocal = tl.load(reciprocals + column, head < 3 * heads, other=0).to(tl.uint64)
-    return (
-        _engram_remainder(value, prime[None, :], reciprocal[None, :]) + offset[None, :]
-    )
+    if NATIVE_REMAINDER:
+        # Triton-Ascend cannot lower the uint64 high multiply used on GPUs.
+        remainder = value % prime[None, :]
+    else:
+        reciprocal = tl.load(reciprocals + column, head < 3 * heads, other=0)
+        remainder = _engram_remainder(value, prime[None, :], reciprocal[None, :])
+    return remainder + offset[None, :]
 
 
 @triton.jit
@@ -137,8 +165,8 @@ def _ngram_prefix(
     vocab: tl.constexpr,
 ):
     slot = tl.load(slots + request, live, other=0)
-    seed = tl.load(reset + request, live, other=0).to(tl.int1) | tl.load(
-        needs_seed + slot, live, other=False
+    seed = (tl.load(reset + request, live, other=0) != 0) | (
+        tl.load(needs_seed + slot, live, other=False) != 0
     )
     delta = tl.load(cache_lengths + slot, live, other=0).to(tl.int64) - tl.load(
         positions + request, live, other=0
@@ -230,6 +258,7 @@ def _prepare_ngram_hash(
     bs,
     uniform_length,
     check_history,
+    NATIVE_REMAINDER: tl.constexpr,
     vocab: tl.constexpr,
     layers: tl.constexpr,
     heads: tl.constexpr,
@@ -294,6 +323,7 @@ def _prepare_ngram_hash(
         offsets,
         multipliers,
         layer,
+        NATIVE_REMAINDER,
         heads,
         pad_id,
         ROWS,
@@ -363,12 +393,60 @@ def prepare_ngram_inputs(
     ``total`` are dead padding. Uniform positive request length selects direct
     indexing; zero selects ragged indexing. All modes use this same operation.
     """
+    backend = _NGRAM_BACKENDS.get(ids.device.type)
+    if backend is not None:
+        impl = backend[0]
+    elif ids.device.type == "npu":
+        from uni_ops.ops.deepseek.v41.engram.ascendc.ngram import prepare as impl
+    else:
+        impl = default_prepare_ngram_inputs
+    return impl(
+        snapshots,
+        positions,
+        reset,
+        slots,
+        cache_lengths,
+        request_ends,
+        tail,
+        needs_seed,
+        ids,
+        previous,
+        token_mask,
+        prefix,
+        hashes,
+        total,
+        vocab_size,
+        uniform_length,
+        hash_params,
+    )
+
+
+def default_prepare_ngram_inputs(
+    snapshots: torch.Tensor,
+    positions: torch.Tensor,
+    reset: torch.Tensor,
+    slots: torch.Tensor,
+    cache_lengths: torch.Tensor,
+    request_ends: torch.Tensor,
+    tail: torch.Tensor,
+    needs_seed: torch.Tensor,
+    ids: torch.Tensor,
+    previous: torch.Tensor,
+    token_mask: torch.Tensor,
+    prefix: torch.Tensor,
+    hashes: torch.Tensor,
+    total: int,
+    vocab_size: int,
+    uniform_length: int,
+    hash_params: NGramHashParams,
+) -> None:
     bs = slots.numel()
-    if not ids.is_cuda:
+    if ids.device.type not in ("cuda", "npu"):
         seed = reset.bool() | needs_seed[slots]
         delta = cache_lengths[slots] - positions
+        covered = (~seed | ((delta >= 0) & (delta <= 1))).all()
         torch._assert_async(
-            (~seed | ((delta >= 0) & (delta <= 1))).all(),
+            covered,
             "Engram seed snapshot does not cover the accepted input frontier",
         )
         distances = torch.arange(1, 4, device=ids.device)
@@ -427,6 +505,7 @@ def prepare_ngram_inputs(
         bs,
         uniform_length,
         int(capacity > 2048),
+        ids.device.type == "npu",
         vocab_size,
         layers,
         heads,
@@ -527,6 +606,43 @@ def commit_ngram_inputs(
     prefix. Padding writes nothing. Preparation's ``prefix``/``previous``/mask
     must remain alive through commit, including after embedding IDs are clamped.
     """
+    backend = _NGRAM_BACKENDS.get(ids.device.type)
+    if backend is not None:
+        impl = backend[1]
+    elif ids.device.type == "npu":
+        from uni_ops.ops.deepseek.v41.engram.ascendc.ngram import commit as impl
+    else:
+        impl = default_commit_ngram_inputs
+    return impl(
+        slots,
+        lengths,
+        accepted,
+        ids,
+        previous,
+        token_mask,
+        prefix,
+        tail,
+        needs_seed,
+        cache_lengths,
+        num_extends,
+        padding_slot,
+    )
+
+
+def default_commit_ngram_inputs(
+    slots: torch.Tensor,
+    lengths: torch.Tensor,
+    accepted: torch.Tensor,
+    ids: torch.Tensor,
+    previous: torch.Tensor,
+    token_mask: torch.Tensor,
+    prefix: torch.Tensor,
+    tail: torch.Tensor,
+    needs_seed: torch.Tensor,
+    cache_lengths: torch.Tensor,
+    num_extends: int,
+    padding_slot: int,
+) -> None:
     bs = slots.numel()
     if not ids.is_cuda:
         rows = torch.arange(bs, device=slots.device)

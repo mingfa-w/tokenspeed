@@ -33,17 +33,22 @@
 //! reply comes back: the loop sees only its own operations. The loop answers
 //! each kind of operation in the order it received them, so the transport
 //! keeps, per kind, who asked for each one in that order.
+//! Health checks join an independently timed forward check on the I/O runtime.
+//! Waiting for a probe never blocks reception of ordinary business input.
 
 use std::{
     collections::{HashMap, VecDeque},
-    sync::mpsc,
+    sync::{
+        atomic::{AtomicUsize, Ordering},
+        mpsc, Arc, Condvar, Mutex,
+    },
     time::{Duration, Instant},
 };
 
 use bytes::Bytes;
 use tokio::runtime::Runtime;
 use ts_wire::{
-    control::ControlReplySlim,
+    control::{CheckHealthReqOutput, ControlReplySlim},
     decode_frames, encode_frames,
     frames::{REQ_TYPE_CONTROL, REQ_TYPE_ENCODE},
     handshake::{STATUS_HELLO, STATUS_READY},
@@ -59,6 +64,7 @@ use crate::{
     calls::{self, FLUSH_RETRY_INTERVAL},
     encode::Intake,
     event_loop::{Frontend, Load},
+    health::Health,
     output::StreamedOutput,
 };
 
@@ -176,6 +182,68 @@ impl Outgoing {
 
 type OutgoingSender = tokio::sync::mpsc::UnboundedSender<Outgoing>;
 
+/// Intercept health on native I/O. Each caller waits asynchronously while the
+/// shared check owns one original deadline and at most one probe per replica.
+fn intercept_health(
+    request: EngineRequest,
+    health: &Option<Arc<Health>>,
+    outputs: &OutgoingSender,
+    engine_index: u16,
+) -> Option<EngineRequest> {
+    match request {
+        EngineRequest::Call(call) if call.method == "check_health" => {
+            let health = health.clone();
+            let outputs = outputs.clone();
+            tokio::spawn(async move {
+                let (success, message) = if call.args.is_empty() {
+                    (
+                        match health {
+                            Some(health) => health.check_forward().await,
+                            None => false,
+                        },
+                        None,
+                    )
+                } else {
+                    (false, Some("check_health takes no arguments".to_owned()))
+                };
+                let reply = EngineOutput::ControlReply(ControlReplySlim {
+                    call_id: call.call_id,
+                    success,
+                    message,
+                    engine_index: i64::from(engine_index),
+                });
+                let _ = outputs.send(Outgoing::Frames(reply.to_frames()));
+            });
+            None
+        }
+        EngineRequest::Control(request)
+            if matches!(request.as_ref(), ControlRequest::CheckHealth(_)) =>
+        {
+            let ControlRequest::CheckHealth(request) = *request else {
+                unreachable!("health request");
+            };
+            let health = health.clone();
+            let outputs = outputs.clone();
+            tokio::spawn(async move {
+                let success = match health {
+                    Some(health) => health.check_forward().await,
+                    None => false,
+                };
+                let reply = EngineOutput::Control(Box::new(ControlOutput::CheckHealth(
+                    CheckHealthReqOutput {
+                        rid: request.rid,
+                        http_worker_ipc: request.http_worker_ipc,
+                        success,
+                    },
+                )));
+                let _ = outputs.send(Outgoing::Frames(reply.to_frames()));
+            });
+            None
+        }
+        request => Some(request),
+    }
+}
+
 /// Push every message from the returned channel on `output`, as engine
 /// `engine_index`'s.
 fn spawn_output(runtime: &Runtime, mut output: PushSocket, engine_index: u16) -> OutgoingSender {
@@ -224,10 +292,112 @@ struct Retry {
     asker: Asker,
 }
 
+#[derive(Default)]
+struct QueueState {
+    queue: VecDeque<EngineRequest>,
+    disconnected: bool,
+    peer_pending: Option<Arc<AtomicUsize>>,
+}
+
+struct RequestQueue {
+    state: Mutex<QueueState>,
+    condvar: Condvar,
+}
+
+impl RequestQueue {
+    fn new() -> (RequestSender, Arc<Self>) {
+        let queue = Arc::new(Self {
+            state: Mutex::new(QueueState::default()),
+            condvar: Condvar::new(),
+        });
+        (RequestSender { queue: queue.clone() }, queue)
+    }
+
+    fn peer_ready(state: &QueueState) -> bool {
+        state
+            .peer_pending
+            .as_ref()
+            .is_some_and(|pending| pending.load(Ordering::SeqCst) > 0)
+    }
+
+    fn receive(&self, wait: Option<Duration>) -> (Vec<EngineRequest>, bool) {
+        let mut state = self.state.lock().unwrap_or_else(|error| error.into_inner());
+        if state.queue.is_empty() && !state.disconnected && !Self::peer_ready(&state) {
+            if let Some(timeout) = wait.filter(|timeout| !timeout.is_zero()) {
+                let deadline = Instant::now() + timeout;
+                while state.queue.is_empty() && !state.disconnected && !Self::peer_ready(&state) {
+                    let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
+                        break;
+                    };
+                    let (next, result) = self
+                        .condvar
+                        .wait_timeout(state, remaining)
+                        .unwrap_or_else(|error| error.into_inner());
+                    state = next;
+                    if result.timed_out() {
+                        break;
+                    }
+                }
+            }
+        }
+        let received: Vec<EngineRequest> = state.queue.drain(..).collect();
+        let disconnected = received.is_empty() && state.disconnected;
+        (received, disconnected)
+    }
+
+    fn attach_peer_wake(self: &Arc<Self>, pending: Arc<AtomicUsize>) -> Arc<dyn Fn() + Send + Sync> {
+        {
+            let mut state = self.state.lock().unwrap_or_else(|error| error.into_inner());
+            state.peer_pending = Some(pending);
+            self.condvar.notify_all();
+        }
+        let queue = self.clone();
+        Arc::new(move || {
+            let _guard = queue
+                .state
+                .lock()
+                .unwrap_or_else(|error| error.into_inner());
+            queue.condvar.notify_all();
+        })
+    }
+}
+
+struct RequestSender {
+    queue: Arc<RequestQueue>,
+}
+
+impl RequestSender {
+    fn send(&self, request: EngineRequest) -> Result<(), EngineRequest> {
+        let mut state = self
+            .queue
+            .state
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        if state.disconnected {
+            return Err(request);
+        }
+        state.queue.push_back(request);
+        self.queue.condvar.notify_one();
+        Ok(())
+    }
+}
+
+impl Drop for RequestSender {
+    fn drop(&mut self) {
+        let mut state = self
+            .queue
+            .state
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        state.disconnected = true;
+        self.queue.condvar.notify_all();
+    }
+}
+
 /// A connected engine's request and output channels.
 pub struct EngineTransport {
     engine_index: u16,
-    requests: mpsc::Receiver<EngineRequest>,
+    requests: Arc<RequestQueue>,
     /// The input socket closed: the frontend is gone, and the socket does
     /// not reconnect.
     closed: bool,
@@ -248,11 +418,41 @@ impl EngineTransport {
         ready: EngineCoreReadyResponse,
         init_timeout: Duration,
     ) -> Result<Self, TransportError> {
+        Self::connect_inner(handshake_address, engine_index, ready, init_timeout, None)
+    }
+
+    /// Connect and register as in [`Self::connect`], sharing forward-health
+    /// evidence and bounded probe ownership with the control loop.
+    pub fn connect_with_health(
+        handshake_address: &str,
+        engine_index: u16,
+        ready: EngineCoreReadyResponse,
+        init_timeout: Duration,
+        health: Arc<Health>,
+    ) -> Result<Self, TransportError> {
+        Self::connect_inner(
+            handshake_address,
+            engine_index,
+            ready,
+            init_timeout,
+            Some(health),
+        )
+    }
+
+    fn connect_inner(
+        handshake_address: &str,
+        engine_index: u16,
+        ready: EngineCoreReadyResponse,
+        init_timeout: Duration,
+        health: Option<Arc<Health>>,
+    ) -> Result<Self, TransportError> {
         let runtime = runtime("ts-transport")?;
         let (mut input, output) =
             runtime.block_on(dial(handshake_address, engine_index, &ready, init_timeout))?;
 
-        let (request_tx, requests) = mpsc::channel();
+        let (request_tx, requests) = RequestQueue::new();
+        let outputs = spawn_output(&runtime, output, engine_index);
+        let health_outputs = outputs.clone();
         runtime.spawn(async move {
             loop {
                 let frames = match input.recv().await {
@@ -264,6 +464,9 @@ impl EngineTransport {
                 };
                 match EngineRequest::from_frames(&frames) {
                     Ok(request) => {
+                        let Some(request) = intercept_health(request, &health, &health_outputs, engine_index) else {
+                            continue;
+                        };
                         if request_tx.send(request).is_err() {
                             return;
                         }
@@ -274,7 +477,6 @@ impl EngineTransport {
                 }
             }
         });
-        let outputs = spawn_output(&runtime, output, engine_index);
         Ok(Self {
             engine_index,
             requests,
@@ -378,6 +580,7 @@ pub fn output_batch(
     let n = outputs.len();
     let mut batch = BatchTokenIDOutSlim {
         rids: Some(Vec::with_capacity(n)),
+        request_timing: Vec::with_capacity(n),
         output_ids: Vec::with_capacity(n),
         finished_reasons: Vec::with_capacity(n),
         prompt_tokens: Vec::with_capacity(n),
@@ -393,6 +596,8 @@ pub fn output_batch(
         kv_active_pages: load.kv_active_pages,
         kv_total_pages: load.kv_total_pages,
         kv_used_pages: load.kv_used_pages,
+        num_resident_tokens: Some(load.num_resident_tokens),
+        num_waiting_uncached_tokens: Some(load.num_waiting_uncached_tokens),
         finish_reason_details: Vec::with_capacity(n),
         spec_verify_ct: Vec::new(),
         accept_draft_tokens: Vec::new(),
@@ -402,8 +607,10 @@ pub fn output_batch(
         input_top_logprobs_idx: Vec::with_capacity(n),
         output_top_logprobs_val: Vec::with_capacity(n),
         output_top_logprobs_idx: Vec::with_capacity(n),
+        output_full_vocab_topk: Vec::new(),
     };
     for output in outputs {
+        batch.request_timing.push(output.request_timing);
         batch.rids.as_mut().expect("set above").push(output.rid);
         // The logprob ids are the tokens the logprobs belong to.
         let logprob_ids = if output.output_logprobs.is_empty() {
@@ -441,6 +648,20 @@ pub fn output_batch(
         let (top_values, top_ids) = output.output_top_logprobs.unwrap_or_default();
         batch.output_top_logprobs_val.push(top_values);
         batch.output_top_logprobs_idx.push(top_ids);
+        if !output.output_full_vocab_topk.is_empty() {
+            if batch.output_full_vocab_topk.is_empty() {
+                // Ordinary-only frames keep this column entirely unallocated.
+                batch.output_full_vocab_topk.reserve(n);
+                batch
+                    .output_full_vocab_topk
+                    .resize_with(batch.output_ids.len() - 1, Bytes::new);
+            }
+            batch
+                .output_full_vocab_topk
+                .push(output.output_full_vocab_topk.into());
+        } else if !batch.output_full_vocab_topk.is_empty() {
+            batch.output_full_vocab_topk.push(Bytes::new());
+        }
     }
     // Each optional column is per request only in a frame where some
     // request has an entry.
@@ -448,6 +669,9 @@ pub fn output_batch(
         if column.iter().all(Vec::is_empty) {
             column.clear();
         }
+    }
+    if batch.request_timing.iter().all(Option::is_none) {
+        batch.request_timing.clear();
     }
     frame_column(&mut batch.input_token_logprobs_val);
     frame_column(&mut batch.input_token_logprobs_idx);
@@ -467,26 +691,18 @@ impl Frontend for EngineTransport {
             None => wait,
         };
         // What arrived before the input closed is still delivered first.
-        let first = match wait {
-            Some(timeout) => match self.requests.recv_timeout(timeout) {
-                Ok(request) => Some(request),
-                Err(mpsc::RecvTimeoutError::Timeout) => None,
-                Err(mpsc::RecvTimeoutError::Disconnected) => {
-                    self.input_closed();
-                    None
-                }
-            },
-            None => match self.requests.try_recv() {
-                Ok(request) => Some(request),
-                Err(mpsc::TryRecvError::Empty) => None,
-                Err(mpsc::TryRecvError::Disconnected) => {
-                    self.input_closed();
-                    None
-                }
-            },
-        };
-        let received = first.into_iter().chain(self.requests.try_iter()).collect();
+        let (received, disconnected) = self.requests.receive(wait);
+        if disconnected {
+            self.input_closed();
+        }
         self.translate(received)
+    }
+
+    fn attach_peer_wake(
+        &mut self,
+        pending: Arc<AtomicUsize>,
+    ) -> Option<Arc<dyn Fn() + Send + Sync>> {
+        Some(self.requests.attach_peer_wake(pending))
     }
 
     fn closed(&self) -> bool {
@@ -652,8 +868,8 @@ mod tests {
 
     type Sent = tokio::sync::mpsc::UnboundedReceiver<Outgoing>;
 
-    fn transport(engine_index: u16) -> (EngineTransport, mpsc::Sender<EngineRequest>, Sent) {
-        let (request_tx, requests) = mpsc::channel();
+    fn transport(engine_index: u16) -> (EngineTransport, RequestSender, Sent) {
+        let (request_tx, requests) = RequestQueue::new();
         let (outputs, sent) = tokio::sync::mpsc::unbounded_channel();
         let transport = EngineTransport {
             engine_index,
@@ -804,7 +1020,9 @@ mod tests {
     fn a_round_s_outputs_go_out_with_the_engine_index_and_load() {
         let (mut transport, _requests, mut outputs) = transport(2);
         let output = StreamedOutput {
+            output_full_vocab_topk: Vec::new(),
             rid: "r0".to_owned(),
+            request_timing: None,
             output_ids: vec![7, 8],
             finish_reason: None,
             prompt_tokens: 4,
@@ -824,13 +1042,25 @@ mod tests {
             kv_active_pages: 5,
             kv_total_pages: 64,
             kv_used_pages: 9,
+            num_resident_tokens: 5_000_000_000,
+            num_waiting_uncached_tokens: 3_000_000_000,
         };
         transport.send(vec![output.clone()], load);
         let [EngineOutput::Batch(batch)] = <[_; 1]>::try_from(sent(&mut outputs)).unwrap() else {
             panic!("one output batch");
         };
-        assert_eq!(*batch, output_batch(vec![output], 2, load));
+        assert_eq!(*batch, output_batch(vec![output.clone()], 2, load));
+        assert_eq!(batch.output_full_vocab_topk.capacity(), 0);
+        let mut scored = output.clone();
+        scored.output_full_vocab_topk = vec![1, 2, 3];
+        let mixed = output_batch(vec![output.clone(), scored, output], 2, load);
+        assert_eq!(mixed.output_full_vocab_topk.len(), 3);
+        assert!(mixed.output_full_vocab_topk[0].is_empty());
+        assert_eq!(mixed.output_full_vocab_topk[1].as_ref(), &[1, 2, 3]);
+        assert!(mixed.output_full_vocab_topk[2].is_empty());
         assert_eq!(batch.reasoning_tokens, [1]);
+        assert_eq!(batch.num_resident_tokens, Some(5_000_000_000));
+        assert_eq!(batch.num_waiting_uncached_tokens, Some(3_000_000_000));
         assert_eq!(
             (batch.engine_index, batch.num_waiting, batch.kv_used_pages),
             (2, 3, 9)
@@ -839,7 +1069,7 @@ mod tests {
 
     #[test]
     fn a_closed_input_is_noticed_after_its_last_messages() {
-        let (request_tx, requests) = mpsc::channel();
+        let (request_tx, requests) = RequestQueue::new();
         let (outputs, _sent) = tokio::sync::mpsc::unbounded_channel();
         let mut transport = EngineTransport {
             engine_index: 0,
@@ -861,5 +1091,37 @@ mod tests {
         assert!(transport.receive(Some(Duration::from_secs(10))).is_empty());
         assert!(started.elapsed() < Duration::from_secs(5));
         assert!(transport.closed());
+    }
+
+    #[test]
+    fn peer_collective_frame_wakes_idle_frontend_wait_immediately() {
+        let (mut transport, _request_tx, _sent) = transport(0);
+        let pending = Arc::new(AtomicUsize::new(0));
+        let wake = transport
+            .attach_peer_wake(pending.clone())
+            .expect("transport supports peer wake");
+        let pending_bg = pending.clone();
+        let notifier = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(20));
+            pending_bg.fetch_add(1, Ordering::SeqCst);
+            wake();
+        });
+        let started = Instant::now();
+        assert!(transport.receive(Some(Duration::from_secs(5))).is_empty());
+        assert!(
+            started.elapsed() < Duration::from_millis(500),
+            "idle wait did not wake on peer frame: {:?}",
+            started.elapsed()
+        );
+        notifier.join().unwrap();
+        // Frame already pending before wait starts returns immediately without sleeping.
+        let started = Instant::now();
+        assert!(transport.receive(Some(Duration::from_secs(5))).is_empty());
+        assert!(started.elapsed() < Duration::from_millis(100));
+        // Once consumed, wait respects timeout when idle.
+        pending.store(0, Ordering::SeqCst);
+        let started = Instant::now();
+        assert!(transport.receive(Some(Duration::from_millis(30))).is_empty());
+        assert!(started.elapsed() >= Duration::from_millis(25));
     }
 }

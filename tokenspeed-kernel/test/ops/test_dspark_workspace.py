@@ -22,8 +22,8 @@
 
 import pytest
 import torch
-from tokenspeed_kernel.ops.attention import dsv41
-from tokenspeed_kernel.ops.attention.dsv41.triton import _dspark_workspace_kernel
+from tokenspeed_kernel.ops.attention import deepseek_v41
+from tokenspeed_kernel.ops.attention.deepseek_v41.triton import _dspark_workspace_kernel
 from utils import assert_no_triton_compile
 
 pytestmark = pytest.mark.skipif(not torch.cuda.is_available(), reason="requires GPU")
@@ -44,7 +44,7 @@ def _inputs(batch, block, history, strided):
         slots[1, : history // 2] = -1
         slots[-1] = -1
     starts = torch.arange(batch, device=device, dtype=torch.int64) * 5 + 40
-    _, _, _, _, page, row, indices = dsv41.dspark_block(
+    _, _, _, _, page, row, indices = deepseek_v41.dspark_block(
         torch.zeros_like(starts),
         starts,
         slots,
@@ -78,7 +78,7 @@ def _inputs(batch, block, history, strided):
 
 def _workspace(args, block, with_rope):
     values, positions, table, window, page, row, _ = args
-    return dsv41.dspark_workspace(
+    return deepseek_v41.dspark_workspace(
         values,
         None,
         None,
@@ -96,9 +96,9 @@ def _reference(args, block, with_rope):
     current = values.clone()
     if current.shape[0]:
         if with_rope:
-            current = dsv41.rope_inplace(current, positions, table, None)
-        current = dsv41.cache_unpack(
-            dsv41.cache_pack(current, "swa", None), "swa", None
+            current = deepseek_v41.rope_inplace(current, positions, table, None)
+        current = deepseek_v41.cache_unpack(
+            deepseek_v41.cache_pack(current, "swa", None), "swa", None
         )
     return torch.cat(
         (window[page, row], current.reshape(page.shape[0], block, 512)), dim=1
@@ -170,11 +170,11 @@ def test_workspace_preserves_deferred_norm(with_rope):
     weight = torch.rand(512, device="cuda", dtype=torch.bfloat16) + 0.5
     pos = positions if with_rope else None
     rope = table if with_rope else None
-    current = dsv41.dspark_rows(
+    current = deepseek_v41.dspark_rows(
         values, weight, 1e-6, pos, rope, None, None, torch.empty_like(values)
     )
     expected = torch.cat((window[page, row], current.reshape(4, 6, 512)), dim=1)
-    actual = dsv41.dspark_workspace(
+    actual = deepseek_v41.dspark_workspace(
         values, weight, 1e-6, pos, rope, window, page, row, 6
     )
     torch.testing.assert_close(actual, expected, rtol=0, atol=0)
