@@ -2042,6 +2042,11 @@ impl<D: DataPlane, F: Frontend> EventLoop<D, F> {
         // Completed prefill sources already passed their completion fence;
         // publish them directly from the control thread off the forward FIFO.
         let remote_decode_work = self.dispatch_remote_decode(&plan)?;
+        if remote_decode_work {
+            if let Some(burst) = &mut self.burst {
+                burst.sent(Instant::now());
+            }
+        }
         // Counted here because `execute` below always runs this plan.
         let cache_ops = plan.cache_ops();
         self.cache_ops.dispatched(&cache_ops);
@@ -2218,6 +2223,9 @@ impl<D: DataPlane, F: Frontend> EventLoop<D, F> {
                         .collect(),
                 });
                 self.forwards_dispatched += 1;
+                if let Some(burst) = &mut self.burst {
+                    burst.forwarded();
+                }
                 forwarded = true;
                 queued = true;
             }

@@ -206,8 +206,10 @@ For the 1024-token cohort, the owner compares the free request slots with
 the next wave (waiting plus bootstrapping, capped at eight). If at least
 two prompts are queued, they would not fit, and all resident prompts have
 completed their forwards, P plans the outgoing KV with `allow_prefill=false`.
-It keeps polling for arrivals and completions for up to 4 ms from this
-decision. Partial acknowledgments do not reset the deadline. Having enough
+P keeps polling for arrivals and completions for up to 4 ms from the KV
+submission. Partial acknowledgments do not reset the deadline. A new
+forward ends the previous window even if it ran after a timeout with
+some slots still pinned. Its KV send gets its own window. Having enough
 slots ends the slot wait immediately. The ordinary arrival window still
 applies to an incomplete wave. A slow transfer stays pinned after the
 deadline and the scheduler may use the other slots. No page or slot is

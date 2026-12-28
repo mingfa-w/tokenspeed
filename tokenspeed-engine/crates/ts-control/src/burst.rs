@@ -71,6 +71,18 @@ impl Burst {
         });
     }
 
+    // The planning vote precedes the actual KV submission. Charge only
+    // time after submission to this batch's acknowledgment window.
+    pub(super) fn sent(&mut self, now: Instant) {
+        self.draining_since = Some(now);
+    }
+
+    pub(super) fn forwarded(&mut self) {
+        // A timeout can admit a partial forward without ever seeing an
+        // empty pool. Its eventual handoff must get its own deadline.
+        self.draining_since = None;
+    }
+
     pub(super) fn decide(&mut self, now: Instant, sizes: &SchedulerSizes) -> Decision {
         let ready = sizes.waiting;
         let pending = sizes.bootstrapping;
@@ -91,7 +103,7 @@ impl Burst {
                     Decision::Wait
                 };
             }
-        } else {
+        } else if sizes.prefill_inflight == 0 {
             self.draining_since = None;
         }
         if self.defer(
@@ -257,6 +269,26 @@ mod tests {
             b.decide(t + Duration::from_millis(8), &wave(17, 0, 0, 1)),
             Decision::Admit
         );
+    }
+
+    #[test]
+    fn slot_deadline_starts_at_submission_and_expires_only_for_that_batch() {
+        let mut b = Burst::default();
+        b.admit(1024);
+        let t = Instant::now();
+        assert_eq!(b.decide(t, &wave(8, 0, 8, 0)), Decision::Handoff);
+        let sent = t + Duration::from_millis(2);
+        b.sent(sent);
+        assert_eq!(b.decide(t + SLOT_BUDGET, &wave(8, 0, 0, 4)), Decision::Wait);
+        assert_eq!(
+            b.decide(sent + SLOT_BUDGET, &wave(8, 0, 0, 3)),
+            Decision::Admit
+        );
+        b.forwarded();
+        let next = t + Duration::from_millis(120);
+        assert_eq!(b.decide(next, &wave(9, 0, 5, 0)), Decision::Handoff);
+        b.sent(next);
+        assert_eq!(b.decide(next, &wave(9, 0, 0, 3)), Decision::Wait);
     }
 
     #[test]
