@@ -59,10 +59,10 @@ The two intervals are the whole policy:
   enough. It must be at least `attempt_interval`; otherwise the ALL points a
   burst relies on could never be reached twice in a row.
 
-The gate applies to the fused role only. A prefill node (P role) is prefill
-by construction, and a decode node's prompts are its peer's work; both ignore
-`allow_prefill`, and `ServerArgs` refuses the intervals with a
-disaggregated launch.
+The interval gate applies to the fused role only. `ServerArgs` refuses the
+intervals with a disaggregated launch. D receives its prompts remotely.
+P can close local admission for one transfer round under the optional
+short-prompt policy described below.
 
 `ServerArgs.prefill_delay` returns `None` only when both intervals are unset
 (and `--prefill-single-round` is off; the flag alone is refused).
@@ -196,6 +196,22 @@ requests. When at least two requests have arrived and 1–7 are ready,
 allow up to 12 ms from the first eligible poll for the rest to arrive
 or finish bootstrapping. Release immediately at eight ready, on mixed
 lengths or on a singleton. Active chunks and retractions bypass deferral.
+
+A short burst can also straddle a KV handoff. With eight resident slots,
+a completed seven-row batch leaves room for one more prompt. Scheduling
+that row immediately can keep the next rounds alternating between one
+and seven even when the queue is full.
+
+For the 1024-token cohort, the owner compares the free request slots with
+the next wave (waiting plus bootstrapping, capped at eight). If at least
+two prompts are queued, they would not fit, and all resident prompts have
+completed their forwards, P plans the outgoing KV with `allow_prefill=false`.
+It keeps polling for arrivals and completions for up to 4 ms from this
+decision. Partial acknowledgments do not reset the deadline. Having enough
+slots ends the slot wait immediately. The ordinary arrival window still
+applies to an incomplete wave. A slow transfer stays pinned after the
+deadline and the scheduler may use the other slots. No page or slot is
+freed before the usual acknowledgment and round-tail feedback.
 
 The prefill count includes completed prompts awaiting their handoff.
 When all 32 are complete and 1–31 new short prompts are ready, the

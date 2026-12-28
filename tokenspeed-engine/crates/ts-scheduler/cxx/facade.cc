@@ -580,6 +580,7 @@ SchedulerSizes sizes(const tokenspeed::Scheduler& scheduler) {
     return SchedulerSizes{
         .running = scheduler.RunningSize(),
         .allocated_request_slots = static_cast<std::size_t>(scheduler.AllocatedRequestSlots()),
+        .free_request_slots = static_cast<std::size_t>(scheduler.FreeRequestSlots()),
         .active_decode_slots = static_cast<std::size_t>(scheduler.ActiveDecodeSlots()),
         .ready_waiting = scheduler.ReadyWaitingSize(),
         .waiting = scheduler.WaitingSize(),

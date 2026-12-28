@@ -648,6 +648,8 @@ mod ffi {
         running: usize,
         /// Resident requests holding a request-pool slot.
         allocated_request_slots: usize,
+        /// Unoccupied request-pool slots available for admission.
+        free_request_slots: usize,
         /// Decode permits held by requests or their in-flight operations.
         active_decode_slots: usize,
         /// Resident requests whose KV is ready but that have no decode permit.
@@ -1453,10 +1455,10 @@ impl Scheduler {
         ffi::submit_local_probe(self.pinned(), spec, plan)
     }
 
-    /// Plan the next round. `allow_prefill` gates the fused role's prefill
-    /// work; `apply_prefill_watermark` checks pressure before new admissions
-    /// when delay is enabled. Resident chunks ignore pressure, and PD roles
-    /// ignore both options (see `docs/design/prefill-delay.md`).
+    /// Plan the next round. `allow_prefill` gates local prompt computation.
+    /// P can still hand off completed prompts. Only the fused role checks
+    /// `apply_prefill_watermark` before admitting new prompts.
+    /// See `docs/design/prefill-delay.md` for the two gates.
     pub fn next_execution_plan(
         &mut self,
         allow_prefill: bool,

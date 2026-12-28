@@ -137,10 +137,9 @@ public:
     // What one plan call may do, decided by the control plane's prefill-delay
     // vote (docs/design/prefill-delay.md).
     struct PlanOptions {
-        // The fused role may schedule prefill work this round: resident
-        // chunks and fresh prompts. False holds all of it for a later round;
-        // decode work is unaffected. The P role (prompt-only) and the D role
-        // (whose prompts are the peer's work) ignore it.
+        // Permit local prefill work (resident chunks and fresh prompts).
+        // The fused role can still decode and P can still send completed
+        // prompts with this gate closed. D receives its prompts remotely.
         bool allow_prefill;
         // Delay enabled: check the watermark before each new admission,
         // including after a resident chunk. Resident chunks ignore pressure.

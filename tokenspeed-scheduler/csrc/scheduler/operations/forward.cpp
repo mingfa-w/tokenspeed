@@ -2427,7 +2427,11 @@ void Scheduler::buildPrefillWorkerPlan(AdmissionFeedback& feedback, PlanBuild& b
         }
     }
 
-    schedulePrefillWork(feedback, build, candidates, /*new_prompts_sealed=*/false);
+    // A transfer-only round can free resident slots before the next
+    // admission. Never gate the handoff itself on local prefill work.
+    if (build.options.allow_prefill) {
+        schedulePrefillWork(feedback, build, candidates, /*new_prompts_sealed=*/false);
+    }
 }
 
 // D role: decode worker. One restore rides beside the decode batch, then up to

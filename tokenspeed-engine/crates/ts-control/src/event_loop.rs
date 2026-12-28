@@ -1848,13 +1848,18 @@ impl<D: DataPlane, F: Frontend> EventLoop<D, F> {
             let allow_prefill = self.prefill_delay_allows_prefill();
             // Keep receiving new requests and progressing transfers during
             // the wait. In-flight depth must be zero in this mode.
-            if stop || !self.defer_short_prefill(sizes)? {
+            let decision = if stop {
+                burst::Decision::Admit
+            } else {
+                self.short_prefill_decision(sizes)?
+            };
+            if decision != burst::Decision::Wait {
                 busy |= self.plan_and_dispatch(
                     &mut stop,
                     &mut events,
                     &mut outputs,
                     &mut released,
-                    allow_prefill,
+                    allow_prefill && decision == burst::Decision::Admit,
                 )?;
             }
             self.poll_transfers(&mut events, &mut outputs, &mut released)?;
@@ -4929,9 +4934,13 @@ impl<D: DataPlane, F: Frontend> EventLoop<D, F> {
         self.prefill_allowed() && self.scheduler.probe_prefill_gate().wants_prefill
     }
 
-    fn defer_short_prefill(&mut self, sizes: Option<SchedulerSizes>) -> Result<bool, LoopError> {
+    fn short_prefill_decision(
+        &mut self,
+        sizes: Option<SchedulerSizes>,
+    ) -> Result<burst::Decision, LoopError> {
+        use burst::Decision;
         if self.burst.is_none() {
-            return Ok(false);
+            return Ok(Decision::Admit);
         }
         let owner = self.owns_frontend();
         if !self.burst_checked {
@@ -4944,26 +4953,42 @@ impl<D: DataPlane, F: Frontend> EventLoop<D, F> {
                 && std::env::var("TS_DEEPSEEK_V41_PREFILL_BURST").as_deref() == Ok("1");
             if !self.replica_any(requested)? {
                 self.burst = None;
-                return Ok(false);
+                return Ok(Decision::Admit);
             }
             tracing::info!("short prefill batching enabled");
         }
-        let mut hold = false;
-        if let (Some(sizes), Some(burst)) = (sizes, &mut self.burst) {
-            hold = burst.defer(
-                Instant::now(),
-                sizes.waiting,
-                sizes.bootstrapping,
-                sizes.prefilling,
-                sizes.decoding,
-                sizes.prefill_inflight,
-            ) && sizes.retracted == 0
-                && self
-                    .forward_health
-                    .as_ref()
-                    .is_none_or(|health| health.active.is_none());
+        let local = match (sizes, &mut self.burst) {
+            (Some(sizes), Some(burst))
+                if sizes.retracted == 0
+                    && self
+                        .forward_health
+                        .as_ref()
+                        .is_none_or(|health| health.active.is_none()) =>
+            {
+                burst.decide(Instant::now(), &sizes)
+            }
+            _ => Decision::Admit,
+        };
+        if self.ranks.replica.size() == 1 {
+            return Ok(local);
         }
-        self.replica_any(hold)
+        // Only the frontend owner has a snapshot and consults its clock.
+        // Replicate both gates in the same collective before entering C++.
+        let vote = self.ranks.mesh.all_reduce(
+            &self.ranks.replica,
+            &[
+                i64::from(local == Decision::Wait),
+                i64::from(local == Decision::Handoff),
+            ],
+            Reduce::Max,
+        )?;
+        Ok(if vote[0] != 0 {
+            Decision::Wait
+        } else if vote[1] != 0 {
+            Decision::Handoff
+        } else {
+            Decision::Admit
+        })
     }
 
     /// The pipeline's last stage's results of a forward: only it sampled;

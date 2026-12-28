@@ -23,12 +23,24 @@
 // on the decision before any member can skip planning for a round.
 use std::time::{Duration, Instant};
 
+use ts_scheduler::SchedulerSizes;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Decision {
+    Admit,
+    Handoff,
+    Wait,
+}
+
+const BLOCK_BATCH: usize = 8;
+const SLOT_BUDGET: Duration = Duration::from_millis(4);
 const FULL_BATCH: usize = 32;
 const HANDOFF_BUDGET: Duration = Duration::from_millis(8);
 
 #[derive(Default)]
 pub(super) struct Burst {
     since: Option<Instant>,
+    draining_since: Option<Instant>,
     last_change: Option<(usize, Instant)>,
     cohort: Option<Cohort>,
 }
@@ -57,6 +69,43 @@ impl Burst {
             Some(Cohort::Short256 | Cohort::Short) if tokens <= 512 => Cohort::Short,
             _ => Cohort::Bypass,
         });
+    }
+
+    pub(super) fn decide(&mut self, now: Instant, sizes: &SchedulerSizes) -> Decision {
+        let ready = sizes.waiting;
+        let pending = sizes.bootstrapping;
+        let target = (ready + pending).min(BLOCK_BATCH);
+        // PrefillDone and Decoding still own slots until the KV ack. If
+        // those slots would split this wave, send now, then poll through
+        // partial acknowledgments under one non-sliding deadline.
+        if self.cohort == Some(Cohort::Block1024)
+            && target >= 2
+            && target > sizes.free_request_slots
+            && sizes.prefill_inflight > 0
+            && sizes.prefill_inflight == sizes.prefilling + sizes.decoding
+        {
+            if now.duration_since(*self.draining_since.get_or_insert(now)) < SLOT_BUDGET {
+                return if sizes.prefilling > 0 {
+                    Decision::Handoff
+                } else {
+                    Decision::Wait
+                };
+            }
+        } else {
+            self.draining_since = None;
+        }
+        if self.defer(
+            now,
+            ready,
+            pending,
+            sizes.prefilling,
+            sizes.decoding,
+            sizes.prefill_inflight,
+        ) {
+            Decision::Wait
+        } else {
+            Decision::Admit
+        }
     }
 
     // On a P replica, prefilling also counts PrefillDone, which still needs
@@ -100,14 +149,12 @@ impl Burst {
         // across arrivals, cancellations and completed bootstraps.
         if self.cohort == Some(Cohort::Block1024)
             && count >= 2
-            && (1..8).contains(&ready)
+            && (1..BLOCK_BATCH).contains(&ready)
             && now.duration_since(*self.since.get_or_insert(now)) < Duration::from_millis(12)
         {
             return true;
         }
-        if matches!(self.cohort, Some(Cohort::Block1024 | Cohort::Bypass))
-            || ready >= FULL_BATCH
-        {
+        if matches!(self.cohort, Some(Cohort::Block1024 | Cohort::Bypass)) || ready >= FULL_BATCH {
             self.since = None;
             self.last_change = None;
             return false;
@@ -126,8 +173,7 @@ impl Burst {
         // forwards. Only extend a 256-token wave that has already grown over
         // time. A simultaneous small group keeps its original deadline.
         let short = self.cohort == Some(Cohort::Short256);
-        let staggered =
-            short && last.1.duration_since(start) >= Duration::from_millis(20);
+        let staggered = short && last.1.duration_since(start) >= Duration::from_millis(20);
         let budget_ms = if staggered && count > FULL_BATCH / 2 {
             180
         } else {
@@ -157,6 +203,77 @@ impl Burst {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn wave(ready: usize, pending: usize, done: usize, sending: usize) -> SchedulerSizes {
+        let held = done + sending;
+        SchedulerSizes {
+            running: held,
+            allocated_request_slots: held,
+            free_request_slots: BLOCK_BATCH - held,
+            active_decode_slots: 0,
+            ready_waiting: 0,
+            waiting: ready,
+            pending_prefill_tokens: 0,
+            prefilling: done,
+            decoding: sending,
+            retracted: 0,
+            bootstrapping: pending,
+            remote_prefilling: 0,
+            pd_transfer: held,
+            prefill_inflight: held,
+            empty_lcm_blocks: 0,
+            host_total_blocks: 0,
+            host_free_blocks: 0,
+            host_cached_entries: 0,
+        }
+    }
+
+    #[test]
+    fn a_pinned_wave_sends_then_coalesces_partial_acks() {
+        let mut b = Burst::default();
+        b.admit(1024);
+        let t = Instant::now();
+        assert_eq!(b.decide(t, &wave(1, 30, 1, 0)), Decision::Handoff);
+        assert_eq!(b.decide(t, &wave(22, 0, 0, 1)), Decision::Wait);
+        assert_eq!(b.decide(t, &wave(22, 0, 0, 0)), Decision::Admit);
+        assert_eq!(b.decide(t, &wave(14, 0, 8, 0)), Decision::Handoff);
+        assert_eq!(b.decide(t, &wave(14, 0, 0, 2)), Decision::Wait);
+        assert_eq!(b.decide(t, &wave(14, 0, 0, 0)), Decision::Admit);
+    }
+
+    #[test]
+    fn slow_slot_drain_has_one_deadline_across_partial_acks() {
+        let mut b = Burst::default();
+        b.admit(1024);
+        let t = Instant::now();
+        assert_eq!(b.decide(t, &wave(12, 0, 7, 0)), Decision::Handoff);
+        let later = t + Duration::from_millis(3);
+        assert_eq!(b.decide(later, &wave(15, 0, 0, 4)), Decision::Wait);
+        assert_eq!(
+            b.decide(t + SLOT_BUDGET, &wave(16, 0, 0, 1)),
+            Decision::Admit
+        );
+        assert_eq!(
+            b.decide(t + Duration::from_millis(8), &wave(17, 0, 0, 1)),
+            Decision::Admit
+        );
+    }
+
+    #[test]
+    fn bypass_when_slots_suffice_or_a_chunk_must_progress() {
+        let t = Instant::now();
+        let mut b = Burst::default();
+        b.admit(1024);
+        assert_eq!(b.decide(t, &wave(5, 0, 3, 0)), Decision::Admit);
+        assert_eq!(b.decide(t, &wave(1, 0, 8, 0)), Decision::Admit);
+        let mut chunk = wave(12, 0, 4, 0);
+        chunk.prefill_inflight = 3;
+        assert_eq!(b.decide(t, &chunk), Decision::Admit);
+        assert_eq!(b.decide(t, &wave(12, 0, 4, 0)), Decision::Handoff);
+        b.admit(256);
+        assert_eq!(b.decide(t, &wave(12, 0, 4, 0)), Decision::Admit);
+    }
+
     #[test]
     fn singleton_and_small_groups() {
         let t = Instant::now();

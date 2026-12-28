@@ -1233,6 +1233,57 @@ fn a_remote_partial_prefix_has_a_live_transfer_destination() {
 }
 
 #[test]
+fn prefill_handoff_keeps_the_source_slot_until_ack_and_admits_the_next_wave_together() {
+    interpreter();
+    for handoff in [true, false] {
+        let code = pd_scheduler("P")
+            .replace("max_resident_requests = 8", "max_resident_requests = 2")
+            .replace("max_batch_size = 8", "max_batch_size = 2");
+        let mut scheduler = Python::attach(|py| Scheduler::from_python(&run(py, &code)).unwrap());
+        scheduler
+            .submit_requests(&[spec("source", vec![1, 2])])
+            .unwrap();
+        scheduler
+            .advance(&[event(ForwardEventKind::PdBootstrapped, "source", vec![])])
+            .unwrap();
+        let first = scheduler.next_execution_plan(true, false);
+        assert_eq!(first.forward_transfer().unwrap().request_ids, ["source"]);
+        scheduler
+            .advance(&[event(ForwardEventKind::ExtendResult, "source", vec![42])])
+            .unwrap();
+        scheduler
+            .submit_requests(&[spec("a", vec![3, 4]), spec("b", vec![5, 6])])
+            .unwrap();
+        for rid in ["a", "b"] {
+            scheduler
+                .advance(&[event(ForwardEventKind::PdBootstrapped, rid, vec![])])
+                .unwrap();
+        }
+        assert_eq!(scheduler.sizes().free_request_slots, 1);
+        let plan = scheduler.next_execution_plan(!handoff, false);
+        assert_eq!(
+            plan.remote_decode_transfer().unwrap().request_ids,
+            ["source"]
+        );
+        if !handoff {
+            assert_eq!(plan.forward_transfer().unwrap().request_ids, ["a"]);
+            assert_eq!(scheduler.sizes().free_request_slots, 0);
+            continue;
+        }
+        assert!(!plan.needs_device());
+        assert_eq!(scheduler.sizes().free_request_slots, 1);
+        assert_eq!(scheduler.sizes().waiting, 2);
+        scheduler
+            .advance(&[event(ForwardEventKind::PdSucceeded, "source", vec![])])
+            .unwrap();
+        let next = scheduler.next_execution_plan(true, false);
+        assert!(next.remote_decode_transfer().is_none());
+        assert_eq!(next.forward_transfer().unwrap().request_ids, ["a", "b"]);
+        assert_eq!(scheduler.sizes().free_request_slots, 0);
+    }
+}
+
+#[test]
 fn a_remote_decode_carries_the_first_token_and_the_prompt_blocks() {
     interpreter();
     let mut scheduler =
