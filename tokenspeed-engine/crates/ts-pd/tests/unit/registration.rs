@@ -42,12 +42,16 @@ fn layout(base: Option<u64>) -> String {
 }
 
 fn shared(native: &NativeLibrary) -> Shared {
+    shared_for_protocol(native, "rdma")
+}
+
+fn shared_for_protocol(native: &NativeLibrary, protocol: &str) -> Shared {
     let (incoming, _received) = mpsc::channel();
     let transport = Transport::start(
         &PeerConfig {
             library: native.path().to_path_buf(),
             local_ip: "127.0.0.1".to_owned(),
-            protocol: "rdma".to_owned(),
+            protocol: protocol.to_owned(),
             ib_device: String::new(),
             regions: vec![],
             engine_rank: 0,
@@ -111,6 +115,43 @@ fn preallocate(peer: &Shared, cache: &str, room: u64) -> Result<(), String> {
         cache,
         &wire::preallocation_frames(room, cache, Some(manifest.as_bytes())),
     )
+}
+
+#[test]
+fn a_cancelled_transfer_keeps_its_worker_busy_until_the_chunk_is_dropped() {
+    let native = NativeLibrary::new();
+    for protocol in ["ascend_direct", "rdma"] {
+        let peer = Arc::new(shared_for_protocol(&native, protocol));
+        register(&peer, "cache-a", "127.0.0.1:41000", 42000);
+        register(&peer, "cache-b", "127.0.0.1:41002", 42002);
+        let (first, home) = mpsc::channel();
+        let (second, spare) = mpsc::channel();
+        let queues = [first, second];
+        let send = |cache, room| {
+            preallocate(&peer, cache, room).unwrap();
+            let chunk = Chunk::Full {
+                room,
+                source: None,
+                bootstrap_token: 1,
+                spec_candidate_ids: None,
+            };
+            enqueue_chunk(&peer, &queues, "test", chunk);
+        };
+        send("cache-a", 1);
+        let writing = home.try_recv().unwrap();
+        peer.state().cancel_room(1, Some("cache-a"));
+        send("cache-b", 2);
+        let next = if protocol == "ascend_direct" {
+            &spare
+        } else {
+            &home
+        };
+        assert_eq!(next.try_recv().unwrap().chunk.room(), 2);
+        drop(writing);
+        send("cache-b", 3);
+        assert_eq!(home.try_recv().unwrap().chunk.room(), 3);
+        assert!(peer.state().pending_chunks.is_empty());
+    }
 }
 
 #[test]

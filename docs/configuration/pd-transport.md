@@ -20,6 +20,25 @@ identity even if its transport IP and port are reused. The sender refreshes
 cached remote memory keys on address reuse without changing the public address
 used by EPD.
 
+### Prefill transfer workers
+
+`TOKENSPEED_DISAGGREGATION_QUEUE_SIZE` sets the number of transfer workers
+per rank (default 4). For full KV transfers over `ascend_direct`, Prefill
+counts queued and executing jobs together. It picks the least busy worker,
+preferring the original port-based worker on ties. Transfers with the same
+destination port sum share a FIFO until the last outstanding job retires,
+including cancellation or a failed send. Layerwise transfers and other
+transports keep their fixed port-based queues.
+
+Match Prefill events by `bootstrap_room` and `rank`. The queued event includes
+the worker index. For successful jobs taking at least 10 ms,
+`ts_prefill_kv_transfer_slow` reports `queue_us` and `service_us`. The latter
+includes planning, writes and completion notification. Individual native writes
+and notification loops taking at least 10 ms also emit
+`ts_prefill_kv_write_slow` and `ts_prefill_kv_notify_slow` respectively.
+These intervals overlap the worker time. Request completion can occur later
+because the scheduling loop must observe the ranks' agreement.
+
 ### Adjacent KV fields
 
 Endpoint cache contracts advertise the actual registered address ranges.

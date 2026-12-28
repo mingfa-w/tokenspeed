@@ -267,6 +267,52 @@ fn ready_step(address: usize) -> u64 {
     unsafe { std::ptr::read_volatile(address as *const i64) as u64 }
 }
 
+/// Count work through completion, including a worker blocked in a native write.
+/// Keep the original port sum as an affinity key before reducing it modulo the
+/// worker count. This also preserves affinity for a reordered destination list.
+#[derive(Default)]
+struct TransferLoad {
+    pending: Vec<usize>,
+    active: HashMap<u64, (usize, usize)>,
+}
+
+impl TransferLoad {
+    fn reserve(&mut self, ports: u64, workers: usize) -> usize {
+        let home = (ports % workers as u64) as usize;
+        let pending = &mut self.pending;
+        if pending.is_empty() {
+            pending.resize(workers, 0);
+        }
+        let (worker, count) = self.active.entry(ports).or_insert_with(|| {
+            let mut best = home;
+            for offset in 1..workers {
+                if pending[best] == 0 {
+                    break;
+                }
+                let candidate = (home + offset) % workers;
+                if pending[candidate] < pending[best] {
+                    best = candidate;
+                }
+            }
+            (best, 0)
+        });
+        *count += 1;
+        pending[*worker] += 1;
+        *worker
+    }
+
+    fn release(&mut self, ports: u64) {
+        let (worker, count) = self.active.get_mut(&ports).expect("reserved transfer");
+        self.pending[*worker] -= 1;
+        *count -= 1;
+        if *count == 0 {
+            self.active.remove(&ports);
+        }
+    }
+}
+
+const SLOW_TRANSFER: Duration = Duration::from_millis(10);
+
 #[derive(Default)]
 struct State {
     rooms: RoomTable,
@@ -275,6 +321,7 @@ struct State {
     tracked: HashSet<u64>,
     // Queued and executing jobs that can still read source pages.
     pending_chunks: HashMap<u64, usize>,
+    transfer_load: TransferLoad,
     /// A native write error does not establish a remote DMA fence. Such a
     /// room must never acknowledge cancellation and release its destinations
     /// unless the opt-in unsafe retirement timeout expires.
@@ -1321,8 +1368,18 @@ impl Shared {
                 registration.endpoint, registration.port
             ));
         }
+        let elapsed = started.elapsed();
+        if elapsed >= SLOW_TRANSFER {
+            tracing::info!(
+                bootstrap_room = room,
+                rank = self.status_rank,
+                write_us = elapsed.as_micros() as u64,
+                bytes = copies.iter().map(Copy::bytes).sum::<u64>(),
+                "event=ts_prefill_kv_write_slow"
+            );
+        }
         if let Some(metrics) = &self.metrics {
-            metrics.observe_latency(started.elapsed().as_secs_f64());
+            metrics.observe_latency(elapsed.as_secs_f64());
             metrics.record_size(copies.iter().map(Copy::bytes).sum());
         }
         Ok(())
@@ -1358,8 +1415,18 @@ impl Shared {
             bootstrap_logprob,
             bootstrap_topk_row,
         };
+        let started = Instant::now();
         for registration in registrations {
             self.notify((registration.endpoint.clone(), registration.port), &message);
+        }
+        let elapsed = started.elapsed();
+        if elapsed >= SLOW_TRANSFER {
+            tracing::info!(
+                bootstrap_room = room,
+                rank = self.status_rank,
+                notify_us = elapsed.as_micros() as u64,
+                "event=ts_prefill_kv_notify_slow"
+            );
         }
         let mut state = self.state();
         state.rooms.update(room, TransferPoll::Success);
@@ -1527,8 +1594,9 @@ impl Shared {
         Ok(())
     }
 
-    fn run_worker(&self, queue: &mpsc::Receiver<QueuedChunk>) {
+    fn run_worker(&self, worker: usize, queue: &mpsc::Receiver<QueuedChunk>) {
         while let Ok(queued) = queue.recv() {
+            let started = Instant::now();
             let chunk = &queued.chunk;
             let room = chunk.room();
             if !self.state().ended(room) {
@@ -1540,6 +1608,18 @@ impl Shared {
                     }
                 } else {
                     tracing::debug!(room, "PD transfer worker finished chunk");
+                    let queue_time = started.duration_since(queued.enqueued);
+                    let service_time = started.elapsed();
+                    if queue_time + service_time >= SLOW_TRANSFER {
+                        tracing::info!(
+                            bootstrap_room = room,
+                            rank = self.status_rank,
+                            worker,
+                            queue_us = queue_time.as_micros() as u64,
+                            service_us = service_time.as_micros() as u64,
+                            "event=ts_prefill_kv_transfer_slow"
+                        );
+                    }
                 }
             }
         }
@@ -1549,12 +1629,14 @@ impl Shared {
 /// A queued or executing transfer holds its room until the job is dropped.
 struct QueuedChunk {
     chunk: Chunk,
+    enqueued: Instant,
     _retirement: PendingChunk,
 }
 
 struct PendingChunk {
     shared: Arc<Shared>,
     room: u64,
+    affinity: Option<u64>,
 }
 
 impl Drop for PendingChunk {
@@ -1565,6 +1647,9 @@ impl Drop for PendingChunk {
             .state
             .lock()
             .unwrap_or_else(|error| error.into_inner());
+        if let Some(ports) = self.affinity {
+            state.transfer_load.release(ports);
+        }
         if let Some(count) = state.pending_chunks.get_mut(&self.room) {
             if *count > 1 {
                 *count -= 1;
@@ -1714,8 +1799,7 @@ impl PrefillOutbox {
     }
 }
 
-/// Queue `chunk` on the worker its destinations shard to: one room's
-/// chunks always reach the same worker, in order.
+/// Keep outstanding transfers to the same destinations on one FIFO.
 fn enqueue_chunk(
     shared: &Arc<Shared>,
     queues: &[mpsc::Sender<QueuedChunk>],
@@ -1738,15 +1822,25 @@ fn enqueue_chunk(
             .filter_map(|destination| state.registrations.get(&destination.cache_id))
             .filter_map(|registration| wire::session_port(&registration.session_id))
             .sum();
+        // Ascend writes one descriptor at a time. Independent full transfers
+        // need not wait behind a slow write just because two ports hash alike.
+        let affinity = (shared.transport.protocol == "ascend_direct" && shared.layerwise.is_none())
+            .then_some(ports);
+        let shard = match affinity {
+            Some(key) => state.transfer_load.reserve(key, queues.len()),
+            None => (ports % queues.len() as u64) as usize,
+        };
         *state.pending_chunks.entry(room).or_default() += 1;
         let queued = QueuedChunk {
             chunk,
+            enqueued: Instant::now(),
             _retirement: PendingChunk {
                 shared: shared.clone(),
                 room,
+                affinity,
             },
         };
-        ((ports % queues.len() as u64) as usize, queued)
+        (shard, queued)
     };
     let final_transfer = queued.chunk.final_transfer();
     if queues[shard].send(queued).is_err() {
@@ -1756,6 +1850,7 @@ fn enqueue_chunk(
             rid,
             bootstrap_room = room,
             rank = shared.status_rank,
+            worker = shard,
             start_idx = window.start,
             end_idx = window.end,
             pages,
@@ -2023,7 +2118,7 @@ impl PrefillPeer {
             let shared = shared.clone();
             thread::Builder::new()
                 .name(format!("ts-pd-transfer-{index}"))
-                .spawn(move || shared.run_worker(&chunks))?;
+                .spawn(move || shared.run_worker(index, &chunks))?;
             queues.push(queue);
         }
 
@@ -2575,6 +2670,53 @@ impl TransferPeer for PrefillPeer {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn colliding_ports_use_idle_workers_before_queueing() {
+        let mut load = TransferLoad::default();
+        let ports: Vec<_> = (0..32).map(|i| 16001 + 4 * i).collect();
+        let workers: Vec<_> = ports.iter().map(|&p| load.reserve(p, 4)).collect();
+        assert_eq!(&workers[..4], &[1, 2, 3, 0]);
+        assert_eq!(load.pending, [8, 8, 8, 8]);
+        // One worker completes a job while the others are still writing.
+        load.release(ports[2]);
+        assert_eq!(load.reserve(17001, 4), 3);
+        load.release(17001);
+        for (i, &port) in ports.iter().enumerate() {
+            if i != 2 {
+                load.release(port);
+            }
+        }
+        assert_eq!(load.pending, [0; 4]);
+        assert!(load.active.is_empty());
+    }
+
+    #[test]
+    fn a_busy_session_stays_on_its_fifo_until_the_last_job_retires() {
+        let mut load = TransferLoad::default();
+        assert_eq!(load.reserve(16000, 2), 0);
+        assert_eq!(load.reserve(16002, 2), 1);
+        load.release(16000);
+        assert_eq!(load.reserve(16002, 2), 1);
+        load.release(16002);
+        assert_eq!(load.reserve(16002, 2), 1);
+        load.release(16002);
+        load.release(16002);
+        assert_eq!(load.reserve(16002, 2), 0);
+    }
+
+    #[test]
+    fn single_worker_accepts_repeated_and_unparsed_ports() {
+        let mut load = TransferLoad::default();
+        for key in [0, 0, 16000] {
+            assert_eq!(load.reserve(key, 1), 0);
+        }
+        for key in [16000, 0, 0] {
+            load.release(key);
+        }
+        assert_eq!(load.pending, [0]);
+        assert!(load.active.is_empty());
+    }
 
     #[test]
     fn step_readiness_is_strict_and_survives_the_wrap() {
