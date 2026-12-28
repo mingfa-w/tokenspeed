@@ -79,6 +79,7 @@ fn shared_for_protocol(native: &NativeLibrary, protocol: &str) -> Shared {
         deferred: false,
         interval_fields: vec![],
         metadata_ready: Condvar::new(),
+        chunks_retired: Condvar::new(),
         unsafe_retirement_timeout: None,
     }
 }
@@ -378,7 +379,16 @@ fn allocation_peer(
     bootstrap_timeout: Duration,
     deferred: bool,
 ) -> (PrefillPeer, PrefillOutbox, Mesh, Group) {
-    let mut shared = shared(native);
+    allocation_peer_for_protocol(native, bootstrap_timeout, deferred, "rdma")
+}
+
+fn allocation_peer_for_protocol(
+    native: &NativeLibrary,
+    bootstrap_timeout: Duration,
+    deferred: bool,
+    protocol: &str,
+) -> (PrefillPeer, PrefillOutbox, Mesh, Group) {
+    let mut shared = shared_for_protocol(native, protocol);
     shared.deferred = deferred;
     // What it counts lands in the native library's directory (`timeouts`).
     let exporter = ts_metrics::Exporter::new(&ts_metrics::MetricsConfig {
@@ -983,4 +993,111 @@ fn a_request_reports_progress_to_its_destination_until_it_holds_its_pages() {
         |_| {},
     );
     assert_eq!(progress_reports(received.try_iter()), []);
+}
+
+fn sent_prompt(peer: &mut PrefillPeer, rid: &str, id: u64) {
+    peer.register(rid, &room(id)).unwrap();
+    let sender = peer.senders.get_mut(rid).unwrap();
+    sender.computed = true;
+    sender.local = TransferPoll::Bootstrapped;
+    let mut state = peer.shared.state();
+    state.rooms.update(id, TransferPoll::Bootstrapped);
+    state.rooms.update(id, TransferPoll::Success);
+}
+
+#[test]
+fn early_prefill_completion_needs_every_writer_and_only_fires_once() {
+    let listeners: Vec<_> = (0..2)
+        .map(|_| ts_collective::Listener::bind("127.0.0.1").unwrap())
+        .collect();
+    let addresses: Vec<_> = listeners
+        .iter()
+        .map(|l| format!("127.0.0.1:{}", l.port().unwrap()))
+        .collect();
+    std::thread::scope(|scope| {
+        for (rank, listener) in listeners.into_iter().enumerate() {
+            let addresses = &addresses;
+            scope.spawn(move || {
+                let native = NativeLibrary::new();
+                let (mut peer, _outbox, _, _) = allocation_peer_for_protocol(
+                    &native,
+                    Duration::from_secs(60),
+                    false,
+                    "ascend_direct",
+                );
+                let mut mesh =
+                    Mesh::connect(rank, listener, addresses, Duration::from_secs(5)).unwrap();
+                let group = Group::new(0, vec![0, 1], rank).unwrap();
+                sent_prompt(&mut peer, "slow", 7);
+                sent_prompt(&mut peer, "fast", 8);
+                // One rank still holds source pages even though it has
+                // published success. Other rooms may retire independently.
+                let pending = (rank == 1).then(|| {
+                    let mut state = peer.shared.state();
+                    state.pending_chunks.insert(7, 1);
+                    let _ = state.transfer_load.reserve(4, 1);
+                    PendingChunk {
+                        shared: peer.shared.clone(),
+                        room: 7,
+                        affinity: Some(4),
+                    }
+                });
+                assert_eq!(
+                    peer.completed_prefills(&mut mesh, &group).unwrap(),
+                    ["fast"]
+                );
+                assert!(peer.has_room(7));
+                assert!(!peer.has_room(8));
+                drop(pending);
+                assert_eq!(
+                    peer.completed_prefills(&mut mesh, &group).unwrap(),
+                    ["slow"]
+                );
+                assert!(peer.poll(&mut mesh, &group).unwrap().is_empty());
+                assert!(!peer.has_in_flight());
+            });
+        }
+    });
+}
+
+#[test]
+fn early_prefill_completion_leaves_cancellation_and_bootstrap_to_poll() {
+    let native = NativeLibrary::new();
+    let (mut peer, _outbox, mut mesh, group) =
+        allocation_peer_for_protocol(&native, Duration::from_secs(60), false, "ascend_direct");
+    sent_prompt(&mut peer, "aborted", 7);
+    peer.cancel("aborted");
+    peer.register("waiting", &room(8)).unwrap();
+    peer.shared
+        .state()
+        .rooms
+        .update(8, TransferPoll::Bootstrapped);
+    assert!(peer
+        .completed_prefills(&mut mesh, &group)
+        .unwrap()
+        .is_empty());
+    assert_eq!(
+        peer.poll(&mut mesh, &group).unwrap(),
+        [
+            PdEvent::Failed("aborted".into()),
+            PdEvent::Stopped("aborted".into()),
+            PdEvent::Bootstrapped("waiting".into()),
+        ]
+    );
+}
+
+#[test]
+fn early_prefill_completion_does_not_change_other_transports() {
+    let native = NativeLibrary::new();
+    let (mut peer, _outbox, mut mesh, group) =
+        allocation_peer(&native, Duration::from_secs(60), false);
+    sent_prompt(&mut peer, "ordinary", 7);
+    assert!(peer
+        .completed_prefills(&mut mesh, &group)
+        .unwrap()
+        .is_empty());
+    assert_eq!(
+        peer.poll(&mut mesh, &group).unwrap(),
+        [PdEvent::Succeeded("ordinary".into())]
+    );
 }

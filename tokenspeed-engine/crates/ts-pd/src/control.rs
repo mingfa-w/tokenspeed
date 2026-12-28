@@ -213,6 +213,17 @@ pub trait TransferPeer {
     /// state any member holds. Every member calls this in the same rounds.
     fn poll(&mut self, mesh: &mut Mesh, replica: &Group) -> Result<Vec<PdEvent>, PdError>;
 
+    /// Optionally retire successful sends before the control thread blocks
+    /// on a different forward. All replica members call this at the same
+    /// point. Returned requests must not surface again in the regular poll.
+    fn completed_prefills(
+        &mut self,
+        _mesh: &mut Mesh,
+        _replica: &Group,
+    ) -> Result<Vec<String>, PdError> {
+        Ok(Vec::new())
+    }
+
     /// P role: send completed prompts' KV to their destinations once their
     /// final chunk's completion fence has landed.
     fn send_remote_decode(&mut self, rows: BatchRows) -> Result<(), PdError> {

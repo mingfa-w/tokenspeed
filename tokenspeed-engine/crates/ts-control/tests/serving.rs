@@ -609,6 +609,8 @@ struct Wire {
 
 #[derive(Default)]
 struct WireRoom {
+    /// A single-rank sender that can confirm writes before forward commit.
+    early_completion: bool,
     /// One-shot observation made while the transport is polling this room.
     on_poll: Option<Box<dyn FnOnce() + Send>>,
     /// The decode engine connected to the room.
@@ -810,6 +812,26 @@ impl TransferPeer for FakePeer {
                 }
             });
         Ok(events)
+    }
+
+    fn completed_prefills(
+        &mut self,
+        _mesh: &mut Mesh,
+        replica: &Group,
+    ) -> Result<Vec<String>, PdError> {
+        let wire = self.wire.lock().unwrap();
+        let mut completed = Vec::new();
+        self.tracked.retain(|(rid, id, _, _)| {
+            if wire.rooms.get(id).is_some_and(|room| {
+                room.early_completion && room.sent.is_some() && !room.cancel_pending && !room.fails
+            }) {
+                assert_eq!(replica.size(), 1);
+                completed.push(rid.clone());
+                return false;
+            }
+            true
+        });
+        Ok(completed)
     }
 
     fn send_remote_decode(&mut self, rows: ts_pd::BatchRows) -> Result<(), PdError> {
@@ -7656,6 +7678,80 @@ async fn a_waiting_prefill_under_deferred_allocation_whose_transfer_fails_ends_w
             assert_eq!(prefill.released().len(), 1, "{case}");
         }
     }
+}
+
+#[test]
+fn prefill_returns_completed_kv_before_the_next_forward_but_releases_at_round_tail() {
+    let gate = Gate::opened();
+    let wire = Arc::new(Mutex::new(Wire {
+        prefill_ranks: 1,
+        ..Wire::default()
+    }));
+    let next = gate.clone();
+    wire.lock().unwrap().rooms.insert(
+        7,
+        WireRoom {
+            preallocated_once_dispatched: true,
+            early_completion: true,
+            // After the first forward, hold the next one in complete().
+            on_poll: Some(Box::new(move || {
+                next.entered.store(false, Ordering::Release);
+                *next.open.lock().unwrap() = false;
+            })),
+            ..WireRoom::default()
+        },
+    );
+    let mut script = vec![Vec::new(); 8];
+    for (index, rid) in ["sent", "unrelated"].into_iter().enumerate() {
+        script[index].push(EngineRequest::Add(Box::new(disaggregated(
+            rid,
+            7 + index as u64,
+            40,
+            4,
+        ))));
+    }
+    let rank = run_scripted_live(
+        Layout::Single,
+        0,
+        Tiers::DeviceOnly,
+        Setup {
+            pd: Some(Pd {
+                role: Role::Prefill,
+                wire,
+            }),
+            deferred_allocation: true,
+            completion_gate: Some(gate.clone()),
+            ..Setup::default()
+        },
+        vec![script],
+        no_reaction,
+        LiveRun {
+            inputs: Vec::new(),
+            drive: |observed: &[LiveObservation], _: &AtomicBool| {
+                let deadline = Instant::now() + Duration::from_secs(5);
+                while Instant::now() < deadline
+                    && (*gate.open.lock().unwrap() || !gate.entered.load(Ordering::Acquire))
+                {
+                    thread::sleep(Duration::from_millis(1));
+                }
+                let blocked = !*gate.open.lock().unwrap() && gate.entered.load(Ordering::Acquire);
+                let response = observed[0].outputs.lock().unwrap().clone();
+                let released = observed[0].released.lock().unwrap().clone();
+                gate.open();
+                assert!(blocked);
+                assert_eq!(response.len(), 1);
+                assert_eq!(response[0].rid, "sent");
+                assert_eq!(response[0].finish_reason, Some("length"));
+                assert!(released.is_empty());
+            },
+        },
+    )
+    .remove(0);
+    assert_eq!(rank.outcome, Ok(()));
+    assert_eq!(rank.forwards, 2);
+    assert_eq!(rank.finished, [("sent".to_owned(), "length".to_owned())]);
+    assert_eq!(rank.released.len(), 1);
+    assert_eq!(rank.released[0].0, "sent");
 }
 
 #[test]

@@ -312,6 +312,9 @@ impl TransferLoad {
 }
 
 const SLOW_TRANSFER: Duration = Duration::from_millis(10);
+/// One budget for the entire dispatch, including all rooms and workers.
+/// Slow sends fall through to the ordinary end-of-round poll.
+const PREFILL_RETIREMENT_BUDGET: Duration = Duration::from_millis(4);
 
 #[derive(Default)]
 struct State {
@@ -612,12 +615,26 @@ struct Shared {
     interval_fields: Vec<Option<BTreeSet<String>>>,
     /// Signaled when a layerwise room's bootstrap payload arrives.
     metadata_ready: Condvar,
+    /// Full Ascend writes can finish while the next forward is running.
+    chunks_retired: Condvar,
     unsafe_retirement_timeout: Option<Duration>,
 }
 
 impl Shared {
     fn state(&self) -> MutexGuard<'_, State> {
         self.state.lock().expect("the PD state lock is poisoned")
+    }
+
+    fn record_success(&self, room: u64, replica: &Group) {
+        if replica.index() == 0 {
+            if let Some(metrics) = &self.metrics {
+                metrics.record_handoff("success");
+                let started = self.state().handoff_started.get(&room).copied();
+                if let Some(started) = started {
+                    metrics.observe_prefill_handoff(started.elapsed().as_secs_f64());
+                }
+            }
+        }
     }
 
     fn notify(&self, (endpoint, port): (String, u16), message: &StatusMessage) {
@@ -1641,6 +1658,14 @@ struct PendingChunk {
 
 impl Drop for PendingChunk {
     fn drop(&mut self) {
+        if self.affinity.is_some() {
+            tracing::debug!(
+                target: "ts_pd::retirement",
+                bootstrap_room = self.room,
+                rank = self.shared.status_rank,
+                "event=ts_prefill_kv_worker_done"
+            );
+        }
         // A failed worker may unwind while holding the state lock.
         let mut state = self
             .shared
@@ -1655,6 +1680,10 @@ impl Drop for PendingChunk {
                 *count -= 1;
             } else {
                 state.pending_chunks.remove(&self.room);
+                if self.affinity.is_some() {
+                    drop(state);
+                    self.shared.chunks_retired.notify_one();
+                }
             }
         }
     }
@@ -2082,6 +2111,7 @@ impl PrefillPeer {
             deferred: config.bootstrap_payload["decode_allocation_policy"] == "deferred",
             interval_fields,
             metadata_ready: Condvar::new(),
+            chunks_retired: Condvar::new(),
             unsafe_retirement_timeout: crate::control::unsafe_retirement_timeout(),
         });
         let stop = Arc::new(AtomicBool::new(false));
@@ -2299,6 +2329,62 @@ impl TransferPeer for PrefillPeer {
         Ok(())
     }
 
+    fn completed_prefills(
+        &mut self,
+        mesh: &mut Mesh,
+        replica: &Group,
+    ) -> Result<Vec<String>, PdError> {
+        // Only the common plan sets computed. Never skip a collective on
+        // local worker progress, including on a rank with dummy destinations.
+        if self.shared.transport.protocol != "ascend_direct"
+            || self.shared.layerwise.is_some()
+            || !self.senders.values().any(|sender| sender.computed)
+        {
+            return Ok(Vec::new());
+        }
+        let ready: Vec<i64> = {
+            let (state, _) = self
+                .shared
+                .chunks_retired
+                .wait_timeout_while(self.shared.state(), PREFILL_RETIREMENT_BUDGET, |state| {
+                    !state.pending_chunks.is_empty()
+                })
+                .expect("the PD state lock is poisoned");
+            self.order
+                .iter()
+                .map(|rid| {
+                    let sender = &self.senders[rid];
+                    i64::from(
+                        sender.computed
+                            && sender.local == TransferPoll::Bootstrapped
+                            && sender.concluded != Some(TransferPoll::Failed)
+                            && state.rooms.get(sender.room) == Some(TransferPoll::Success)
+                            && !state.pending_chunks.contains_key(&sender.room),
+                    )
+                })
+                .collect()
+        };
+        // Success AND source retirement must hold on every rank. Leave
+        // failures, cancellation, late writes and bootstraps to poll().
+        let ready = if replica.size() > 1 {
+            mesh.all_reduce(replica, &ready, Reduce::Min)?
+        } else {
+            ready
+        };
+        let completed: Vec<_> = self
+            .order
+            .iter()
+            .zip(ready)
+            .filter(|(_, ready)| *ready != 0)
+            .map(|(rid, _)| rid.clone())
+            .collect();
+        for rid in &completed {
+            self.shared.record_success(self.senders[rid].room, replica);
+            self.forget(rid);
+        }
+        Ok(completed)
+    }
+
     fn poll(&mut self, mesh: &mut Mesh, replica: &Group) -> Result<Vec<PdEvent>, PdError> {
         if self.order.is_empty() {
             return Ok(Vec::new());
@@ -2465,20 +2551,7 @@ impl TransferPeer for PrefillPeer {
                 && poll == TransferPoll::Success
                 && retired != 0
             {
-                if replica.index() == 0 {
-                    if let Some(metrics) = &self.shared.metrics {
-                        metrics.record_handoff("success");
-                        let started = self
-                            .shared
-                            .state()
-                            .handoff_started
-                            .get(&sender.room)
-                            .copied();
-                        if let Some(started) = started {
-                            metrics.observe_prefill_handoff(started.elapsed().as_secs_f64());
-                        }
-                    }
-                }
+                self.shared.record_success(sender.room, replica);
                 sender.local = TransferPoll::Success;
                 events.push(PdEvent::Succeeded(rid.clone()));
                 ended.push(rid.clone());

@@ -39,6 +39,15 @@ and notification loops taking at least 10 ms also emit
 These intervals overlap the worker time. Request completion can occur later
 because the scheduling loop must observe the ranks' agreement.
 
+To measure this delay on Prefill, set
+`TS_HOST_LOG=info,ts_pd::retirement=debug` on the sending host.
+Match `ts_prefill_kv_worker_done` across ranks by `bootstrap_room` and
+use the queued event's `rid` to find `ts_request_finished`. The worker
+event marks the end of a job before its source fence is released. It can
+also appear for cancelled jobs. Restrict timing to successful requests.
+`ts_prefill_early_finish` identifies responses returned before blocking
+on a forward. Compare timestamps from the same host.
+
 ### Adjacent KV fields
 
 Endpoint cache contracts advertise the actual registered address ranges.

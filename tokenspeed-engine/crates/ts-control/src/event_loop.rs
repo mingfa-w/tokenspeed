@@ -2231,6 +2231,13 @@ impl<D: DataPlane, F: Frontend> EventLoop<D, F> {
         } else {
             0
         };
+        if self.outputs.role() == crate::output::Role::Prefill
+            && self.ranks.dp.is_none()
+            && self.ranks.pp.is_none()
+            && self.in_flight.len() > depth
+        {
+            self.finish_transfers_before_commit(events, released)?;
+        }
         self.commit_down_to(depth, events, outputs, released)?;
         Ok(device_work || storage_work || shared_l2_work || remote_decode_work)
     }
@@ -4981,6 +4988,41 @@ impl<D: DataPlane, F: Frontend> EventLoop<D, F> {
 
     /// The transfers the replica agreed changed state, acted on: their
     /// scheduler events join the round's feedback.
+    /// A completed prompt has passed its own forward fence. Return its
+    /// response before waiting for an unrelated batch, but keep scheduler
+    /// feedback and device releases at the single round-tail boundary.
+    fn finish_transfers_before_commit(
+        &mut self,
+        events: &mut Vec<ForwardEvent>,
+        released: &mut Vec<String>,
+    ) -> Result<(), LoopError> {
+        let Some(transfer) = self.transfer.as_mut() else {
+            return Ok(());
+        };
+        let completed = ArcMutexGuard::unlocked(&mut self.scheduler, || {
+            transfer.completed_prefills(&mut self.ranks.mesh, &self.ranks.replica)
+        })?;
+        if !completed.is_empty() {
+            let mut outputs = Vec::new();
+            for rid in completed {
+                tracing::debug!(
+                    target: "ts_pd::retirement",
+                    rid,
+                    "event=ts_prefill_early_finish"
+                );
+                events.push(pd_event(ForwardEventKind::PdSucceeded, &rid, -1));
+                absorb(
+                    self.outputs.finish_prefill(&rid),
+                    events,
+                    &mut outputs,
+                    released,
+                );
+            }
+            self.send_outputs_and_load(outputs);
+        }
+        Ok(())
+    }
+
     fn poll_transfers(
         &mut self,
         events: &mut Vec<ForwardEvent>,

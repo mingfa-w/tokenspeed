@@ -375,6 +375,17 @@ forward queue. Older hosts stage the send for a zero-argument
 pending drafting and hands the completed prompt to the transfer workers
 before launching the next batch, including on rounds with no new forward.
 The control-thread path does not issue a second send.
+
+For full `ascend_direct` transfers with a single pipeline stage and no
+data parallel group, the control thread checks for completed sends after
+dispatch and before blocking on a different forward. The workers share a
+4 ms wait budget per check and wake the thread as writes retire. Each
+replica member votes on the same ordered rooms. Only a room with success
+and no pending writes on every member can return its response here.
+The regular transfer poll still handles late completions, bootstrap and
+failure. Both paths feed the same end-of-round scheduler advance and
+device release, so planning never reuses a source page early.
+
 On a Prefill rank streaming layerwise, the forward thread arms
 the forward's chunks when it hands the plan over and counts the producer steps;
 the attention backends only tick the device counter (`StepCounter`).
