@@ -21,6 +21,8 @@
 // Bounded, non-blocking admission window for short disaggregated prompts.
 // Only the frontend owner consults its monotonic clock. The replica agrees
 // on the decision before any member can skip planning for a round.
+use std::io::Read;
+use std::path::Path;
 use std::time::{Duration, Instant};
 
 use ts_scheduler::SchedulerSizes;
@@ -37,8 +39,40 @@ const SLOT_BUDGET: Duration = Duration::from_millis(4);
 const FULL_BATCH: usize = 32;
 const HANDOFF_BUDGET: Duration = Duration::from_millis(8);
 
+const FIRST_BATCH_LIMIT: Duration = Duration::from_millis(72);
+const MAX_HINT_AGE_NS: u64 = 100_000_000;
+
+// A single snapshot on the frontend owner, before the first forward.
+// The local sidecar publishes CLOCK_MONOTONIC ns and its active count
+// in one pwrite. Missing, short or stale snapshots convey no pressure.
+fn read_active(path: &Path, now_ns: u64) -> Option<u64> {
+    let mut bytes = [0; 16];
+    let meta = path.symlink_metadata().ok()?;
+    if !meta.is_file() || meta.len() != 16 {
+        return None;
+    }
+    std::fs::File::open(path)
+        .ok()?
+        .read_exact(&mut bytes)
+        .ok()?;
+    let timestamp = u64::from_le_bytes(bytes[..8].try_into().unwrap());
+    let active = u64::from_le_bytes(bytes[8..].try_into().unwrap());
+    (now_ns.checked_sub(timestamp)? <= MAX_HINT_AGE_NS).then_some(active)
+}
+
+fn ingress_active() -> Option<u64> {
+    let dir = std::env::var_os("TS_DEEPSEEK_V41_INGRESS_DIR")?;
+    let time = rustix::time::clock_gettime(rustix::time::ClockId::Monotonic);
+    read_active(
+        &Path::new(&dir).join("prefill.active"),
+        time.tv_sec as u64 * 1_000_000_000 + time.tv_nsec as u64,
+    )
+}
+
 #[derive(Default)]
 pub(super) struct Burst {
+    opening_checked: bool,
+    opening: Option<(Instant, u64)>,
     since: Option<Instant>,
     draining_since: Option<Instant>,
     last_change: Option<(usize, Instant)>,
@@ -81,9 +115,61 @@ impl Burst {
         // A timeout can admit a partial forward without ever seeing an
         // empty pool. Its eventual handoff must get its own deadline.
         self.draining_since = None;
+        self.opening_checked = true;
+        self.opening = None;
+    }
+
+    // Only an idle replica can spend this budget. Keep the same deadline
+    // across admissions, bootstrap completion and partial cancellations.
+    fn opening_decision(
+        &mut self,
+        now: Instant,
+        sizes: &SchedulerSizes,
+        snapshot: impl FnOnce() -> Option<u64>,
+    ) -> Option<Decision> {
+        if self.cohort != Some(Cohort::Block1024)
+            || sizes.allocated_request_slots != 0
+            || sizes.free_request_slots < BLOCK_BATCH
+            || sizes.prefilling + sizes.decoding + sizes.prefill_inflight != 0
+            || sizes.waiting + sizes.bootstrapping == 0
+        {
+            self.opening = None;
+            return None;
+        }
+        if !self.opening_checked && (1..BLOCK_BATCH).contains(&sizes.waiting) {
+            self.opening_checked = true;
+            let active = snapshot()?;
+            tracing::info!(active, ready = sizes.waiting, "event=ts_prefill_opening");
+            if active >= BLOCK_BATCH as u64 {
+                self.opening = Some((now, active));
+            }
+        }
+        let (start, active) = self.opening?;
+        let elapsed = now.duration_since(start);
+        // Allow a longer window only for at least two steps of demand.
+        let limit = if active >= 2 * BLOCK_BATCH as u64 {
+            FIRST_BATCH_LIMIT
+        } else {
+            FIRST_BATCH_LIMIT / 2
+        };
+        if sizes.waiting < BLOCK_BATCH && elapsed < limit {
+            return Some(Decision::Wait);
+        }
+        self.opening = None;
+        self.since = None;
+        tracing::info!(
+            active,
+            ready = sizes.waiting,
+            waited_us = elapsed.as_micros() as u64,
+            "event=ts_prefill_opening_end"
+        );
+        Some(Decision::Admit)
     }
 
     pub(super) fn decide(&mut self, now: Instant, sizes: &SchedulerSizes) -> Decision {
+        if let Some(decision) = self.opening_decision(now, sizes, ingress_active) {
+            return decision;
+        }
         let ready = sizes.waiting;
         let pending = sizes.bootstrapping;
         let target = (ready + pending).min(BLOCK_BATCH);
@@ -133,7 +219,10 @@ impl Burst {
         prefill_inflight: usize,
     ) -> bool {
         if prefilling == 0 || ready + pending == 0 {
-            return self.hold(now, ready, pending);
+            let busy = prefilling + decoding + prefill_inflight != 0;
+            let hold = self.hold(now, ready, pending);
+            self.opening_checked |= busy;
+            return hold;
         }
         // PrefillInflightSize on P counts PrefillDone plus Decoding.
         if prefilling == FULL_BATCH
@@ -238,6 +327,90 @@ mod tests {
             host_free_blocks: 0,
             host_cached_entries: 0,
         }
+    }
+
+    #[test]
+    fn one_snapshot_per_idle_wave_and_no_extra_wait_at_low_load() {
+        for active in [None, Some(0), Some(1), Some(2), Some(4), Some(7)] {
+            let mut b = Burst::default();
+            b.admit(1024);
+            let t = Instant::now();
+            assert_eq!(b.opening_decision(t, &wave(1, 0, 0, 0), || active), None);
+            assert_eq!(b.decide(t, &wave(1, 0, 0, 0)), Decision::Admit);
+            assert_eq!(b.opening_decision(t, &wave(2, 0, 0, 0), || panic!()), None);
+            assert_eq!(b.decide(t, &wave(2, 0, 0, 0)), Decision::Wait);
+            assert_eq!(
+                b.decide(t + Duration::from_millis(12), &wave(2, 0, 0, 0)),
+                Decision::Admit
+            );
+        }
+    }
+
+    #[test]
+    fn opening_stops_at_eight_or_one_deadline_across_arrivals() {
+        for (active, ms) in [(8, 36), (15, 36), (16, 72), (32, 72)] {
+            let mut b = Burst::default();
+            b.admit(1024);
+            let t = Instant::now();
+            assert_eq!(b.opening_decision(t, &wave(0, 1, 0, 0), || panic!()), None);
+            assert_eq!(
+                b.opening_decision(t, &wave(1, 0, 0, 0), || Some(active)),
+                Some(Decision::Wait)
+            );
+            assert_eq!(
+                b.decide(t + Duration::from_millis(ms - 1), &wave(7, 2, 0, 0)),
+                Decision::Wait
+            );
+            assert_eq!(
+                b.decide(t + Duration::from_millis(ms), &wave(6, 1, 0, 0)),
+                Decision::Admit
+            );
+            b.forwarded();
+            b.decide(t, &wave(0, 0, 0, 6));
+            b.admit(1024);
+            assert_eq!(b.opening_decision(t, &wave(1, 0, 0, 0), || panic!()), None);
+            b.decide(t, &wave(0, 0, 0, 0));
+            b.admit(1024);
+            assert_eq!(
+                b.opening_decision(t, &wave(1, 0, 0, 0), || Some(active)),
+                Some(Decision::Wait)
+            );
+            assert_eq!(
+                b.decide(t + Duration::from_millis(4), &wave(8, 4, 0, 0)),
+                Decision::Admit
+            );
+        }
+    }
+
+    #[test]
+    fn opening_yields_to_mixed_prompts_cancellation_and_handoff() {
+        for (size, decision) in [
+            (wave(0, 0, 0, 0), Decision::Admit),
+            (wave(5, 0, 8, 0), Decision::Handoff),
+        ] {
+            let mut b = Burst::default();
+            b.admit(1024);
+            let t = Instant::now();
+            b.opening_decision(t, &wave(1, 0, 0, 0), || Some(32));
+            assert_eq!(b.decide(t, &size), decision);
+            b.admit(513);
+            assert_eq!(b.decide(t, &wave(2, 0, 0, 0)), Decision::Admit);
+        }
+    }
+
+    #[test]
+    fn snapshot_requires_a_fresh_complete_record() {
+        let path = std::env::temp_dir().join(format!("ts-prefill-{}.active", std::process::id()));
+        let mut data = Vec::from((MAX_HINT_AGE_NS + 1).to_le_bytes());
+        data.extend_from_slice(&32u64.to_le_bytes());
+        std::fs::write(&path, &data).unwrap();
+        assert_eq!(read_active(&path, MAX_HINT_AGE_NS + 2), Some(32));
+        assert_eq!(read_active(&path, MAX_HINT_AGE_NS), None);
+        assert_eq!(read_active(&path, 2 * MAX_HINT_AGE_NS + 2), None);
+        std::fs::write(&path, &data[..10]).unwrap();
+        assert_eq!(read_active(&path, MAX_HINT_AGE_NS + 2), None);
+        std::fs::remove_file(&path).unwrap();
+        assert_eq!(read_active(&path, MAX_HINT_AGE_NS + 2), None);
     }
 
     #[test]

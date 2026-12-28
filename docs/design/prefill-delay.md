@@ -197,6 +197,24 @@ allow up to 12 ms from the first eligible poll for the rest to arrive
 or finish bootstrapping. Release immediately at eight ready, on mixed
 lengths or on a singleton. Active chunks and retractions bypass deferral.
 
+For a single local Prefill sidecar, set `TS_DEEPSEEK_V41_INGRESS_DIR`
+on both processes to a private per-instance tmpfs directory. With short
+batching enabled, the owner samples `prefill.active` once when the first
+1–7 requests are ready after idle. The sidecar publishes two little-endian
+u64 values in one write, CLOCK_MONOTONIC nanoseconds and the active
+generation count including requests still in preprocessing. Use this only
+when all of that traffic goes to this replica. Missing, malformed or older
+than 100 ms snapshots leave the ordinary policy in place.
+
+With eight free slots and 8–15 active requests, the first batch can
+wait up to 36 ms. With at least 16 active requests the limit is 72 ms.
+This replaces the ordinary 12 ms window for that decision. Eight ready
+requests end the wait immediately. New arrivals cannot extend it.
+An isolated request and groups below eight keep the ordinary policy.
+Inputs of mixed lengths, active forwards and outgoing KV handoffs cannot
+start an extended window. The hint conveys no allocation or completion
+authority. Only scheduler state selects requests for the actual forward.
+
 A short burst can also straddle a KV handoff. With eight resident slots,
 a completed seven-row batch leaves room for one more prompt. Scheduling
 that row immediately can keep the next rounds alternating between one
