@@ -36,11 +36,17 @@
 use std::{
     collections::HashMap,
     io::{BufRead, BufReader, Read, Write},
-    net::{SocketAddr, TcpListener, TcpStream},
-    sync::{Arc, Mutex},
+    net::{Shutdown, SocketAddr, TcpListener, TcpStream},
+    sync::{
+        atomic::{AtomicBool, AtomicU64, Ordering},
+        Arc, Mutex,
+    },
     thread,
     time::Duration,
 };
+
+#[cfg(unix)]
+use std::{os::fd::AsRawFd, time::Instant};
 
 use serde_json::{json, Value};
 
@@ -52,8 +58,103 @@ const MAX_REQUEST_BYTES: usize = 4 << 20;
 /// How long one connection may take to send its request.
 const READ_TIMEOUT: Duration = Duration::from_secs(10);
 
-/// Avoid spinning on repeated accept failures (e.g. file descriptor exhaustion).
-const ACCEPT_BACKOFF: Duration = Duration::from_millis(50);
+/// How long an idle HTTP/1.1 keep-alive connection stays open between requests.
+const KEEPALIVE_IDLE_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// Maximum sequential requests served on a single keep-alive TCP connection.
+const MAX_KEEPALIVE_REQUESTS: usize = 1024;
+
+/// How often the accept loop and idle keep-alive connections check for shutdown.
+const ACCEPT_POLL: Duration = Duration::from_millis(50);
+
+#[cfg(unix)]
+#[allow(unsafe_code)]
+fn wait_for_connection(listener: &TcpListener) -> std::io::Result<()> {
+    let mut pollfd = libc::pollfd {
+        fd: listener.as_raw_fd(),
+        events: libc::POLLIN,
+        revents: 0,
+    };
+    let deadline = Instant::now() + ACCEPT_POLL;
+    loop {
+        let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
+            return Ok(());
+        };
+        let timeout = i32::try_from(remaining.as_millis()).unwrap_or(i32::MAX);
+        pollfd.revents = 0;
+        // SAFETY: `pollfd` points to one initialized descriptor owned by the
+        // listener, and the call does not outlive either local value.
+        let result = unsafe { libc::poll(&mut pollfd, 1, timeout) };
+        if result == 0 {
+            return Ok(());
+        }
+        if result > 0 {
+            if (pollfd.revents & libc::POLLNVAL) != 0 {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    "bootstrap listener descriptor is invalid",
+                ));
+            }
+            if (pollfd.revents & (libc::POLLERR | libc::POLLHUP)) != 0 {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::Other,
+                    format!("bootstrap listener poll error (revents={:#x})", pollfd.revents),
+                ));
+            }
+            return Ok(());
+        }
+        let error = std::io::Error::last_os_error();
+        if error.kind() != std::io::ErrorKind::Interrupted {
+            return Err(error);
+        }
+    }
+}
+
+#[cfg(not(unix))]
+fn wait_for_connection(_: &TcpListener) -> std::io::Result<()> {
+    thread::sleep(ACCEPT_POLL);
+    Ok(())
+}
+
+#[cfg(unix)]
+#[allow(unsafe_code)]
+fn wait_for_stream_readable(
+    stream: &TcpStream,
+    stop: &AtomicBool,
+    idle_timeout: Duration,
+) -> bool {
+    let deadline = Instant::now() + idle_timeout;
+    let mut pollfd = libc::pollfd {
+        fd: stream.as_raw_fd(),
+        events: libc::POLLIN,
+        revents: 0,
+    };
+    while !stop.load(Ordering::Relaxed) {
+        let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
+            return false;
+        };
+        let slice = remaining.min(ACCEPT_POLL);
+        let timeout = i32::try_from(slice.as_millis()).unwrap_or(i32::MAX);
+        pollfd.revents = 0;
+        // SAFETY: `pollfd` points to one initialized descriptor owned by `stream`.
+        let result = unsafe { libc::poll(&mut pollfd, 1, timeout) };
+        if result > 0 {
+            return (pollfd.revents & libc::POLLNVAL) == 0;
+        }
+        if result < 0 {
+            let error = std::io::Error::last_os_error();
+            if error.kind() != std::io::ErrorKind::Interrupted {
+                return false;
+            }
+        }
+    }
+    false
+}
+
+#[cfg(not(unix))]
+fn wait_for_stream_readable(_: &TcpStream, stop: &AtomicBool, _: Duration) -> bool {
+    !stop.load(Ordering::Relaxed)
+}
 
 /// What a source node registers besides its ranks' addresses.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -231,6 +332,10 @@ impl Table {
         Ok(())
     }
 
+    fn route_version(&self) -> String {
+        format!("{}:{}", self.instance_id, self.revision)
+    }
+
     fn epd_route(&self) -> Result<Value, Refusal> {
         let Some(size) = self.tp_size_per_dp_rank else {
             return Err(Refusal(503, "starting".into()));
@@ -323,6 +428,7 @@ pub(crate) struct Request {
     pub(crate) method: String,
     pub(crate) path: String,
     pub(crate) query: HashMap<String, String>,
+    pub(crate) if_none_match: Option<String>,
     body: Vec<u8>,
 }
 
@@ -351,34 +457,76 @@ fn percent_decode(text: &str) -> String {
     String::from_utf8_lossy(&out).into_owned()
 }
 
-pub(crate) fn read_request(stream: &TcpStream) -> Option<Request> {
+enum ReadOutcome {
+    Request(Request, bool),
+    Eof,
+    BadRequest,
+}
+
+fn read_http_request(stream: &TcpStream) -> ReadOutcome {
     let mut reader = BufReader::new(stream.take(MAX_REQUEST_BYTES as u64));
     let mut line = String::new();
-    reader.read_line(&mut line).ok()?;
+    match reader.read_line(&mut line) {
+        Ok(0) => return ReadOutcome::Eof,
+        Ok(_) => {}
+        Err(_) => return ReadOutcome::BadRequest,
+    }
     let mut parts = line.split_whitespace();
-    let method = parts.next()?.to_owned();
-    let target = parts.next()?.to_owned();
+    let Some(method) = parts.next().map(str::to_owned) else {
+        return ReadOutcome::BadRequest;
+    };
+    let Some(target) = parts.next().map(str::to_owned) else {
+        return ReadOutcome::BadRequest;
+    };
+    let version = parts.next().unwrap_or("HTTP/1.1");
+    let mut keep_alive = !version.eq_ignore_ascii_case("HTTP/1.0");
+    let mut if_none_match: Option<String> = None;
     let mut length = 0usize;
     loop {
         let mut header = String::new();
-        if reader.read_line(&mut header).ok()? == 0 {
-            break;
+        match reader.read_line(&mut header) {
+            Ok(0) => break,
+            Ok(_) => {}
+            Err(_) => return ReadOutcome::BadRequest,
         }
         let header = header.trim_end();
         if header.is_empty() {
             break;
         }
         if let Some((name, value)) = header.split_once(':') {
-            if name.trim().eq_ignore_ascii_case("content-length") {
-                length = value.trim().parse().ok()?;
+            let name = name.trim();
+            let value = value.trim();
+            if name.eq_ignore_ascii_case("content-length") {
+                let Ok(parsed) = value.parse() else {
+                    return ReadOutcome::BadRequest;
+                };
+                length = parsed;
+            } else if name.eq_ignore_ascii_case("if-none-match") {
+                if !value.is_empty() {
+                    if_none_match = Some(value.to_owned());
+                }
+            } else if name.eq_ignore_ascii_case("connection") {
+                if value
+                    .split(',')
+                    .any(|token| token.trim().eq_ignore_ascii_case("close"))
+                {
+                    keep_alive = false;
+                } else if value
+                    .split(',')
+                    .any(|token| token.trim().eq_ignore_ascii_case("keep-alive"))
+                {
+                    keep_alive = true;
+                }
             }
         }
     }
     if length > MAX_REQUEST_BYTES {
-        return None;
+        return ReadOutcome::BadRequest;
     }
     let mut body = vec![0; length];
-    reader.read_exact(&mut body).ok()?;
+    if reader.read_exact(&mut body).is_err() {
+        return ReadOutcome::BadRequest;
+    }
     let (path, query) = target.split_once('?').unwrap_or((target.as_str(), ""));
     let query = query
         .split('&')
@@ -388,69 +536,208 @@ pub(crate) fn read_request(stream: &TcpStream) -> Option<Request> {
             (percent_decode(key), percent_decode(value))
         })
         .collect();
-    Some(Request {
-        method,
-        path: path.to_owned(),
-        query,
-        body,
-    })
+    ReadOutcome::Request(
+        Request {
+            method,
+            path: path.to_owned(),
+            query,
+            if_none_match,
+            body,
+        },
+        keep_alive,
+    )
 }
 
-pub(crate) fn reply(mut stream: &TcpStream, status: u16, content_type: &str, body: &str) {
+pub(crate) fn read_request(stream: &TcpStream) -> Option<Request> {
+    match read_http_request(stream) {
+        ReadOutcome::Request(request, _) => Some(request),
+        ReadOutcome::Eof | ReadOutcome::BadRequest => None,
+    }
+}
+
+fn write_reply(
+    mut stream: &TcpStream,
+    status: u16,
+    content_type: &str,
+    body: &str,
+    keep_alive: bool,
+    route_version: Option<&str>,
+) -> bool {
     let reason = match status {
         200 => "OK",
+        304 => "Not Modified",
         400 => "Bad Request",
         404 => "Not Found",
         405 => "Method Not Allowed",
+        409 => "Conflict",
+        503 => "Service Unavailable",
         _ => "Internal Server Error",
     };
-    let _ = write!(
+    let connection = if keep_alive {
+        "keep-alive\r\nKeep-Alive: timeout=30"
+    } else {
+        "close"
+    };
+    let version_header = route_version
+        .map(|version| format!("X-Route-Version: {version}\r\n"))
+        .unwrap_or_default();
+    let ok = write!(
         stream,
         "HTTP/1.1 {status} {reason}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\n\
-         Connection: close\r\n\r\n{body}",
+         {version_header}Connection: {connection}\r\n\r\n{body}",
         body.len()
-    );
-    let _ = stream.flush();
+    )
+    .and_then(|()| stream.flush())
+    .is_ok();
+    ok && keep_alive
 }
 
-fn serve(stream: TcpStream, registry: Registry, table: &Mutex<Table>) {
+pub(crate) fn reply(stream: &TcpStream, status: u16, content_type: &str, body: &str) {
+    let _ = write_reply(stream, status, content_type, body, false, None);
+}
+
+fn serve(
+    stream: TcpStream,
+    registry: Registry,
+    table: &Mutex<Table>,
+    stop: &AtomicBool,
+    conn_id: u64,
+    active_streams: &Mutex<HashMap<u64, TcpStream>>,
+) {
+    struct ActiveGuard<'a> {
+        id: u64,
+        map: &'a Mutex<HashMap<u64, TcpStream>>,
+    }
+    impl Drop for ActiveGuard<'_> {
+        fn drop(&mut self) {
+            self.map
+                .lock()
+                .unwrap_or_else(|error| error.into_inner())
+                .remove(&self.id);
+        }
+    }
+    let _guard = ActiveGuard {
+        id: conn_id,
+        map: active_streams,
+    };
+    let _ = stream.set_nodelay(true);
     let _ = stream.set_read_timeout(Some(READ_TIMEOUT));
-    let Some(request) = read_request(&stream) else {
-        reply(&stream, 400, "text/plain", "Bad Request");
-        return;
-    };
-    let answer = match (request.path.as_str(), request.method.as_str()) {
-        ("/epd-route", "GET") if registry == Registry::CacheLayouts => table
-            .lock()
-            .expect("the bootstrap table lock is poisoned")
-            .epd_route()
-            .map(Some),
-        ("/health", "GET") => Ok(None),
-        ("/route", "PUT") => table
-            .lock()
-            .expect("the bootstrap table lock is poisoned")
-            .register(registry, &request.body)
-            .map(|()| None),
-        ("/route", "GET") => table
-            .lock()
-            .expect("the bootstrap table lock is poisoned")
-            .route(registry, &request.query)
-            .map(Some),
-        ("/route" | "/health", _) => Err(Refusal(405, "Method not allowed".to_owned())),
-        _ => Err(Refusal(404, "Not Found".to_owned())),
-    };
-    match answer {
-        Ok(None) => reply(&stream, 200, "text/plain", "OK"),
-        Ok(Some(body)) => reply(&stream, 200, "application/json", &body.to_string()),
-        Err(Refusal(status, message)) => {
-            if status == 500 {
-                tracing::error!(
-                    path = request.path,
-                    message,
-                    "the bootstrap server refused a request"
-                );
+    for served in 0..MAX_KEEPALIVE_REQUESTS {
+        if stop.load(Ordering::Relaxed) {
+            return;
+        }
+        if served > 0 && !wait_for_stream_readable(&stream, stop, KEEPALIVE_IDLE_TIMEOUT) {
+            return;
+        }
+        if stop.load(Ordering::Relaxed) {
+            return;
+        }
+        let (request, keep_alive) = match read_http_request(&stream) {
+            ReadOutcome::Request(request, keep_alive) => (request, keep_alive),
+            ReadOutcome::Eof => return,
+            ReadOutcome::BadRequest => {
+                let _ = write_reply(&stream, 400, "text/plain", "Bad Request", false, None);
+                return;
             }
-            reply(&stream, status, "text/plain", &message);
+        };
+        if stop.load(Ordering::Relaxed) {
+            return;
+        }
+        let keep_alive = keep_alive
+            && served + 1 < MAX_KEEPALIVE_REQUESTS
+            && !stop.load(Ordering::Relaxed);
+        let (answer, route_version) = match (request.path.as_str(), request.method.as_str()) {
+            ("/epd-route", "GET") if registry == Registry::CacheLayouts => {
+                let guard = table
+                    .lock()
+                    .expect("the bootstrap table lock is poisoned");
+                (guard.epd_route().map(Some), Some(guard.route_version()))
+            }
+            ("/health", "GET") => {
+                let guard = table
+                    .lock()
+                    .expect("the bootstrap table lock is poisoned");
+                (Ok(None), Some(guard.route_version()))
+            }
+            ("/route", "PUT") => {
+                let mut guard = table
+                    .lock()
+                    .expect("the bootstrap table lock is poisoned");
+                let res = guard.register(registry, &request.body).map(|()| None);
+                (res, Some(guard.route_version()))
+            }
+            ("/route", "GET") => {
+                let guard = table
+                    .lock()
+                    .expect("the bootstrap table lock is poisoned");
+                let ver = guard.route_version();
+                let is_parallel_info = request.query.get("engine_rank").map(String::as_str)
+                    == Some("-1")
+                    && request.query.get("target_dp_group").map(String::as_str) == Some("-1");
+                if is_parallel_info
+                    && request.if_none_match.as_deref() == Some(ver.as_str())
+                    && request
+                        .query
+                        .get("route_version")
+                        .is_none_or(|expected| expected == &ver)
+                {
+                    let cont = write_reply(
+                        &stream,
+                        304,
+                        "text/plain",
+                        "",
+                        keep_alive,
+                        Some(&ver),
+                    );
+                    if !cont {
+                        return;
+                    }
+                    continue;
+                }
+                (guard.route(registry, &request.query).map(Some), Some(ver))
+            }
+            ("/route" | "/health", _) => {
+                (Err(Refusal(405, "Method not allowed".to_owned())), None)
+            }
+            _ => (Err(Refusal(404, "Not Found".to_owned())), None),
+        };
+        let cont = match answer {
+            Ok(None) => write_reply(
+                &stream,
+                200,
+                "text/plain",
+                "OK",
+                keep_alive,
+                route_version.as_deref(),
+            ),
+            Ok(Some(body)) => write_reply(
+                &stream,
+                200,
+                "application/json",
+                &body.to_string(),
+                keep_alive,
+                route_version.as_deref(),
+            ),
+            Err(Refusal(status, message)) => {
+                if status == 500 {
+                    tracing::error!(
+                        path = request.path,
+                        message,
+                        "the bootstrap server refused a request"
+                    );
+                }
+                write_reply(
+                    &stream,
+                    status,
+                    "text/plain",
+                    &message,
+                    keep_alive,
+                    route_version.as_deref(),
+                )
+            }
+        };
+        if !cont {
+            return;
         }
     }
 }
@@ -465,7 +752,8 @@ pub(crate) fn bind(port: u16) -> std::io::Result<TcpListener> {
 /// A running bootstrap server.
 pub struct BootstrapServer {
     port: u16,
-    stop: Option<tokio::sync::oneshot::Sender<()>>,
+    stop: Arc<AtomicBool>,
+    active_streams: Arc<Mutex<HashMap<u64, TcpStream>>>,
     thread: Option<thread::JoinHandle<()>>,
 }
 
@@ -475,59 +763,66 @@ impl BootstrapServer {
         let listener = bind(port)?;
         let port = listener.local_addr()?.port();
         listener.set_nonblocking(true)?;
-        let runtime = tokio::runtime::Builder::new_current_thread()
-            .enable_io()
-            .enable_time()
-            .build()?;
-        let listener = {
-            let _guard = runtime.enter();
-            tokio::net::TcpListener::from_std(listener)?
-        };
-        let (stop, mut shutdown) = tokio::sync::oneshot::channel();
+        let stop = Arc::new(AtomicBool::new(false));
+        let active_streams: Arc<Mutex<HashMap<u64, TcpStream>>> =
+            Arc::new(Mutex::new(HashMap::new()));
+        let next_conn_id = Arc::new(AtomicU64::new(1));
         let table = Arc::new(Mutex::new(Table {
             instance_id: crate::new_instance_id()?,
             ..Table::default()
         }));
-        let thread = thread::Builder::new()
-            .name("ts-bootstrap".to_owned())
-            .spawn(move || {
-                runtime.block_on(async move {
-                    loop {
-                        // Each Decode lookup checks the route version. Wake on arrival
-                        // even after an idle period, and let close interrupt the wait.
-                        let incoming = tokio::select! {
-                            biased;
-                            _ = &mut shutdown => break,
-                            accepted = listener.accept() => accepted,
-                        };
-                        let stream = match incoming.and_then(|(stream, _)| stream.into_std()) {
-                            Ok(stream) => stream,
-                            Err(error) => {
-                                tracing::warn!(%error, "the bootstrap server failed to accept");
-                                tokio::select! {
-                                    _ = &mut shutdown => break,
-                                    _ = tokio::time::sleep(ACCEPT_BACKOFF) => continue,
+        let thread = {
+            let stop = stop.clone();
+            let active_streams = active_streams.clone();
+            thread::Builder::new()
+                .name("ts-bootstrap".to_owned())
+                .spawn(move || {
+                    while !stop.load(Ordering::Relaxed) {
+                        match listener.accept() {
+                            Ok((stream, _)) => {
+                                let table = table.clone();
+                                let conn_stop = stop.clone();
+                                let streams = active_streams.clone();
+                                let conn_id = next_conn_id.fetch_add(1, Ordering::Relaxed);
+                                let _ = stream.set_nonblocking(false);
+                                if let Ok(cloned) = stream.try_clone() {
+                                    streams
+                                        .lock()
+                                        .unwrap_or_else(|error| error.into_inner())
+                                        .insert(conn_id, cloned);
+                                }
+                                let spawned = thread::Builder::new()
+                                    .name("ts-bootstrap-conn".to_owned())
+                                    .spawn(move || {
+                                        serve(stream, registry, &table, &conn_stop, conn_id, &streams)
+                                    });
+                                if let Err(error) = spawned {
+                                    active_streams
+                                        .lock()
+                                        .unwrap_or_else(|error| error.into_inner())
+                                        .remove(&conn_id);
+                                    tracing::error!(%error, "cannot serve a bootstrap connection");
                                 }
                             }
-                        };
-                        if let Err(error) = stream.set_nonblocking(false) {
-                            tracing::warn!(%error, "cannot set blocking mode on bootstrap socket");
-                            continue;
-                        }
-                        let table = table.clone();
-                        let spawned = thread::Builder::new()
-                            .name("ts-bootstrap-conn".to_owned())
-                            .spawn(move || serve(stream, registry, &table));
-                        if let Err(error) = spawned {
-                            tracing::error!(%error, "cannot serve a bootstrap connection");
+                            Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                                if let Err(error) = wait_for_connection(&listener) {
+                                    tracing::warn!(%error, "the bootstrap server failed to wait for accept readiness");
+                                    thread::sleep(ACCEPT_POLL);
+                                }
+                            }
+                            Err(error) => {
+                                tracing::warn!(%error, "the bootstrap server failed to accept");
+                                thread::sleep(ACCEPT_POLL);
+                            }
                         }
                     }
-                });
-            })?;
+                })?
+        };
         tracing::info!(port, ?registry, "bootstrap server up");
         Ok(Self {
             port,
-            stop: Some(stop),
+            stop,
+            active_streams,
             thread: Some(thread),
         })
     }
@@ -539,11 +834,19 @@ impl BootstrapServer {
 
     /// Stop serving and release the port; idempotent.
     pub fn close(&mut self) {
-        if let Some(stop) = self.stop.take() {
-            let _ = stop.send(());
-        }
+        self.stop.store(true, Ordering::Relaxed);
         if let Some(thread) = self.thread.take() {
             let _ = thread.join();
+        }
+        let streams: Vec<TcpStream> = self
+            .active_streams
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .drain()
+            .map(|(_, stream)| stream)
+            .collect();
+        for stream in streams {
+            let _ = stream.shutdown(Shutdown::Both);
         }
     }
 }
@@ -558,7 +861,6 @@ impl Drop for BootstrapServer {
 mod tests {
     use super::*;
     use crate::http;
-    use std::sync::atomic::{AtomicBool, Ordering};
 
     const TIMEOUT: Duration = Duration::from_secs(5);
 
@@ -660,6 +962,33 @@ mod tests {
         .unwrap();
         assert_ne!(first, version(&replacement));
         assert_ne!(second, version(&replacement));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn accepts_after_idle_without_waiting_for_the_poll_interval() {
+        let mut server = BootstrapServer::start(0, Registry::Addresses).unwrap();
+        // Enter the WouldBlock wait path once, then issue 4 sequential health
+        // requests; sleeping ACCEPT_POLL (50 ms) per idle cycle would exceed
+        // 3 * ACCEPT_POLL even under CI jitter, while poll(POLLIN) wakes
+        // immediately on each incoming connection.
+        thread::sleep(ACCEPT_POLL);
+        let started = Instant::now();
+        for _ in 0..4 {
+            let mut stream = TcpStream::connect(("127.0.0.1", server.port())).unwrap();
+            stream
+                .set_read_timeout(Some(Duration::from_secs(1)))
+                .unwrap();
+            stream
+                .write_all(b"GET /health HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
+                .unwrap();
+            let mut response = String::new();
+            stream.read_to_string(&mut response).unwrap();
+            assert!(response.starts_with("HTTP/1.1 200"));
+        }
+        assert!(started.elapsed() < ACCEPT_POLL * 3);
+        server.close();
+        assert!(!http::healthy(&url(&server, "/health"), TIMEOUT, TIMEOUT));
     }
 
     fn layout(page_count: i64) -> String {
@@ -822,5 +1151,59 @@ mod tests {
     fn a_taken_port_is_refused() {
         let server = BootstrapServer::start(0, Registry::Addresses).unwrap();
         assert!(BootstrapServer::start(server.port(), Registry::Addresses).is_err());
+    }
+
+    #[test]
+    fn bootstrap_supports_http11_keep_alive_and_health_route_version() {
+        let server = BootstrapServer::start(0, Registry::Addresses).unwrap();
+        let addr = format!("127.0.0.1:{}", server.port());
+        let mut stream = TcpStream::connect(&addr).unwrap();
+        stream
+            .set_read_timeout(Some(Duration::from_secs(2)))
+            .unwrap();
+        // Send two sequential HTTP/1.1 requests over the same TCP connection.
+        for _ in 0..2 {
+            stream
+                .write_all(b"GET /health HTTP/1.1\r\nHost: localhost\r\n\r\n")
+                .unwrap();
+            stream.flush().unwrap();
+            let mut reader = BufReader::new(&stream);
+            let mut status = String::new();
+            reader.read_line(&mut status).unwrap();
+            assert!(status.starts_with("HTTP/1.1 200 OK"), "{status}");
+            let mut has_keep_alive = false;
+            let mut has_route_version = false;
+            let mut content_len = 0usize;
+            loop {
+                let mut line = String::new();
+                reader.read_line(&mut line).unwrap();
+                let trimmed = line.trim_end();
+                if trimmed.is_empty() {
+                    break;
+                }
+                if trimmed.eq_ignore_ascii_case("Connection: keep-alive") {
+                    has_keep_alive = true;
+                } else if let Some(val) = trimmed.strip_prefix("X-Route-Version: ") {
+                    assert!(!val.is_empty());
+                    has_route_version = true;
+                } else if let Some(val) = trimmed.strip_prefix("Content-Length: ") {
+                    content_len = val.parse().unwrap();
+                }
+            }
+            let mut body = vec![0u8; content_len];
+            reader.read_exact(&mut body).unwrap();
+            assert_eq!(body, b"OK");
+            assert!(has_keep_alive);
+            assert!(has_route_version);
+        }
+        // Pooled client helper also receives the live route version and detects revision bumps.
+        let v1 = http::health_route_version(&url(&server, "/health"), TIMEOUT, TIMEOUT)
+            .expect("healthy")
+            .expect("route version header");
+        http::put_json(&url(&server, "/route"), &registration(0, 7000), TIMEOUT).unwrap();
+        let v2 = http::health_route_version(&url(&server, "/health"), TIMEOUT, TIMEOUT)
+            .expect("healthy")
+            .expect("route version header");
+        assert_ne!(v1, v2);
     }
 }

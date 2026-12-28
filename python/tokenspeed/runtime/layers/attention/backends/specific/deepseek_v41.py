@@ -115,8 +115,10 @@ from tokenspeed.runtime.layers.attention.deepseek_v41_geometry import (
     v41_table_widths,
 )
 from tokenspeed.runtime.layers.attention.deepseek_v41_kvp import (
+    PrefillIndexHistoryCache,
     gather_decode_history,
     gather_paged_history,
+    index_history_reuse_bytes,
 )
 from tokenspeed.runtime.layers.attention.kv_cache.base import CachePool
 from tokenspeed.runtime.layers.attention.kv_cache.deepseek_v41 import (
@@ -550,6 +552,10 @@ class DeepseekV41AttentionBackend(AttentionBackend):
         self._decode_buffers: V41Metadata | None = None
         self._max_decode_bs = 0
         self._swa_plans: dict[tuple[ForwardMode, int], V41SWAQueryPlan] = {}
+        self._sharded_swa_plans: dict[tuple[int, int], tuple] = {}
+        self._index_history = PrefillIndexHistoryCache(
+            index_history_reuse_bytes(config.context_len, rows.index_row_bytes)
+        )
         self._prefill_spans: tuple[V41PrefillSpan, ...] = ()
         self._decoder_view: V41DecoderView | None = None
         self._prefill_query_shard: V41PrefillQueryShard | None = None
@@ -646,6 +652,7 @@ class DeepseekV41AttentionBackend(AttentionBackend):
     def _publish_cache_pool(self, cache_pool: CachePool) -> None:
         self.prefill_stage = self._prefill_storage = None
         super()._publish_cache_pool(cache_pool)
+        self._index_history.clear()
         self._kvp_tables_cpu = {}
         # Allocated once with the pool (the recipe reserves it); every layer
         # and forward rewrites its rows instead of allocating workspaces.
@@ -661,6 +668,7 @@ class DeepseekV41AttentionBackend(AttentionBackend):
         self._decode_buffers = None
         self._max_decode_bs = 0
         self._swa_plans.clear()
+        self._sharded_swa_plans.clear()
         self._prefill_layouts.clear()
         self._prefill_kv_batch = None
         self._prefill_spans = ()
@@ -774,6 +782,7 @@ class DeepseekV41AttentionBackend(AttentionBackend):
         **kwargs,
     ) -> None:
         self.prefill_stage = None
+        self._index_history.clear()
         if self.kvp_size > 1 and kwargs.get("num_extends", 0):
             raise NotImplementedError("V4.1 KVP does not support mixed decode batches")
         # The target runner omits num_extends on pure decode; mixed/draft
@@ -809,6 +818,7 @@ class DeepseekV41AttentionBackend(AttentionBackend):
                 del self._swa_plans[key]
         else:
             self._swa_plans.clear()
+            self._sharded_swa_plans.clear()
             self._prefill_layouts.clear()
             self._prefill_kv_batch = None
         meta = self._decode_view(bs, num_tokens)
@@ -957,6 +967,7 @@ class DeepseekV41AttentionBackend(AttentionBackend):
         **kwargs,
     ) -> None:
         self.prefill_stage = None
+        self._index_history.clear()
         if query_shard is not None:
             if (
                 not forward_mode.is_extend()
@@ -990,6 +1001,7 @@ class DeepseekV41AttentionBackend(AttentionBackend):
             raise ValueError("V4.1 decode metadata must use refresh_decode_metadata")
         self._check_tables(block_tables, bs)
         self._swa_plans.clear()
+        self._sharded_swa_plans.clear()
         self._prefill_layouts.clear()
         self._prefill_kv_batch = None
         self._prepared_selections.clear()
@@ -1748,6 +1760,7 @@ class DeepseekV41AttentionBackend(AttentionBackend):
         key_types, _, _ = _deepseek_v41_input_types()
         gid = self._owner_group(owner)
         ratio = self.spec.compress_ratios[owner]
+        self._index_history.clear()
         # New global rows make any history held by the prefill workspace stale.
         self._prefill_kv_batch = None
         index_values = index_k.values if isinstance(index_k, key_types) else index_k
@@ -2215,7 +2228,7 @@ class DeepseekV41AttentionBackend(AttentionBackend):
                 )
             elif self.kvp_size > 1 and not local_index:
                 # All owners gather, including ranks with no queries in this request.
-                scoring_cache = self._gather_kvp_history(
+                scoring_cache = self._gather_prefill_index_history(
                     index_cache,
                     owner,
                     span.request,
@@ -2305,7 +2318,9 @@ class DeepseekV41AttentionBackend(AttentionBackend):
                     self.spec.index_topk,
                 )
                 packed = all_gather(packed, self.kvp_group, dim=1)
-                deepseek_v41.merge_index_candidates(packed, rows[start:stop], lens[start:stop])
+                deepseek_v41.merge_index_candidates(
+                    packed, rows[start:stop], lens[start:stop]
+                )
                 continue
             topk_args = (
                 index_q[start:stop],
@@ -2645,6 +2660,11 @@ class DeepseekV41AttentionBackend(AttentionBackend):
             source = self._swa_query_plan(
                 positions, requests, forward_mode, query_shard=None
             )
+            # Retain both identities: equal row counts do not imply equal ownership.
+            key = (id(source), id(query_shard))
+            cached = self._sharded_swa_plans.get(key)
+            if cached is not None and cached[0] is source and cached[1] is query_shard:
+                return cached[2]
             plans = []
             for request in source.requests:
                 rows = request.rows
@@ -2664,13 +2684,15 @@ class DeepseekV41AttentionBackend(AttentionBackend):
                         current_rows=rows,
                     )
                 )
-            return V41SWAQueryPlan(
+            result = V41SWAQueryPlan(
                 positions[query_shard.local_row_ids],
                 requests[query_shard.local_row_ids],
                 tuple(plans),
                 source.prefix_slots,
                 source.clamped_positions_i32[query_shard.local_row_ids],
             )
+            self._sharded_swa_plans[key] = (source, query_shard, result)
+            return result
         key = (forward_mode, id(positions))
         plan = self._swa_plans.get(key)
         if (
@@ -3865,6 +3887,18 @@ class DeepseekV41AttentionBackend(AttentionBackend):
         finally:
             self.end_indexer_forward()
 
+    def _gather_prefill_index_history(self, cache, owner, request, rows, forward_mode):
+        gid = self._owner_group(owner)
+        return self._index_history.gather(
+            cache,
+            self.query_metadata(forward_mode).block_tables[gid][request],
+            self._kvp_tables_cpu[gid][request],
+            owner=owner,
+            request=request,
+            rows=rows,
+            placement=self._kvp_placement(gid),
+        )
+
     def begin_indexer_forward(self) -> None:
         """Start fresh geometry shared across this forward's stages.
 
@@ -3872,6 +3906,8 @@ class DeepseekV41AttentionBackend(AttentionBackend):
         """
         self._index_geometry.clear()
         self._prefill_indices.clear()
+        self._index_history.clear()
+        self._sharded_swa_plans.clear()
         self._in_model_forward = True
 
     def end_indexer_forward(self) -> None:
@@ -3879,12 +3915,16 @@ class DeepseekV41AttentionBackend(AttentionBackend):
         self._in_model_forward = False
         self._index_geometry.clear()
         self._prefill_indices.clear()
+        self._index_history.clear()
+        self._sharded_swa_plans.clear()
 
     def begin_indexer_stage(self) -> None:
         """Clear scratch only when the stage runs outside a full model forward."""
         if not self._in_model_forward:
             self._index_geometry.clear()
             self._prefill_indices.clear()
+            self._index_history.clear()
+            self._sharded_swa_plans.clear()
 
     @staticmethod
     def _index_columns(span, ratio):
@@ -4102,7 +4142,9 @@ class DeepseekV41AttentionBackend(AttentionBackend):
             return
         device = self.device
         invalid_slots = torch.full((1,), -1, dtype=torch.int64, device=device)
-        deepseek_v41.cache_gather(self.cache_pool.swa(0), invalid_slots, self.swa_format, None)
+        deepseek_v41.cache_gather(
+            self.cache_pool.swa(0), invalid_slots, self.swa_format, None
+        )
         owner = next((owner for owner in self.spec.kv_owners if owner >= 0), None)
         if owner is None:
             return
@@ -4152,7 +4194,9 @@ class DeepseekV41AttentionBackend(AttentionBackend):
             (
                 None,
                 self.spec.candidate_topk,
-                deepseek_v41.new_index_metadata(table, visible_lens, None, history_rows=(1,)),
+                deepseek_v41.new_index_metadata(
+                    table, visible_lens, None, history_rows=(1,)
+                ),
                 None,
             ),
             (None, self.spec.candidate_topk, None, slots),

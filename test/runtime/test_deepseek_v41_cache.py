@@ -30,7 +30,9 @@ import numpy as np
 import pytest
 import torch
 from tokenspeed_kernel.ops.attention import deepseek_v41
-from tokenspeed_kernel.ops.attention.deepseek_v41 import _metadata as deepseek_v41_metadata
+from tokenspeed_kernel.ops.attention.deepseek_v41 import (
+    _metadata as deepseek_v41_metadata,
+)
 from tokenspeed_kernel.platform import current_platform
 
 from tokenspeed.runtime.execution.forward_batch_info import ForwardMode
@@ -2150,8 +2152,12 @@ def _stage_host_global_page_and_tail(
 
     new_main = torch.randn(hit, 512, dtype=torch.bfloat16, device="cuda") + 2.0
     new_index = torch.randn(hit, 128, dtype=torch.bfloat16, device="cuda") - 2.0
-    deepseek_v41.cache_scatter(new_main, raw_global, src_slots[:hit], backend.global_format)
-    deepseek_v41.cache_scatter(new_index, raw_index, src_slots[:hit], backend.index_format)
+    deepseek_v41.cache_scatter(
+        new_main, raw_global, src_slots[:hit], backend.global_format
+    )
+    deepseek_v41.cache_scatter(
+        new_index, raw_index, src_slots[:hit], backend.index_format
+    )
     expected_tail_main = deepseek_v41.cache_gather(
         raw_global, src_slots[:hit], backend.global_format, None
     )
@@ -2161,8 +2167,12 @@ def _stage_host_global_page_and_tail(
 
     host_main_in = torch.randn(64, 512, dtype=torch.bfloat16, device="cuda")
     host_index_in = torch.randn(64, 128, dtype=torch.bfloat16, device="cuda")
-    deepseek_v41.cache_scatter(host_main_in, raw_global, src_slots, backend.global_format)
-    deepseek_v41.cache_scatter(host_index_in, raw_index, src_slots, backend.index_format)
+    deepseek_v41.cache_scatter(
+        host_main_in, raw_global, src_slots, backend.global_format
+    )
+    deepseek_v41.cache_scatter(
+        host_index_in, raw_index, src_slots, backend.index_format
+    )
     expected_hit_main = deepseek_v41.cache_gather(
         raw_global, src_slots[:hit], backend.global_format, None
     )
@@ -2199,19 +2209,27 @@ def _assert_global_page_contents(
         page * 64, page * 64 + hit, dtype=torch.int32, device="cuda"
     )
     assert torch.equal(
-        deepseek_v41.cache_gather(staged.raw_global, hit_slots, backend.global_format, None),
+        deepseek_v41.cache_gather(
+            staged.raw_global, hit_slots, backend.global_format, None
+        ),
         staged.expected_hit_main,
     )
     assert torch.equal(
-        deepseek_v41.cache_gather(staged.raw_global, tail_slots, backend.global_format, None),
+        deepseek_v41.cache_gather(
+            staged.raw_global, tail_slots, backend.global_format, None
+        ),
         staged.expected_tail_main,
     )
     assert torch.equal(
-        deepseek_v41.cache_gather(staged.raw_index, hit_slots, backend.index_format, None),
+        deepseek_v41.cache_gather(
+            staged.raw_index, hit_slots, backend.index_format, None
+        ),
         staged.expected_hit_index,
     )
     assert torch.equal(
-        deepseek_v41.cache_gather(staged.raw_index, tail_slots, backend.index_format, None),
+        deepseek_v41.cache_gather(
+            staged.raw_index, tail_slots, backend.index_format, None
+        ),
         staged.expected_tail_index,
     )
 
@@ -2656,7 +2674,9 @@ def test_gpu_quantized_joint_attention_and_reindex_reuse():
     )
     record = backend.sparse_topk.prefill
     swa_fmt, global_fmt = backend.swa_format, backend.global_format
-    dq_swa = deepseek_v41.cache_unpack(deepseek_v41.cache_pack(swa, swa_fmt, None), swa_fmt, None)
+    dq_swa = deepseek_v41.cache_unpack(
+        deepseek_v41.cache_pack(swa, swa_fmt, None), swa_fmt, None
+    )
     dq_main = deepseek_v41.cache_unpack(
         deepseek_v41.cache_pack(main, global_fmt, None), global_fmt, None
     )
@@ -3700,7 +3720,9 @@ def test_global_rope_write_preserves_replayed_shared_pages_and_null_page(
     rope_cache = _global_rope_table()
     norm_weight = torch.randn(128, device="cuda", dtype=torch.bfloat16)
     index_input = (
-        deepseek_v41.IndexKeyInput(index, norm_weight, rope_cache, 1e-6) if deferred else index
+        deepseek_v41.IndexKeyInput(index, norm_weight, rope_cache, 1e-6)
+        if deferred
+        else index
     )
     main_cache = backend.cache_pool.global_kv(owner)
     index_cache = backend.cache_pool.index_k(owner)
@@ -3752,7 +3774,9 @@ def test_global_rope_write_graph_refreshes_positions_slots_and_padding(
     index = torch.randn(2, 128, device="cuda", dtype=torch.bfloat16)
     norm_weight = torch.randn(128, device="cuda", dtype=torch.bfloat16)
     index_input = (
-        deepseek_v41.IndexKeyInput(index, norm_weight, rope_cache, 1e-6) if deferred else index
+        deepseek_v41.IndexKeyInput(index, norm_weight, rope_cache, 1e-6)
+        if deferred
+        else index
     )
 
     def refresh(lengths, live_tables):
@@ -3956,7 +3980,9 @@ def test_prefill_selection_skips_only_redundant_work(length):
 
 
 def test_canonical_prefill_batches_full_requests_into_one_index_topk(monkeypatch):
-    monkeypatch.setattr(deepseek_v41, "prefill_indexer_batching_supported", lambda _: True)
+    monkeypatch.setattr(
+        deepseek_v41, "prefill_indexer_batching_supported", lambda _: True
+    )
     backend = _backend("cpu", 4)
     meta = _extend(backend, _tables("cpu"), [8, 8], [16, 16], [0, 0], [24, 24])
     q = torch.zeros(16, 2, 128, dtype=torch.bfloat16)
@@ -4004,7 +4030,9 @@ def test_canonical_prefill_batches_full_requests_into_one_index_topk(monkeypatch
 
 
 def test_one_request_full_window_splits_when_logits_exceed_budget(monkeypatch):
-    monkeypatch.setattr(deepseek_v41, "prefill_indexer_batching_supported", lambda _: True)
+    monkeypatch.setattr(
+        deepseek_v41, "prefill_indexer_batching_supported", lambda _: True
+    )
     backend = _backend("cpu", 1)
     # 12000 rows over ~1M history columns is ~24GB of BF16 logits.
     span = V41PrefillSpan(0, 0, 2_000_000, 12_000, 0)
@@ -4043,7 +4071,9 @@ def _index_scratch_recipe(**changes):
 
 
 def test_index_scratch_charges_only_the_scorers_a_role_runs(monkeypatch):
-    monkeypatch.setattr(deepseek_v41, "prefill_indexer_batching_supported", lambda _: True)
+    monkeypatch.setattr(
+        deepseek_v41, "prefill_indexer_batching_supported", lambda _: True
+    )
     # 65,536 prefill rows over 512 columns: dense BF16 logits outgrow the
     # portable TopK scratch, and only a role that prefills charges them with
     # one packed history per request.
@@ -4068,10 +4098,14 @@ def test_cdna4_index_scratch_reserves_one_tiled_logits_tile(monkeypatch):
     recipe.server_args.disaggregation_mode = "prefill"
 
     def workspace(budget_mb):
-        monkeypatch.setattr(deepseek_v41_metadata, "TILED_INDEX_LOGIT_BYTES", budget_mb << 20)
+        monkeypatch.setattr(
+            deepseek_v41_metadata, "TILED_INDEX_LOGIT_BYTES", budget_mb << 20
+        )
         return recipe.workspace_bytes()
 
-    monkeypatch.setattr(deepseek_v41, "prefill_indexer_batching_supported", lambda _: False)
+    monkeypatch.setattr(
+        deepseek_v41, "prefill_indexer_batching_supported", lambda _: False
+    )
     monkeypatch.setattr(deepseek_v41, "tiled_index_logits_supported", lambda _: True)
     # A 64-MiB tile already outgrows every other scorer's scratch here; the
     # whole 128-MiB call fits the larger budget.
@@ -4969,7 +5003,9 @@ def test_projected_indexer_queries_are_not_sliced_twice(projected, deferred):
 
     with (
         patch.object(backend, "plan_indexer_queries", return_value=plan),
-        patch("tokenspeed_kernel.ops.attention.deepseek_v41.index_topk", side_effect=score),
+        patch(
+            "tokenspeed_kernel.ops.attention.deepseek_v41.index_topk", side_effect=score
+        ),
         patch.object(InterleavedQueryPlan, "gather_selection", new=gather),
     ):
         slots, lengths = backend.prepare_global_selection(
@@ -5138,10 +5174,10 @@ def test_prefill_query_shard_planning_does_not_sync_the_host():
     finally:
         torch.cuda.set_sync_debug_mode(previous)
     # Every rank retains 32 rows of the completed request's tail window.
-    # Rank 2 also keeps the open request's final row; rank 0 samples.
-    assert local.decoder_plan.row_counts == (32, 32, 33, 32)
+    # Request 1 rotates by 1, so rank 3 also keeps its final row; rank 0 samples.
+    assert local.decoder_plan.row_counts == (32, 32, 32, 33)
     assert local.decoder_plan.sampled_rows_per_rank == (1, 0, 0, 0)
-    assert local.keep_rows.tolist() == list(range(32, 64))
+    assert local.keep_rows.tolist() == list(range(32, 65))
     assert local.sampled_rows.tolist() == [127]
 
 
@@ -5559,10 +5595,11 @@ def test_model_qcp_workspace_shards_per_query_buffers():
     # Sharding per-local-query buffers over QCP8 reclaims > 5 GiB/rank.
     assert qcp1_bytes - qcp8_bytes > 5 << 30
 
-    # Multi-request zigzag remainder skew: 127 x 257 = 32,639 <= 32,768 gives
-    # rank 0 4,191 rows (> ceil(32768 / 8) = 4,096). Both 64- and 128-head
-    # configs are unpadded, so only real_output + native_attention scale with
-    # num_attention_heads; dividing the delta recovers recipe's local_queries.
+    # Rotated multi-request zigzag spreads the 127 +1 remainders across all 8
+    # ranks (127 = 15 * 8 + 7), giving max 4,080 rows/rank. Both 64- and
+    # 128-head configs are unpadded, so only real_output + native_attention
+    # scale with num_attention_heads; dividing the delta recovers recipe's
+    # local_queries.
     lengths = [257] * 127
     plan = QueryShardPlan.from_forward(
         total_tokens=sum(lengths),
@@ -5572,7 +5609,7 @@ def test_model_qcp_workspace_shards_per_query_buffers():
         device="cpu",
     )
     max_local_rows = max(plan.row_counts)
-    assert max_local_rows == 4191
+    assert max_local_rows == 4080
     recipe.attn_config = replace(
         base_config,
         qcp_size=8,
@@ -5717,7 +5754,9 @@ def test_pd_kvp_decode_config(size):
 
 @pytest.mark.parametrize("reindex", [False, True])
 def test_unbatched_indexer_preserves_request_windows(monkeypatch, reindex):
-    monkeypatch.setattr(deepseek_v41, "prefill_indexer_batching_supported", lambda _: False)
+    monkeypatch.setattr(
+        deepseek_v41, "prefill_indexer_batching_supported", lambda _: False
+    )
     backend = _backend("cpu", 1)
     first = V41PrefillSpan(0, 0, 200_000, 8_000, 0)
     second = V41PrefillSpan(1, 8_000, 200_000, 8_000, 0)
@@ -5734,9 +5773,13 @@ def test_unbatched_indexer_reserves_one_history(monkeypatch):
         context_len=1 << 20,
     )
     recipe.server_args.disaggregation_mode = "prefill"
-    monkeypatch.setattr(deepseek_v41, "prefill_indexer_batching_supported", lambda _: False)
+    monkeypatch.setattr(
+        deepseek_v41, "prefill_indexer_batching_supported", lambda _: False
+    )
     single = recipe.workspace_bytes()
-    monkeypatch.setattr(deepseek_v41, "prefill_indexer_batching_supported", lambda _: True)
+    monkeypatch.setattr(
+        deepseek_v41, "prefill_indexer_batching_supported", lambda _: True
+    )
     batched = recipe.workspace_bytes()
     # Paged logits dominate for this shape; only the history packing changes.
     assert batched - single == 255 * (1 << 20) * 68
@@ -6496,7 +6539,9 @@ def test_select_global_and_prepare_decode_cap_indexer_query_chunk_at_8192(
     monkeypatch,
 ):
     """Caps indexer query chunks at 8192 in extend and decode."""
-    monkeypatch.setattr(deepseek_v41, "prefill_indexer_batching_supported", lambda _: True)
+    monkeypatch.setattr(
+        deepseek_v41, "prefill_indexer_batching_supported", lambda _: True
+    )
     seen_chunks = []
 
     def spy_topk(
@@ -6702,7 +6747,9 @@ def test_prefill_direct_prefix_and_current_match_indirect_gathering():
 
     def stored(rows):
         # Keys as the cache stores and attention reads them.
-        return deepseek_v41.cache_unpack(deepseek_v41.cache_pack(rows, fmt, None), fmt, None)
+        return deepseek_v41.cache_unpack(
+            deepseek_v41.cache_pack(rows, fmt, None), fmt, None
+        )
 
     # First populate caches with initial chunk [9, 5] (no prefixes).
     init_meta = _extend(backend, tables, [9, 5], [0, 0], [0, 0], [17, 11])
@@ -6821,3 +6868,55 @@ def test_prefill_direct_prefix_and_current_match_indirect_gathering():
     )
     torch.testing.assert_close(direct_rope_swa[:1], saved_swa[:1], rtol=0, atol=0)
     torch.testing.assert_close(direct_rope_swa[5:], saved_swa[5:], rtol=0, atol=0)
+
+
+@pytest.mark.parametrize("rank", [0, 1, 7])
+def test_sharded_prefill_plan_retains_identity_and_refreshes_addresses(rank):
+    from tokenspeed.runtime.execution.query_shard import QueryShardPlan
+
+    backend = _backend("cpu", 2)
+    tables = _tables("cpu")
+    shard = QueryShardPlan.from_forward(
+        total_tokens=4, input_lengths=[4], size=8, rank=rank, device="cpu"
+    )
+    meta = _extend(backend, tables, [4], [128], [0], [132])
+    first = backend._swa_query_plan(
+        meta.positions, meta.request_indices, ForwardMode.EXTEND, query_shard=shard
+    )
+    assert (
+        backend._swa_query_plan(
+            meta.positions, meta.request_indices, ForwardMode.EXTEND, query_shard=shard
+        )
+        is first
+    )
+    torch.testing.assert_close(first.positions, meta.positions[shard.local_row_ids])
+    # Empty owners retain request histories so all ranks join KVP collectives.
+    assert len(first.requests) == 1
+    assert first.requests[0].current_rows == slice(0, 4)
+    other_shard = QueryShardPlan.from_forward(
+        total_tokens=4, input_lengths=[4], size=8, rank=(rank + 1) % 8, device="cpu"
+    )
+    other = backend._swa_query_plan(
+        meta.positions,
+        meta.request_indices,
+        ForwardMode.EXTEND,
+        query_shard=other_shard,
+    )
+    assert other is not first
+    torch.testing.assert_close(
+        other.positions, meta.positions[other_shard.local_row_ids]
+    )
+    old_slots = first.requests[0].prefix_slots.clone()
+    tables[SWA][0, :2] = torch.tensor([3, 4])
+    meta = _extend(backend, tables, [4], [128], [0], [132])
+    refreshed = backend._swa_query_plan(
+        meta.positions, meta.request_indices, ForwardMode.EXTEND, query_shard=shard
+    )
+    assert refreshed is not first
+    assert not torch.equal(old_slots, refreshed.requests[0].prefix_slots)
+    backend.end_indexer_forward()
+    assert not backend._sharded_swa_plans
+    after_end = backend._swa_query_plan(
+        meta.positions, meta.request_indices, ForwardMode.EXTEND, query_shard=shard
+    )
+    assert after_end is not refreshed

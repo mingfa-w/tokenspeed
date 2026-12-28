@@ -915,7 +915,11 @@ def test_target_runner_passes_model_kwargs_not_context_tensors(buffers, mode):
         eager_padded_rows=lambda ctx, mm, kwargs: None,
     )
     ctx = SimpleNamespace(
-        input_num_tokens=num_tokens, forward_mode=mode, bs=1, query_shard=None
+        input_num_tokens=num_tokens,
+        forward_mode=mode,
+        bs=1,
+        query_shard=None,
+        packed_input_ids=None,
     )
     original = vars(ctx).copy()
     result = executor._run_target_forward(ctx)

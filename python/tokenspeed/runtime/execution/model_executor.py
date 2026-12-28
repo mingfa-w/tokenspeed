@@ -904,6 +904,8 @@ class ModelExecutor:
             grammar_backend=config.grammar_backend,
             disable_capturable=config.disable_capturable_grammar,
             is_nvidia=current_platform().is_nvidia,
+            is_npu=current_platform().is_npu,
+            pp_size=config.pp_size,
             max_bs=max_bs,
             vocab_size=config.vocab_size,
             max_tokens_per_req=spec_num_tokens,
@@ -1157,8 +1159,21 @@ class ModelExecutor:
         A graph owner is built for one pool: a rebind releases its graphs and
         replaces it rather than re-pointing it at a new arena.
         """
+        split_graph_candidate = (
+            self.drafter is not None
+            and self.drafter.supports_split_decode_graphs
+            and self._graph_support.decode_graph
+            and not self.config.enforce_eager
+            and not self.config.prefill_only
+        )
+        if split_graph_candidate and self.config.pp_size > 1:
+            raise ValueError("split decode graphs do not support pipeline parallelism")
+        if split_graph_candidate and self.tree_spec is not None:
+            raise ValueError("split decode graphs do not support tree speculation")
         self.forward_step = ForwardStepRunner(
             forward_func=self._forward_step,
+            target_forward_func=self._forward_target_verify_step,
+            draft_forward_func=self._forward_draft_step,
             attn_backend=self.attn_backend,
             token_to_kv_pool=self.token_to_kv_pool,
             input_buffers=self.input_buffers,
@@ -1177,6 +1192,19 @@ class ModelExecutor:
                 if runner is not None
                 and isinstance(runner.model, MoESourceRowsModel)
                 and (rows := runner.model.moe_source_rows) is not None
+            ),
+            target_moe_source_rows=(
+                (self.model_runner.model.moe_source_rows,)
+                if isinstance(self.model_runner.model, MoESourceRowsModel)
+                and self.model_runner.model.moe_source_rows is not None
+                else ()
+            ),
+            draft_moe_source_rows=(
+                (self._draft_model_runner.model.moe_source_rows,)
+                if self._draft_model_runner is not None
+                and isinstance(self._draft_model_runner.model, MoESourceRowsModel)
+                and self._draft_model_runner.model.moe_source_rows is not None
+                else ()
             ),
         )
         # Breakable prefill (extend) CUDA graphs, the extend-mode analogue of
@@ -1284,7 +1312,7 @@ class ModelExecutor:
             self.model_runner.memory_saver_adapter.validate_startup(
                 models=models,
                 kv_regions=self.token_to_kv_pool.arena.regions,
-                graphs=self.forward_step.graphs.values(),
+                graphs=self.forward_step.captured_graphs(),
                 peer_storages=frozenset(peer_storages),
             )
 
@@ -1838,25 +1866,43 @@ class ModelExecutor:
 
     @nvtx_range("target_forward", color="red")
     def _run_target_forward(self, ctx: ForwardContext):
-        # The model's rows: the whole packed span, or this rank's shard of it
-        # under query context parallelism (its span rows, an index tensor).
-        # Every buffer below is the full span on every rank; the model sees
-        # its rows.
-        rows = (
-            slice(0, ctx.input_num_tokens)
-            if ctx.query_shard is None
-            else ctx.query_shard.local_row_ids
-        )
-        positions = self._active_positions_override
-        if positions is None:
-            if self.config.model_is_mrope:
-                positions = self.input_buffers.mrope_positions_buf[:, rows]
-            else:
-                positions = self.input_buffers.positions_buf[rows]
-        elif ctx.query_shard is not None:
-            positions = positions[..., rows]
-        input_ids = self.input_buffers.input_ids_buf[rows]
-        model_kwargs = self._model_input_kwargs(ctx.input_num_tokens, ctx.bs, rows)
+        packed = ctx.packed_input_ids is not None
+        if packed:
+            # Split Graph1 owns a persistent packed view.  Keep this path
+            # entirely zero-copy and avoid the legacy input-buffer restore
+            # protocol used by eager packed verification.
+            rows = None
+            input_ids = ctx.packed_input_ids
+            positions = ctx.packed_positions
+            model_kwargs = dict(ctx.packed_ngram_kwargs or {})
+            if self.runtime_states.has_request_token_history:
+                model_kwargs["request_token_history"] = (
+                    self.runtime_states.request_token_history_view(
+                        req_pool_indices=self.input_buffers.req_pool_indices_buf[
+                            : ctx.bs
+                        ],
+                        input_start_offsets=ctx.decode_query_indptr,
+                        active_request_mask=self.input_buffers.active_request_mask_buf[
+                            : ctx.bs
+                        ],
+                    )
+                )
+        else:
+            rows = (
+                slice(0, ctx.input_num_tokens)
+                if ctx.query_shard is None
+                else ctx.query_shard.local_row_ids
+            )
+            positions = self._active_positions_override
+            if positions is None:
+                if self.config.model_is_mrope:
+                    positions = self.input_buffers.mrope_positions_buf[:, rows]
+                else:
+                    positions = self.input_buffers.positions_buf[rows]
+            elif ctx.query_shard is not None:
+                positions = positions[..., rows]
+            input_ids = self.input_buffers.input_ids_buf[rows]
+            model_kwargs = self._model_input_kwargs(ctx.input_num_tokens, ctx.bs, rows)
         # PP mid-pipeline: receive the upstream boundary state and thread it
         # through the model's pp_inbound channel. Pipeline parallelism forces
         # eager (ServerArgs.resolve_disaggregation), so neither graph path
@@ -2321,29 +2367,14 @@ class ModelExecutor:
             f"{dp_sampling!s} min_bs={runtime.min_bs:d}",
         )
 
-    @maybe_inference_mode()
-    def _forward_step(
-        self,
-        bs: int,
-        ctx: ForwardContext,
-        sampling_info: SamplingBatchInfo,
+    def _run_target_logits(
+        self, bs: int, ctx: ForwardContext, *, grammar_input_ids_slice
     ):
-        # Fork grammar onto its side stream so fill + H2D overlap with
-        # attention/MoE. Rejoined at wait_bitmask() before apply_mask.
         if self.capturable_grammar is not None:
-            n = self.capturable_grammar.max_tokens_per_req
-            slice_ = None
-            if n > 1 and ctx.output_layout.num_decodes:
-                # Verify candidates: the decode rows' tokens at the tail of
-                # the live input buffer, after every prefill token.
-                count = ctx.output_layout.num_decodes * n
-                slice_ = self.input_buffers.input_ids_buf[
-                    ctx.input_num_tokens - count : ctx.input_num_tokens
-                ]
             self.capturable_grammar.schedule_fill(
-                input_ids_buf_slice=slice_, candidate_start=ctx.num_extends
+                input_ids_buf_slice=grammar_input_ids_slice,
+                candidate_start=ctx.num_extends,
             )
-
         self.attn_backend.prepare_pending_recurrent_state(
             self.input_buffers.req_pool_indices_buf[:bs],
             self.runtime_states.valid_cache_lengths,
@@ -2353,23 +2384,135 @@ class ModelExecutor:
                 and ctx.output_layout.decode_width == self.config.spec_num_tokens
             ),
         )
-
-        # KV offloading uses scheduler request slots to bind hot partitions;
-        # ordinary backends keep their existing path through a no-op hook.
         self.attn_backend.prepare_cache_batch(
             self.input_buffers.req_pool_indices_buf[:bs],
             num_extends=ctx.num_extends,
             stream=self.device_module.current_stream(),
         )
         ctx.dspark_context_producer = self.dspark_context_producer
-        if self.drafter is not None:
-            self.drafter.prepare_target_forward(ctx)
-
         if self.drafter is None:
-            logits_output = self._run_target_forward(ctx)
-        else:
-            with self.drafter.target_forward_context(ctx):
-                logits_output = self._run_target_forward(ctx)
+            return self._run_target_forward(ctx)
+        self.drafter.prepare_target_forward(ctx)
+        with self.drafter.target_forward_context(ctx):
+            return self._run_target_forward(ctx)
+
+    def _sample_target_logits(
+        self,
+        logits_output,
+        ctx: ForwardContext,
+        sampling_info: SamplingBatchInfo,
+    ):
+        self.nan_guard.audit_logits(logits_output, ctx)
+        if logits_output.input_token_logprobs is not None:
+            self.nan_guard.audit_input_logprobs(
+                logits_output.input_token_logprobs,
+                ctx.input_logprob_rows.slots,
+                ctx.num_extends,
+            )
+        candidates = self._decode_candidates(ctx)
+        if self.capturable_grammar is not None:
+            self.capturable_grammar.wait_bitmask()
+        if ctx.decode_query_indptr is not None and sampling_info.vocab_mask is not None:
+            if self.drafter is None:
+                raise ValueError("packed grammar masks require a drafter")
+            sampling_info = replace(
+                sampling_info,
+                vocab_mask=self.drafter.pack_grammar_vocab_mask(
+                    sampling_info.vocab_mask, num_tokens=ctx.input_num_tokens
+                ),
+            )
+        output_tokens, accept_lengths = self._run_sampling(
+            logits_output, sampling_info, ctx, candidates
+        )
+        self.attn_backend.writeback_accepted_kv(accept_lengths)
+        self.nan_guard.merge_oov(output_tokens, ctx, self.runtime_states.vocab_size)
+        if self.capturable_grammar is not None:
+            self.capturable_grammar.schedule_post_sampler(output_tokens, accept_lengths)
+        if self.tree_spec is not None and ctx.num_extends == 0:
+            self._compact_accepted_tree(ctx.bs, logits_output)
+        return output_tokens, accept_lengths, logits_output
+
+    @maybe_inference_mode()
+    def _forward_target_verify_step(
+        self,
+        bs: int,
+        ctx: ForwardContext,
+        sampling_info: SamplingBatchInfo,
+    ):
+        """Run the target half of a split decode round.
+
+        The method is also the Graph1 capture entry point.  It deliberately
+        stops after publishing the fixed-address anchor boundary, leaving all
+        draft model work to Graph2.
+        """
+        grammar_slice = None
+        if self.capturable_grammar is not None:
+            n = self.capturable_grammar.max_tokens_per_req
+            if n > 1 and ctx.output_layout.num_decodes:
+                count = ctx.output_layout.num_decodes * n
+                grammar_slice = (
+                    self.input_buffers.input_ids_buf[:count]
+                    if ctx.num_extends == 0
+                    else self.input_buffers.input_ids_buf[
+                        ctx.input_num_tokens - count : ctx.input_num_tokens
+                    ]
+                )
+        logits_output = self._run_target_logits(
+            bs, ctx, grammar_input_ids_slice=grammar_slice
+        )
+
+        output_tokens, accept_lengths, logits_output = self._sample_target_logits(
+            logits_output, ctx, sampling_info
+        )
+        if self.drafter is not None:
+            self.drafter.finalize_target_graph_boundary(
+                ctx, logits_output, output_tokens, accept_lengths
+            )
+        if self.capturable_grammar is not None:
+            self.capturable_grammar.join_post_sampler()
+        return (
+            output_tokens,
+            accept_lengths,
+            logits_output.next_token_logprobs,
+            logits_output.next_token_cumulative_probs,
+            ForwardLogprobs.of(logits_output),
+        )
+
+    @maybe_inference_mode()
+    def _forward_draft_step(self, bs: int, ctx: ForwardContext):
+        """Run the split Graph2 draft and publish its proposals."""
+        if self.drafter is None:
+            return None
+        proposals = self.drafter.run_from_anchors(bs=bs, ctx=ctx)
+        slots = self.input_buffers.state_write_req_pool_indices_buf[:bs]
+        if not self.drafter.commit_proposals_to_future_map(proposals, slots):
+            self.runtime_states.future_input_map[slots] = proposals.to(torch.int32)
+            self.runtime_states.mark_spec_candidates_drafted(slots)
+        self._record_draft_final_cache_step(0)
+        return proposals
+
+    @maybe_inference_mode()
+    def _forward_step(
+        self,
+        bs: int,
+        ctx: ForwardContext,
+        sampling_info: SamplingBatchInfo,
+    ):
+        # Fork grammar onto its side stream so fill + H2D overlap with
+        # attention/MoE. Rejoined at wait_bitmask() before apply_mask.
+        grammar_slice = None
+        if self.capturable_grammar is not None:
+            n = self.capturable_grammar.max_tokens_per_req
+            if n > 1 and ctx.output_layout.num_decodes:
+                # Verify candidates: the decode rows' tokens at the tail of
+                # the live input buffer, after every prefill token.
+                count = ctx.output_layout.num_decodes * n
+                grammar_slice = self.input_buffers.input_ids_buf[
+                    ctx.input_num_tokens - count : ctx.input_num_tokens
+                ]
+        logits_output = self._run_target_logits(
+            bs, ctx, grammar_input_ids_slice=grammar_slice
+        )
 
         if self.config.pp_size > 1 and not self._pp_is_last_stage:
             # Mid-pipeline stage: the model returned the boundary bundle, not
@@ -2380,52 +2523,9 @@ class ModelExecutor:
             accept_lengths = torch.ones(bs, dtype=torch.int32, device=self.device)
             return output_tokens, accept_lengths, None, None
 
-        # Flag NaN per request and sanitize in place, before any sampling kernel.
-        self.nan_guard.audit_logits(logits_output, ctx)
-        if logits_output.input_token_logprobs is not None:
-            # The prompt rows ship their logprobs as values, so audit those.
-            self.nan_guard.audit_input_logprobs(
-                logits_output.input_token_logprobs,
-                ctx.input_logprob_rows.slots,
-                ctx.num_extends,
-            )
-
-        candidates = self._decode_candidates(ctx)
-
-        if self.capturable_grammar is not None:
-            self.capturable_grammar.wait_bitmask()
-
-        if ctx.decode_query_indptr is not None and sampling_info.vocab_mask is not None:
-            if self.drafter is None:
-                raise ValueError("packed grammar masks require a drafter")
-            sampling_info = replace(
-                sampling_info,
-                vocab_mask=self.drafter.pack_grammar_vocab_mask(
-                    sampling_info.vocab_mask,
-                    num_tokens=logits_output.next_token_logits.shape[0],
-                ),
-            )
-
-        output_tokens, accept_lengths = self._run_sampling(
-            logits_output, sampling_info, ctx, candidates
+        output_tokens, accept_lengths, logits_output = self._sample_target_logits(
+            logits_output, ctx, sampling_info
         )
-
-        # Offloading must persist accepted target-input KV before completion
-        # can publish prefixes or allow a scheduler request slot to be reused.
-        self.attn_backend.writeback_accepted_kv(accept_lengths)
-
-        # Backstop: flag any request whose sampled id falls outside [0, vocab)
-        # so the output processor can terminate it. Covers sampler/verify kernel
-        # corruption and DP-sharded steps that audit_logits cannot attribute.
-        self.nan_guard.merge_oov(output_tokens, ctx, self.runtime_states.vocab_size)
-
-        # Fork sampler-output D2H onto the grammar side stream so the
-        # next step's host node can advance the matcher.
-        if self.capturable_grammar is not None:
-            self.capturable_grammar.schedule_post_sampler(output_tokens, accept_lengths)
-
-        if self.tree_spec is not None and ctx.num_extends == 0:
-            self._compact_accepted_tree(ctx.bs, logits_output)
 
         if self.drafter is not None:
             # Next-round preparation may refill the live row indices while the
@@ -2453,12 +2553,17 @@ class ModelExecutor:
             ):
                 if requests.start == requests.stop:
                     continue
-                self.runtime_states.future_input_map[indices[requests]] = (
-                    next_round_input_ids[requests].to(torch.int32)
-                )
-                self.runtime_states.mark_spec_candidates_drafted(indices[requests])
+                slots = indices[requests]
+                rows = next_round_input_ids[requests]
+                if (
+                    self.tree_spec is None
+                    and self.drafter.commit_proposals_to_future_map(rows, slots)
+                ):
+                    continue
+                self.runtime_states.future_input_map[slots] = rows.to(torch.int32)
+                self.runtime_states.mark_spec_candidates_drafted(slots)
                 if self.tree_spec is not None:
-                    self.runtime_states.future_parent_map[indices[requests]] = (
+                    self.runtime_states.future_parent_map[slots] = (
                         self.tree_spec.draft_parent_buf[requests]
                     )
             self._record_draft_final_cache_step(ctx.num_extends)
@@ -2852,6 +2957,9 @@ class ModelExecutor:
                 (both ends share one owner by construction); a replicated
                 group copies every pair.
         """
+        self.attn_backend.on_cache_pages_invalidated(
+            {group_id: [dst for _, dst in moves] for group_id, moves in pairs.items()}
+        )
         local_pairs = {
             group_id: local
             for group_id, local in local_page_pairs_by_group(
@@ -2878,6 +2986,7 @@ class ModelExecutor:
         """
         if not pages:
             return None
+        self.attn_backend.on_cache_pages_invalidated(pages)
         self.default_stream.wait_stream(self.execution_stream)
 
         if isinstance(pages, Mapping):
@@ -3131,7 +3240,7 @@ class ModelExecutor:
             if bs > 0:
                 # Check the per-group tables' structure and pack them once for
                 # this batch; the page IDs only under the diagnostic.
-                cache_metadata = build_managed_cache_metadata(
+                cache_metadata = self.attn_backend.build_managed_cache_metadata(
                     forward_op,
                     memory_saver_adapter=self.memory_saver_adapter,
                     device=self.device,

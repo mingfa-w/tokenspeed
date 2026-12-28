@@ -596,3 +596,23 @@ def test_ngram_hash_matches_reference_at_production_scale():
     prepare_ngram_inputs(*gpu, prefix, hashes, tokens, vocab, tokens, gpu_params)
     expected = params.hash(ids, gpu[9].cpu(), gpu[10].cpu())
     torch.testing.assert_close(hashes.cpu(), expected, rtol=0, atol=0)
+
+
+def test_registered_device_backend_receives_prepare_and_commit(monkeypatch):
+    from types import SimpleNamespace
+
+    from tokenspeed_kernel.ops.metadata import ngram
+
+    calls = []
+    ids = SimpleNamespace(device=SimpleNamespace(type="test_device"))
+    monkeypatch.setattr(ngram, "_NGRAM_BACKENDS", {})
+    ngram.register_ngram_backend(
+        "test_device",
+        prepare=lambda *args: calls.append(("prepare", args[8])),
+        commit=lambda *args: calls.append(("commit", args[3])),
+    )
+    ngram.prepare_ngram_inputs(*([None] * 8), ids, *([None] * 8))
+    ngram.commit_ngram_inputs(*([None] * 3), ids, *([None] * 8))
+    ngram.unregister_ngram_backend("test_device")
+    assert calls == [("prepare", ids), ("commit", ids)]
+    assert "test_device" not in ngram._NGRAM_BACKENDS

@@ -140,6 +140,32 @@ def test_adaptive_dspark_cli_reaches_runtime_and_resets():
         global_server_args_dict_update(args)
         assert global_server_args_dict["enable_deepseek_v41_adaptive_dspark"] is False
         assert global_server_args_dict["deepseek_v41_dspark_min_batch_size"] == 32
+        args = prepare_server_args(
+            [
+                "--model",
+                "x",
+                "--device",
+                "npu",
+                "--disable-prefill-graph",
+                "--disable-pdl",
+            ]
+        )
+        global_server_args_dict_update(args)
+        assert global_server_args_dict["deepseek_v41_dspark_min_batch_size"] == 7
+        args = prepare_server_args(
+            [
+                "--model",
+                "x",
+                "--device",
+                "npu",
+                "--disable-prefill-graph",
+                "--disable-pdl",
+                "--deepseek_v41-dspark-min-batch-size",
+                "10",
+            ]
+        )
+        global_server_args_dict_update(args)
+        assert global_server_args_dict["deepseek_v41_dspark_min_batch_size"] == 10
     finally:
         global_server_args_dict.clear()
         global_server_args_dict.update(original)
@@ -491,7 +517,9 @@ def test_dp_local_cuda_graph_accepts_sonic_with_adaptive_dspark(adaptive):
     """Verify DP-local CUDA graphs allow Sonic with or without adaptive mode."""
     argv = _dp_local_graph_args() + ["--sampling-backend", "sonic"]
     if adaptive:
-        argv.extend(["--enable-deepseek_v41-adaptive-dspark", "--disable-prefill-graph"])
+        argv.extend(
+            ["--enable-deepseek_v41-adaptive-dspark", "--disable-prefill-graph"]
+        )
     args = prepare_server_args(argv)
     assert args.enable_dp_local_cuda_graph is True
     assert args.sampling_backend == "sonic"
