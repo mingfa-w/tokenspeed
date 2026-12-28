@@ -199,7 +199,7 @@ lengths or on a singleton. Active chunks and retractions bypass deferral.
 
 For a single local Prefill sidecar, set `TS_DEEPSEEK_V41_INGRESS_DIR`
 on both processes to a private per-instance tmpfs directory. With short
-batching enabled, the owner samples `prefill.active` once when the first
+batching enabled, the owner samples `prefill.active` when the first
 1–7 requests are ready after idle. The sidecar publishes two little-endian
 u64 values in one write, CLOCK_MONOTONIC nanoseconds and the active
 generation count including requests still in preprocessing. Use this only
@@ -207,7 +207,9 @@ when all of that traffic goes to this replica. Missing, malformed or older
 than 100 ms snapshots leave the ordinary policy in place.
 
 With eight free slots and 8–15 active requests, the first batch can
-wait up to 36 ms. With at least 16 active requests the limit is 72 ms.
+wait up to 36 ms. At that point the owner checks demand once more.
+At least 16 active requests on either sample, or eight already in the
+scheduler at the recheck, allow up to 96 ms from the original start.
 This replaces the ordinary 12 ms window for that decision. Eight ready
 requests end the wait immediately. New arrivals cannot extend it.
 An isolated request and groups below eight keep the ordinary policy.

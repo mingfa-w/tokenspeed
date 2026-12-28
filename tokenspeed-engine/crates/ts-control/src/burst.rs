@@ -39,10 +39,11 @@ const SLOT_BUDGET: Duration = Duration::from_millis(4);
 const FULL_BATCH: usize = 32;
 const HANDOFF_BUDGET: Duration = Duration::from_millis(8);
 
-const FIRST_BATCH_LIMIT: Duration = Duration::from_millis(72);
+const PRESSURE_CHECK: Duration = Duration::from_millis(36);
+const FIRST_BATCH_LIMIT: Duration = Duration::from_millis(96);
 const MAX_HINT_AGE_NS: u64 = 100_000_000;
 
-// A single snapshot on the frontend owner, before the first forward.
+// Sample only on the frontend owner before the first forward.
 // The local sidecar publishes CLOCK_MONOTONIC ns and its active count
 // in one pwrite. Missing, short or stale snapshots convey no pressure.
 fn read_active(path: &Path, now_ns: u64) -> Option<u64> {
@@ -69,10 +70,17 @@ fn ingress_active() -> Option<u64> {
     )
 }
 
+#[derive(Clone, Copy)]
+struct Opening {
+    start: Instant,
+    active: u64,
+    extended: bool,
+}
+
 #[derive(Default)]
 pub(super) struct Burst {
     opening_checked: bool,
-    opening: Option<(Instant, u64)>,
+    opening: Option<Opening>,
     since: Option<Instant>,
     draining_since: Option<Instant>,
     last_change: Option<(usize, Instant)>,
@@ -125,7 +133,7 @@ impl Burst {
         &mut self,
         now: Instant,
         sizes: &SchedulerSizes,
-        snapshot: impl FnOnce() -> Option<u64>,
+        snapshot: impl Fn() -> Option<u64>,
     ) -> Option<Decision> {
         if self.cohort != Some(Cohort::Block1024)
             || sizes.allocated_request_slots != 0
@@ -141,19 +149,36 @@ impl Burst {
             let active = snapshot()?;
             tracing::info!(active, ready = sizes.waiting, "event=ts_prefill_opening");
             if active >= BLOCK_BATCH as u64 {
-                self.opening = Some((now, active));
+                self.opening = Some(Opening {
+                    start: now,
+                    active,
+                    extended: active >= 2 * BLOCK_BATCH as u64,
+                });
             }
         }
-        let (start, active) = self.opening?;
+        let Opening {
+            start,
+            active,
+            extended,
+        } = self.opening?;
         let elapsed = now.duration_since(start);
-        // Allow a longer window only for at least two steps of demand.
-        let limit = if active >= 2 * BLOCK_BATCH as u64 {
-            FIRST_BATCH_LIMIT
-        } else {
-            FIRST_BATCH_LIMIT / 2
-        };
-        if sizes.waiting < BLOCK_BATCH && elapsed < limit {
-            return Some(Decision::Wait);
+        if sizes.waiting < BLOCK_BATCH && elapsed < FIRST_BATCH_LIMIT {
+            if elapsed < PRESSURE_CHECK || extended {
+                return Some(Decision::Wait);
+            }
+            // The first post can precede the rest of the fan-out. Give a
+            // partial wave one more sample, without moving its start time.
+            let current = snapshot().unwrap_or(0);
+            let admitted = sizes.waiting + sizes.bootstrapping;
+            if current >= 2 * BLOCK_BATCH as u64 || admitted >= BLOCK_BATCH {
+                self.opening = Some(Opening {
+                    start,
+                    active,
+                    extended: true,
+                });
+                tracing::info!(active = current, admitted, "event=ts_prefill_recheck");
+                return Some(Decision::Wait);
+            }
         }
         self.opening = None;
         self.since = None;
@@ -348,7 +373,7 @@ mod tests {
 
     #[test]
     fn opening_stops_at_eight_or_one_deadline_across_arrivals() {
-        for (active, ms) in [(8, 36), (15, 36), (16, 72), (32, 72)] {
+        for (active, ms) in [(8, 36), (15, 36), (16, 96), (32, 96)] {
             let mut b = Burst::default();
             b.admit(1024);
             let t = Instant::now();
@@ -378,6 +403,33 @@ mod tests {
             assert_eq!(
                 b.decide(t + Duration::from_millis(4), &wave(8, 4, 0, 0)),
                 Decision::Admit
+            );
+        }
+    }
+
+    #[test]
+    fn opening_rechecks_once_and_still_uses_the_first_deadline() {
+        for (pressure, pending) in [(Some(24), 0), (None, 7)] {
+            let mut b = Burst::default();
+            b.admit(1024);
+            let t = Instant::now();
+            let first = wave(1, 0, 0, 0);
+            assert_eq!(
+                b.opening_decision(t, &first, || Some(8)),
+                Some(Decision::Wait)
+            );
+            let next = wave(1, pending, 0, 0);
+            assert_eq!(
+                b.opening_decision(t + PRESSURE_CHECK, &next, || pressure),
+                Some(Decision::Wait)
+            );
+            assert_eq!(
+                b.opening_decision(t + Duration::from_millis(89), &next, || panic!()),
+                Some(Decision::Wait)
+            );
+            assert_eq!(
+                b.opening_decision(t + FIRST_BATCH_LIMIT, &next, || panic!()),
+                Some(Decision::Admit)
             );
         }
     }
