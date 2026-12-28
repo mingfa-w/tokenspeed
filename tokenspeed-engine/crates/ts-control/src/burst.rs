@@ -39,6 +39,7 @@ const SLOT_BUDGET: Duration = Duration::from_millis(4);
 const FULL_BATCH: usize = 32;
 const HANDOFF_BUDGET: Duration = Duration::from_millis(8);
 
+const SMALL_BOOTSTRAP_LIMIT: Duration = Duration::from_millis(24);
 const PRESSURE_CHECK: Duration = Duration::from_millis(36);
 const FIRST_BATCH_LIMIT: Duration = Duration::from_millis(96);
 const MAX_HINT_AGE_NS: u64 = 100_000_000;
@@ -148,7 +149,10 @@ impl Burst {
             self.opening_checked = true;
             let active = snapshot()?;
             tracing::info!(active, ready = sizes.waiting, "event=ts_prefill_opening");
-            if active >= BLOCK_BATCH as u64 {
+            // A small group already present in its entirety only needs
+            // its own bootstraps. Do not wait for speculative arrivals.
+            let all_present = active >= 2 && active == (sizes.waiting + sizes.bootstrapping) as u64;
+            if active >= BLOCK_BATCH as u64 || all_present {
                 self.opening = Some(Opening {
                     start: now,
                     active,
@@ -162,7 +166,12 @@ impl Burst {
             extended,
         } = self.opening?;
         let elapsed = now.duration_since(start);
-        if sizes.waiting < BLOCK_BATCH && elapsed < FIRST_BATCH_LIMIT {
+        if active < BLOCK_BATCH as u64 {
+            let present = (sizes.waiting + sizes.bootstrapping) as u64;
+            if present == active && sizes.bootstrapping != 0 && elapsed < SMALL_BOOTSTRAP_LIMIT {
+                return Some(Decision::Wait);
+            }
+        } else if sizes.waiting < BLOCK_BATCH && elapsed < FIRST_BATCH_LIMIT {
             if elapsed < PRESSURE_CHECK || extended {
                 return Some(Decision::Wait);
             }
@@ -368,6 +377,42 @@ mod tests {
                 b.decide(t + Duration::from_millis(12), &wave(2, 0, 0, 0)),
                 Decision::Admit
             );
+        }
+    }
+
+    #[test]
+    fn small_group_releases_as_soon_as_its_own_bootstraps_finish() {
+        let t = Instant::now();
+        for n in 2..BLOCK_BATCH {
+            let mut b = Burst::default();
+            b.admit(1024);
+            let full = wave(n, 0, 0, 0);
+            assert_eq!(
+                b.opening_decision(t, &full, || Some(n as u64)),
+                Some(Decision::Admit)
+            );
+            for (next, ms) in [
+                (full, 16),
+                (wave(1, n - 1, 0, 0), 24),
+                (wave(1, 0, 0, 0), 1),
+                (wave(2, n - 1, 0, 0), 2),
+            ] {
+                b.decide(t, &wave(0, 0, 0, 0));
+                b.admit(1024);
+                let pending = wave(1, n - 1, 0, 0);
+                assert_eq!(
+                    b.opening_decision(t, &pending, || Some(n as u64)),
+                    Some(Decision::Wait)
+                );
+                assert_eq!(
+                    b.decide(t + Duration::from_millis(ms - 1), &pending),
+                    Decision::Wait
+                );
+                assert_eq!(
+                    b.decide(t + Duration::from_millis(ms), &next),
+                    Decision::Admit
+                );
+            }
         }
     }
 

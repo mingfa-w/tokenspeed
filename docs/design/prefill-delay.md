@@ -212,7 +212,11 @@ At least 16 active requests on either sample, or eight already in the
 scheduler at the recheck, allow up to 96 ms from the original start.
 This replaces the ordinary 12 ms window for that decision. Eight ready
 requests end the wait immediately. New arrivals cannot extend it.
-An isolated request and groups below eight keep the ordinary policy.
+A singleton keeps the ordinary policy. For a hint of two to seven,
+only when that exact number is already waiting or bootstrapping,
+release immediately once all are ready. Allow up to 24 ms for those
+existing handshakes. A change in group size ends that wait. A partial
+arrival without matching pressure keeps the ordinary policy.
 Inputs of mixed lengths, active forwards and outgoing KV handoffs cannot
 start an extended window. The hint conveys no allocation or completion
 authority. Only scheduler state selects requests for the actual forward.
