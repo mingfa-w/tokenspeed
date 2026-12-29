@@ -1,0 +1,7 @@
+arm,c,second_batches,partial,partial_requests,active_prev,within12,within36,slowest,slow_in_partial,slow_after_partial,slow_at_singleton
+base,32,64,0,0,0,0,0,6,0,0,0
+base,128,277,38,136.0,0,0,0,21,0,21,0
+mid,32,65,2,8.0,1,0,0,6,3,3,0
+mid,128,287,55,192.0,32,0,0,21,12,21,0
+new,32,64,0,0,0,0,0,6,0,0,0
+new,128,275,32,104.0,0,0,0,21,9,21,0

@@ -1,0 +1,10 @@
+arm,role,workers,plan,bound_min,runtime_ops,warmed,verified_files,aot_only,cache_files,ready,matched_command
+base,prefill-0,8,8,7,attn_epilogue=8 attn_prologue=8 cache_gather=8 engram_gate=8 index_topk=8 indexer_prologue_k=8 indexer_prologue_qw=8 selected_attention=8,32,9545,True,0,True,True
+base,decode-0,16,8,0,megadsa_v2=16,32,9545,True,0,True,True
+base,decode-1,16,8,0,megadsa_v2=16,32,9545,True,0,True,True
+mid,prefill-0,8,8,7,attn_epilogue=8 attn_prologue=8 cache_gather=8 engram_gate=8 index_topk=8 indexer_prologue_k=8 indexer_prologue_qw=8 selected_attention=8,32,9562,True,0,True,True
+mid,decode-0,16,8,0,megadsa_v2=16,32,9562,True,0,True,True
+mid,decode-1,16,8,0,megadsa_v2=16,32,9562,True,0,True,True
+new,prefill-0,8,8,7,attn_epilogue=8 attn_prologue=8 cache_gather=8 engram_gate=8 index_topk=8 indexer_prologue_k=8 indexer_prologue_qw=8 selected_attention=8,32,9562,True,0,True,True
+new,decode-0,16,8,0,megadsa_v2=16,32,9562,True,0,True,True
+new,decode-1,16,8,0,megadsa_v2=16,32,9562,True,0,True,True
