@@ -1068,11 +1068,23 @@ impl OutputProcessor {
 
     pub(crate) fn bootstrapped(&mut self, rid: &str) {
         if let Some(timings) = self.states.get_mut(rid).and_then(|s| s.pd_timings.as_mut()) {
+            if timings.bootstrapped.is_some() {
+                return;
+            }
+            let now = Instant::now();
             self.pd_phase_seconds.extend(
                 timings
-                    .mark(PdMilestone::Bootstrapped, Instant::now())
+                    .mark(PdMilestone::Bootstrapped, now)
                     .filter(|_| self.metrics_enabled),
             );
+            if self.finish_log.enabled && self.finish_log.request_stats {
+                tracing::info!(
+                    rid,
+                    role = ?self.role,
+                    wait_us = timings.submitted.map(|at| now.duration_since(at).as_micros() as u64),
+                    "event=ts_bootstrap_ready"
+                );
+            }
         }
     }
 
@@ -3475,7 +3487,7 @@ mod tests {
                     false,
                     FinishLog {
                         enabled: true,
-                        request_stats: false,
+                        request_stats: role == Role::Prefill,
                     },
                     false,
                     None,
@@ -3485,6 +3497,7 @@ mod tests {
                 state.pd_timings = request_stats::PdTimings::new(role, Instant::now());
                 register_state(&mut p, "completed".into(), state);
                 p.mark_submitted("completed", Instant::now());
+                p.bootstrapped("completed");
                 p.bootstrapped("completed");
                 if role == Role::Prefill {
                     p.mark_planned(&["completed".into()], false);
@@ -3521,6 +3534,8 @@ mod tests {
         reader.read_to_string(&mut log).unwrap();
         assert!(!log.contains("TTFTBootstrap"), "{log}");
         assert!(!log.contains("TTFTBreakdown"), "{log}");
+        assert_eq!(log.matches("event=ts_bootstrap_ready").count(), 1, "{log}");
+        assert!(log.contains("wait_us="), "{log}");
         assert_eq!(log.matches("event=ts_request_accepted").count(), 2, "{log}");
         assert_eq!(log.matches("event=ts_request_finished").count(), 4, "{log}");
         assert_eq!(log.matches("invalid request").count(), 2, "{log}");

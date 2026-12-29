@@ -329,3 +329,11 @@ cargo run --release --example generate -- tcp://127.0.0.1:30500 <N> <max-new-tok
 ```
 
 Each line of the prompts file is a comma-separated list of prompt token ids.
+
+### PD readiness timing
+
+With request logging and request statistics enabled, the control loop emits
+`event=ts_bootstrap_ready` once when it observes a request's bootstrap
+completion. Join it to `ts_request_accepted` by role and request ID.
+`wait_us` measures elapsed monotonic time from local submission, when
+available. It includes polling delay and does not measure wire latency alone.
