@@ -282,10 +282,19 @@ impl Burst {
         // A fast D bootstrap may finish just before the remaining admissions.
         // Start only after a second request exists, and keep a single deadline
         // across arrivals, cancellations and completed bootstraps.
+        // A refill often arrives as eight requests, but the last bootstrap
+        // can trail the first by more than 12 ms. Only wait longer for a
+        // full group already admitted. Reuse the original start so partial
+        // progress cannot slide the deadline, and shrink it on cancellation.
+        let budget = if count >= BLOCK_BATCH && pending > 0 {
+            Duration::from_millis(36)
+        } else {
+            Duration::from_millis(12)
+        };
         if self.cohort == Some(Cohort::Block1024)
             && count >= 2
             && (1..BLOCK_BATCH).contains(&ready)
-            && now.duration_since(*self.since.get_or_insert(now)) < Duration::from_millis(12)
+            && now.duration_since(*self.since.get_or_insert(now)) < budget
         {
             return true;
         }
@@ -680,9 +689,24 @@ mod tests {
         assert!(b.defer(t, 1, 6, 0, 0, 0));
         assert!(b.defer(t, 1, 7, 0, 0, 0));
         assert!(b.defer(t + Duration::from_millis(7), 6, 2, 0, 0, 0));
-        assert!(!b.defer(t + Duration::from_millis(12), 7, 1, 0, 0, 0));
+        assert!(b.defer(t + Duration::from_millis(12), 7, 1, 0, 0, 0));
+        assert!(!b.defer(t + Duration::from_millis(36), 7, 1, 0, 0, 0));
         assert!(!b.defer(t, 8, 1, 0, 0, 0));
         assert!(!b.defer(t, 1, 7, 32, 0, 32));
+    }
+
+    #[test]
+    fn refill_releases_on_completion_or_cancellation() {
+        for ready in [7, 8] {
+            let mut b = Burst::default();
+            b.admit(1024);
+            b.forwarded();
+            let t = Instant::now();
+            assert_eq!(b.decide(t, &wave(3, 5, 0, 0)), Decision::Wait);
+            let later = t + Duration::from_millis(19);
+            assert_eq!(b.decide(later, &wave(7, 1, 0, 0)), Decision::Wait);
+            assert_eq!(b.decide(later, &wave(ready, 0, 0, 0)), Decision::Admit);
+        }
     }
 
     #[test]

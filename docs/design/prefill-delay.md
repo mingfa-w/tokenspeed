@@ -194,7 +194,10 @@ Prompts over 512 tokens bypass this window until the queue drains.
 One separate rule applies to a homogeneous queue of 1024-token
 requests. When at least two requests have arrived and 1–7 are ready,
 allow up to 12 ms from the first eligible poll for the rest to arrive
-or finish bootstrapping. Release immediately at eight ready, on mixed
+or finish bootstrapping. When at least eight requests are already
+present but some are still bootstrapping, allow up to 36 ms from that
+same first poll. Dropping below eight restores the 12 ms limit without
+restarting the clock. Release immediately at eight ready, on mixed
 lengths or on a singleton. Active chunks and retractions bypass deferral.
 
 For a single local Prefill sidecar, set `TS_DEEPSEEK_V41_INGRESS_DIR`
