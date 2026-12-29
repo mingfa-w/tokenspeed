@@ -44,6 +44,9 @@ const HANDOFF_BUDGET: Duration = Duration::from_millis(8);
 const SMALL_BOOTSTRAP_LIMIT: Duration = Duration::from_millis(24);
 const FOLLOWUP_LIMIT: Duration = Duration::from_millis(48);
 const PRESSURE_CHECK: Duration = Duration::from_millis(36);
+// One additional decode step is cheaper than a singleton forward, but only
+// when a full block has actually arrived and most handshakes are outstanding.
+const REFILL_LIMIT: Duration = Duration::from_millis(56);
 const FIRST_BATCH_LIMIT: Duration = Duration::from_millis(96);
 const MAX_HINT_AGE_NS: u64 = 100_000_000;
 
@@ -87,6 +90,7 @@ pub(super) struct Burst {
     receive_target: Option<usize>,
     followup_probe: bool,
     followup_start: Option<Instant>,
+    refill_polled: bool,
     opening_checked: bool,
     opening: Option<Opening>,
     since: Option<Instant>,
@@ -163,6 +167,8 @@ impl Burst {
     }
 
     pub(super) fn forwarded(&mut self, rows: usize) {
+        self.refill_polled = false;
+        self.since = None;
         self.followup_probe = rows < BLOCK_BATCH && self.cohort == Some(Cohort::Block1024);
         self.followup_start = None;
         // A timeout can admit a partial forward without ever seeing an
@@ -329,6 +335,39 @@ impl Burst {
         } else if sizes.prefill_inflight == 0 {
             self.draining_since = None;
         }
+        // Wait still executes poll_transfers and scheduler.advance. At the
+        // deadline spend exactly one round polling before committing a split:
+        // planning first could hide a newly ready peer behind a whole forward.
+        if self.cohort == Some(Cohort::Block1024)
+            && sizes.allocated_request_slots == 0
+            && sizes.free_request_slots >= BLOCK_BATCH
+            && sizes.prefilling + sizes.decoding + sizes.prefill_inflight == 0
+            && target == BLOCK_BATCH
+            && (1..BLOCK_BATCH).contains(&ready)
+        {
+            let since = *self.since.get_or_insert(now);
+            let elapsed = now.duration_since(since);
+            let limit = if ready <= 2 {
+                REFILL_LIMIT
+            } else {
+                PRESSURE_CHECK
+            };
+            if !self.refill_polled {
+                if elapsed >= limit {
+                    self.refill_polled = true;
+                    tracing::info!(
+                        ready,
+                        pending,
+                        waited_us = elapsed.as_micros() as u64,
+                        "event=ts_prefill_refill_poll"
+                    );
+                }
+                return Decision::Wait;
+            }
+            self.since = None;
+            return Decision::Admit;
+        }
+        self.refill_polled = false;
         if self.defer(
             now,
             ready,
@@ -904,6 +943,46 @@ mod tests {
         assert!(!b.defer(t + Duration::from_millis(36), 7, 1, 0, 0, 0));
         assert!(!b.defer(t, 8, 1, 0, 0, 0));
         assert!(!b.defer(t, 1, 7, 32, 0, 32));
+    }
+
+    #[test]
+    fn sparse_refill_polls_before_committing_a_split() {
+        let t = Instant::now();
+        let mut b = Burst::default();
+        b.admit(1024);
+        b.forwarded(BLOCK_BATCH);
+        let sparse = wave(1, 7, 0, 0);
+        assert_eq!(b.decide(t, &sparse), Decision::Wait);
+        assert_eq!(b.decide(t + PRESSURE_CHECK, &sparse), Decision::Wait);
+        // Replicated poll/advance can deliver the rest at the very last tick.
+        assert_eq!(b.decide(t + REFILL_LIMIT, &sparse), Decision::Wait);
+        assert_eq!(
+            b.decide(t + REFILL_LIMIT, &wave(8, 0, 0, 0)),
+            Decision::Admit
+        );
+        b.forwarded(BLOCK_BATCH);
+        let again = t + Duration::from_millis(150);
+        assert_eq!(b.decide(again, &sparse), Decision::Wait);
+        assert_eq!(b.decide(again + REFILL_LIMIT, &sparse), Decision::Wait);
+        assert_eq!(b.decide(again + REFILL_LIMIT, &sparse), Decision::Admit);
+    }
+
+    #[test]
+    fn refill_growth_never_restarts_the_budget() {
+        let t = Instant::now();
+        let mut b = Burst::default();
+        b.admit(1024);
+        b.forwarded(BLOCK_BATCH);
+        assert_eq!(b.decide(t, &wave(1, 7, 0, 0)), Decision::Wait);
+        let later = t + PRESSURE_CHECK;
+        assert_eq!(b.decide(later, &wave(5, 3, 0, 0)), Decision::Wait);
+        assert_eq!(b.decide(later, &wave(7, 1, 0, 0)), Decision::Admit);
+        b.forwarded(7);
+        assert_eq!(b.decide(later, &wave(1, 0, 0, 0)), Decision::Admit);
+        assert_eq!(b.decide(later, &wave(2, 6, 0, 0)), Decision::Wait);
+        assert_eq!(b.decide(later, &wave(1, 0, 0, 0)), Decision::Admit);
+        b.admit(4096);
+        assert_eq!(b.decide(later, &wave(1, 7, 0, 0)), Decision::Admit);
     }
 
     #[test]

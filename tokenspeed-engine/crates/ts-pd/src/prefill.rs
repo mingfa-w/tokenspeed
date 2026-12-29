@@ -2475,7 +2475,10 @@ impl TransferPeer for PrefillPeer {
                 Some(TransferPoll::Success | TransferPoll::Failed)
             )
         });
-        let agreement = {
+        // Read the retirement fence only for terminal states. During
+        // bootstrap the receiver needs this lock to publish manifests.
+        // Always decide from replica consensus, never from local progress.
+        let agreement = if has_terminal {
             let state = self.shared.state();
             let mut fields: Vec<i64> = self
                 .order
@@ -2483,29 +2486,28 @@ impl TransferPeer for PrefillPeer {
                 .map(|rid| i64::from(!state.pending_chunks.contains_key(&self.senders[rid].room)))
                 .collect();
             // A follower can be the only rank to see a handshake rejection.
-            // The agreed status determines which rooms carry a cause on the
-            // retirement collective, even while their writes are draining.
-            if has_terminal {
-                for (rid, poll) in self.order.iter().zip(&agreed) {
-                    let sender = &self.senders[rid];
-                    if *poll == TransferPoll::Failed as i64 {
-                        fields.push(i64::from(!state.handshake_failures.contains(&sender.room)));
-                    }
+            for (rid, poll) in self.order.iter().zip(&agreed) {
+                if *poll == TransferPoll::Failed as i64 {
+                    fields.push(i64::from(
+                        !state.handshake_failures.contains(&self.senders[rid].room),
+                    ));
                 }
             }
-            fields
-        };
-        let agreement = if replica.size() > 1 && has_terminal {
-            mesh.all_reduce(replica, &agreement, Reduce::Min)?
+            drop(state);
+            if replica.size() > 1 {
+                mesh.all_reduce(replica, &fields, Reduce::Min)?
+            } else {
+                fields
+            }
         } else {
-            agreement
+            Vec::new()
         };
-        let (retired, causes) = agreement.split_at(self.order.len());
-        let mut causes = causes.iter();
+        let mut causes = agreement.iter().skip(self.order.len());
 
         let mut events = Vec::new();
         let mut ended = Vec::new();
-        for ((rid, &poll), &retired) in self.order.iter().zip(&agreed).zip(retired) {
+        for (i, (rid, &poll)) in self.order.iter().zip(&agreed).enumerate() {
+            let retired = has_terminal && agreement[i] != 0;
             let sender = self.senders.get_mut(rid).expect("tracked");
             let poll = TransferPoll::from_wire(poll).unwrap_or(TransferPoll::Failed);
             if sender.local == TransferPoll::Bootstrapping && poll == TransferPoll::Bootstrapped {
@@ -2543,13 +2545,13 @@ impl TransferPeer for PrefillPeer {
                     tracing::warn!(rid, room = sender.room, reason, "KV transfer failed");
                     events.push(PdEvent::Failed(rid.clone()));
                 }
-                if retired != 0 {
+                if retired {
                     events.push(PdEvent::Stopped(rid.clone()));
                     ended.push(rid.clone());
                 }
             } else if sender.local == TransferPoll::Bootstrapped
                 && poll == TransferPoll::Success
-                && retired != 0
+                && retired
             {
                 self.shared.record_success(sender.room, replica);
                 sender.local = TransferPoll::Success;

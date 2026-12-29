@@ -366,3 +366,15 @@ uniform multi-request batches up to 8192 tokens. The key includes lengths,
 rank, group size, device and execution stream. Graph capture and ragged tails
 build fresh plans. Every forward still prepares live slot and page metadata.
 Releasing graphs also drops the executor's cached map.
+
+### Polling before a Prefill refill
+
+With the short-Prefill burst policy enabled, an idle 1K refill with eight
+admitted prompts and eight free slots waits up to 36 ms for a complete group.
+If only one or two are ready, the budget is 56 ms from the same first wait.
+A complete group proceeds immediately. At expiry the replica polls transfers
+and applies the results once before scheduling a partial forward. Look for
+`ts_prefill_refill_poll` to distinguish these checks from full dispatches.
+This does not extend isolated requests, partial admissions, mixed prompts or
+KV handoff. A bootstrap-only status vote skips the retirement lock and scratch
+vector. Terminal transfers still require the replica-wide retirement check.
