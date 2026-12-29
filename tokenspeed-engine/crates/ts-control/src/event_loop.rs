@@ -345,6 +345,12 @@ pub trait DataPlane {
         dispatch: &Dispatch<'_>,
     ) -> Result<Option<Self::Pending>, DataPlaneError>;
 
+    /// Whether the worker is still launching this forward. A plane without
+    /// an asynchronous launcher should go straight to completion.
+    fn launch_pending(&self, _pending: &Self::Pending) -> bool {
+        false
+    }
+
     /// Wait for a forward's results, preserving its original local completion time.
     fn complete(&mut self, pending: Self::Pending) -> Result<CompletedForward, DataPlaneError>;
 
@@ -838,6 +844,8 @@ pub struct EventLoop<D: DataPlane, F: Frontend> {
     peer_now_us: i64,
     burst: Option<burst::Burst>,
     burst_checked: bool,
+    receive_on_launch: bool,
+    receive_started: Option<Instant>,
     /// Admissions waiting for their grammars to compile, in arrival order.
     grammar_queue: Vec<(Submission, GrammarKey, Instant)>,
     /// The last cumulative prefix-hit counters reported, for deltas.
@@ -994,13 +1002,15 @@ impl<D: DataPlane, F: Frontend> EventLoop<D, F> {
                 && std::env::var("TS_DEEPSEEK_V41_DECODE_POLL").as_deref() == Ok("1"),
             frontend_wait: IDLE_WAIT,
             burst_checked: false,
+            receive_on_launch: false,
+            receive_started: None,
             burst: (outputs.role() == crate::output::Role::Prefill
                 && ranks.dp.is_none()
                 && ranks.pp.is_none()
                 && config.in_flight_depth == 0
                 && !config.epd_receive_enabled
                 && config.prefill_delay.is_none())
-                .then(burst::Burst::default),
+            .then(burst::Burst::default),
             controls: Controls::new(config.controls.clone()),
             batch_logger: BatchLogger::new(config.batch_log.clone()),
             history: config
@@ -1623,11 +1633,11 @@ impl<D: DataPlane, F: Frontend> EventLoop<D, F> {
                 && (self.idle() || self.waiting_for_embeddings())
                 && self.dp_idle
                 && !self.ranks.mesh.has_pending_frames())
-                .then(|| {
-                    self.health
-                        .as_ref()
-                        .map_or(self.frontend_wait, |health| health.idle_wait(self.frontend_wait))
-                });
+            .then(|| {
+                self.health.as_ref().map_or(self.frontend_wait, |health| {
+                    health.idle_wait(self.frontend_wait)
+                })
+            });
             let _span = profile::span("Frontend::receive");
             let mut received = submitted;
             let frontend = &mut self.frontend;
@@ -1842,12 +1852,35 @@ impl<D: DataPlane, F: Frontend> EventLoop<D, F> {
                     std::thread::sleep(PAUSED_IDLE_SLEEP);
                 });
             }
+        } else if let Some(started) = self.receive_started {
+            // Normal admission and transfer polling continue, but never plan
+            // another forward before the previous result reaches advance().
+            let launching = self
+                .in_flight
+                .front()
+                .is_some_and(|flight| self.data_plane.launch_pending(&flight.pending));
+            if self
+                .replica_any(stop || !launching || started.elapsed() >= Duration::from_millis(96))?
+            {
+                if self.owns_frontend() {
+                    let sizes = self.scheduler.sizes();
+                    tracing::info!(
+                        elapsed_us = started.elapsed().as_micros() as u64,
+                        ready = sizes.waiting,
+                        pending = sizes.bootstrapping,
+                        "event=ts_prefill_receive_end"
+                    );
+                }
+                self.commit_down_to(0, &mut events, &mut outputs, &mut released)?;
+            }
+            self.poll_transfers(&mut events, &mut outputs, &mut released)?;
+            busy = true;
         } else {
             busy |= self.shared_l2_round()?;
             let sizes = self.send_outputs_and_load(Vec::new());
             let allow_prefill = self.prefill_delay_allows_prefill();
             // Keep receiving new requests and progressing transfers during
-            // the wait. In-flight depth must be zero in this mode.
+            // the wait. No earlier batch is outstanding at this point.
             let decision = if stop {
                 burst::Decision::Admit
             } else {
@@ -1859,7 +1892,8 @@ impl<D: DataPlane, F: Frontend> EventLoop<D, F> {
                     &mut events,
                     &mut outputs,
                     &mut released,
-                    allow_prefill && decision == burst::Decision::Admit,
+                    allow_prefill && decision != burst::Decision::Handoff,
+                    decision == burst::Decision::AdmitAndReceive,
                 )?;
             }
             self.poll_transfers(&mut events, &mut outputs, &mut released)?;
@@ -1988,6 +2022,7 @@ impl<D: DataPlane, F: Frontend> EventLoop<D, F> {
         outputs: &mut Vec<StreamedOutput>,
         released: &mut Vec<String>,
         allow_prefill: bool,
+        receive_during_launch: bool,
     ) -> Result<bool, LoopError> {
         let _span = profile::span("EventLoop::plan_and_dispatch");
         if let Some(rid) = self.permit_probe_round(released)? {
@@ -2251,7 +2286,14 @@ impl<D: DataPlane, F: Frontend> EventLoop<D, F> {
         {
             self.finish_transfers_before_commit(events, released)?;
         }
-        self.commit_down_to(depth, events, outputs, released)?;
+        if receive_during_launch
+            && !self.replica_any(!queued || *stop || self.copies_confirmed_at.is_some())?
+        {
+            debug_assert_eq!(self.in_flight.len(), 1);
+            self.receive_started = Some(Instant::now());
+        } else {
+            self.commit_down_to(depth, events, outputs, released)?;
+        }
         Ok(device_work || storage_work || shared_l2_work || remote_decode_work)
     }
 
@@ -4963,6 +5005,8 @@ impl<D: DataPlane, F: Frontend> EventLoop<D, F> {
                 self.burst = None;
                 return Ok(Decision::Admit);
             }
+            self.receive_on_launch =
+                owner && std::env::var("TS_DEEPSEEK_V41_PREFILL_RECEIVE").as_deref() == Ok("1");
             tracing::info!("short prefill batching enabled");
         }
         let local = match (sizes, &mut self.burst) {
@@ -4973,7 +5017,15 @@ impl<D: DataPlane, F: Frontend> EventLoop<D, F> {
                         .as_ref()
                         .is_none_or(|health| health.active.is_none()) =>
             {
-                burst.decide(Instant::now(), &sizes)
+                let decision = burst.decide(Instant::now(), &sizes);
+                if self.receive_on_launch
+                    && decision == Decision::Admit
+                    && burst.opening_has_tail(&sizes)
+                {
+                    Decision::AdmitAndReceive
+                } else {
+                    decision
+                }
             }
             _ => Decision::Admit,
         };
@@ -4987,6 +5039,7 @@ impl<D: DataPlane, F: Frontend> EventLoop<D, F> {
             &[
                 i64::from(local == Decision::Wait),
                 i64::from(local == Decision::Handoff),
+                i64::from(local == Decision::AdmitAndReceive),
             ],
             Reduce::Max,
         )?;
@@ -4994,6 +5047,8 @@ impl<D: DataPlane, F: Frontend> EventLoop<D, F> {
             Decision::Wait
         } else if vote[1] != 0 {
             Decision::Handoff
+        } else if vote[2] != 0 {
+            Decision::AdmitAndReceive
         } else {
             Decision::Admit
         })
@@ -5149,6 +5204,7 @@ impl<D: DataPlane, F: Frontend> EventLoop<D, F> {
         outputs: &mut Vec<StreamedOutput>,
         released: &mut Vec<String>,
     ) -> Result<(), LoopError> {
+        self.receive_started = None;
         while self.in_flight.len() > depth {
             let _span = profile::span("EventLoop::commit");
             let InFlight {

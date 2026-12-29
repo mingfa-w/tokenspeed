@@ -337,3 +337,15 @@ With request logging and request statistics enabled, the control loop emits
 completion. Join it to `ts_request_accepted` by role and request ID.
 `wait_us` measures elapsed monotonic time from local submission, when
 available. It includes polling delay and does not measure wire latency alone.
+
+### Receiving requests during Prefill launch
+
+`TS_DEEPSEEK_V41_PREFILL_RECEIVE=1` opts into admission and bootstrap
+polling while the Python worker launches a full opening batch of eight
+1K prompts with another request pending. This requires the existing
+short-Prefill burst policy, a single Prefill replica without PP or
+storage tiers, and zero scheduling overlap. The replica agrees before
+entering the window, does not plan another batch, and resumes ordinary
+completion when any launcher finishes, a stop is requested or 96 ms
+elapse. The deadline bounds the admission window, not device execution.
+The default is off.

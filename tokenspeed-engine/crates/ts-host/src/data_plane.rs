@@ -519,6 +519,11 @@ impl DataPlane for PythonDataPlane {
         Ok(forward)
     }
 
+    fn launch_pending(&self, forward: &ForwardId) -> bool {
+        let state = self.shared.state();
+        state.failure.is_none() && !state.launched.contains_key(forward)
+    }
+
     fn complete(&mut self, forward: ForwardId) -> Result<CompletedForward, DataPlaneError> {
         let _span = profile::span("DataPlane::complete");
         let launched = self.shared.take_launched(forward).map_err(DataPlaneError)?;

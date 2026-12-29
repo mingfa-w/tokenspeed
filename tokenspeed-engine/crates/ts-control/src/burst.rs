@@ -30,6 +30,7 @@ use ts_scheduler::SchedulerSizes;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Decision {
     Admit,
+    AdmitAndReceive,
     Handoff,
     Wait,
 }
@@ -118,6 +119,17 @@ impl Burst {
     // time after submission to this batch's acknowledgment window.
     pub(super) fn sent(&mut self, now: Instant) {
         self.draining_since = Some(now);
+    }
+
+    // Only overlap ingress for a full opening batch with a known tail.
+    // A singleton, a refill, or a mixed cohort must not pay for polling.
+    pub(super) fn opening_has_tail(&self, sizes: &SchedulerSizes) -> bool {
+        self.cohort == Some(Cohort::Block1024)
+            && sizes.allocated_request_slots == 0
+            && sizes.free_request_slots >= BLOCK_BATCH
+            && sizes.prefilling + sizes.decoding + sizes.prefill_inflight == 0
+            && sizes.waiting >= BLOCK_BATCH
+            && sizes.waiting + sizes.bootstrapping > BLOCK_BATCH
     }
 
     pub(super) fn forwarded(&mut self) {
@@ -370,6 +382,20 @@ mod tests {
             host_free_blocks: 0,
             host_cached_entries: 0,
         }
+    }
+
+    #[test]
+    fn receive_only_while_opening_a_full_one_k_wave_with_a_tail() {
+        let mut b = Burst::default();
+        b.admit(1024);
+        assert!(!b.opening_has_tail(&wave(1, 0, 0, 0)));
+        assert!(!b.opening_has_tail(&wave(7, 20, 0, 0)));
+        assert!(!b.opening_has_tail(&wave(8, 0, 0, 0)));
+        assert!(b.opening_has_tail(&wave(8, 1, 0, 0)));
+        assert!(b.opening_has_tail(&wave(17, 0, 0, 0)));
+        assert!(!b.opening_has_tail(&wave(9, 0, 1, 0)));
+        b.admit(512);
+        assert!(!b.opening_has_tail(&wave(16, 0, 0, 0)));
     }
 
     #[test]
