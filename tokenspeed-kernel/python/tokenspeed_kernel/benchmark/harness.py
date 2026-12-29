@@ -174,6 +174,11 @@ def set_benchmark_generator(
 
 
 def _load_builtin_generators() -> None:
+    from tokenspeed_kernel.benchmark.generators.deepseek_v41 import (
+        prepare_deepseek_v41_dense_prefill,
+        prepare_index_topk,
+        prepare_selected_attention,
+    )
     from tokenspeed_kernel.benchmark.generators.dsa import (
         prepare_dsa_decode,
         prepare_dsa_decode_dcp_records,
@@ -186,11 +191,6 @@ def _load_builtin_generators() -> None:
         prepare_kpool_decode_topk,
         prepare_kpool_prefill_topk,
         prepare_kpool_prefill_write,
-    )
-    from tokenspeed_kernel.benchmark.generators.deepseek_v41 import (
-        prepare_deepseek_v41_dense_prefill,
-        prepare_index_topk,
-        prepare_selected_attention,
     )
     from tokenspeed_kernel.benchmark.generators.gdn import (
         prepare_gdn_chunk_prefill,
@@ -321,9 +321,7 @@ def _load_builtin_generators() -> None:
     _BENCHMARK_GENERATORS.setdefault(
         ("attention", "selected_attention"), prepare_selected_attention
     )
-    _BENCHMARK_GENERATORS.setdefault(
-        ("attention", "index_topk"), prepare_index_topk
-    )
+    _BENCHMARK_GENERATORS.setdefault(("attention", "index_topk"), prepare_index_topk)
     _BENCHMARK_GENERATORS.setdefault(
         ("attention", "deepseek_v41_dense_prefill"), prepare_deepseek_v41_dense_prefill
     )

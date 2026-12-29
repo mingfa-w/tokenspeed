@@ -590,9 +590,7 @@ def test_window_attention_kernel_matches_reference():
         spec = registry.get_by_name(name)
         return spec is not None and spec.capability.satisfied_by(platform)
 
-    if is_flash_mla_v41_available() and _registered_here(
-        "flashmla_selected_attention"
-    ):
+    if is_flash_mla_v41_available() and _registered_here("flashmla_selected_attention"):
         expected = "flashmla_selected_attention"
     else:
         specialized = [
@@ -756,8 +754,12 @@ def test_draft_forward_graph_and_context_seeding(monkeypatch, sampled, hidden_si
             assert torch.isfinite(captured).all()
         graph.reset()
     with monkeypatch.context() as adaptive:
-        adaptive.setitem(global_server_args_dict, "enable_deepseek_v41_adaptive_dspark", True)
-        adaptive.setitem(global_server_args_dict, "deepseek_v41_dspark_min_batch_size", 1)
+        adaptive.setitem(
+            global_server_args_dict, "enable_deepseek_v41_adaptive_dspark", True
+        )
+        adaptive.setitem(
+            global_server_args_dict, "deepseek_v41_dspark_min_batch_size", 1
+        )
         _assert_adaptive_inputs_and_state(adapter)
         _assert_drafts_follow_their_rows(adapter, windows, pool, sampled=sampled)
 
@@ -2012,7 +2014,9 @@ def test_fine_verify_graph_capture_plan_and_keys():
 @pytest.fixture(autouse=True)
 def adaptive_test_small_batches(monkeypatch):
     # Small model fixtures exercise the adaptive path; serving defaults to 32.
-    monkeypatch.setitem(global_server_args_dict, "deepseek_v41_dspark_min_batch_size", 1)
+    monkeypatch.setitem(
+        global_server_args_dict, "deepseek_v41_dspark_min_batch_size", 1
+    )
 
 
 @pytest.mark.parametrize("minimum", [0, -1, True, 1.5])
@@ -2453,7 +2457,9 @@ def test_sonic_fixed_width_dspark_drafter_runs_sampled_and_cuda_graph(monkeypatc
     config.q_lora_rank = 128
     config.num_attention_heads = config.o_groups = 2
     monkeypatch.setitem(global_server_args_dict, "ep_num_redundant_experts", 0)
-    monkeypatch.setitem(global_server_args_dict, "enable_deepseek_v41_adaptive_dspark", False)
+    monkeypatch.setitem(
+        global_server_args_dict, "enable_deepseek_v41_adaptive_dspark", False
+    )
     with torch.device("cuda:0"):
         adapter = DeepseekV41ForCausalLMDSpark(
             SimpleNamespace(text_config=config), _mapping(0, 1, 1), _quant()

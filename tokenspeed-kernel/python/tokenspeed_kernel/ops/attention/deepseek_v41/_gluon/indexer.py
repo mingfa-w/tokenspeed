@@ -24,7 +24,9 @@ from __future__ import annotations
 
 import torch
 from tokenspeed_kernel._triton import tl, triton
-from tokenspeed_kernel.ops.attention.deepseek_v41._metadata import tiled_index_logit_rows
+from tokenspeed_kernel.ops.attention.deepseek_v41._metadata import (
+    tiled_index_logit_rows,
+)
 from tokenspeed_kernel.ops.attention.deepseek_v41.triton import (
     _index_gather_heads,
     _index_topk_outputs,

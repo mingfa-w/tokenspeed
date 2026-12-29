@@ -31,7 +31,9 @@ from tokenspeed_kernel.numerics.torch.attention.deepseek_v41 import (
     torch_deepseek_v41_cache_quantize,
 )
 from tokenspeed_kernel.ops.attention import deepseek_v41
-from tokenspeed_kernel.ops.attention.deepseek_v41 import _metadata as deepseek_v41_metadata
+from tokenspeed_kernel.ops.attention.deepseek_v41 import (
+    _metadata as deepseek_v41_metadata,
+)
 from tokenspeed_kernel.ops.attention.deepseek_v41 import gluon as gluon_backend
 from tokenspeed_kernel.ops.attention.deepseek_v41 import triton as triton_backend
 from tokenspeed_kernel.ops.attention.deepseek_v41._gluon import indexer as gluon_indexer
@@ -386,7 +388,9 @@ def test_gfx1250_page_tile_index_logits_match_reference(
     _, key_reference = torch_deepseek_v41_cache_quantize(keys, "index")
     storage = torch.zeros(pages, 64 * 68 + 16, device=device, dtype=torch.uint8)
     cache = storage[:, : 64 * 68].view(pages, 64, 68)
-    deepseek_v41.cache_scatter(keys, cache, torch.arange(pages * 64, device=device), "index")
+    deepseek_v41.cache_scatter(
+        keys, cache, torch.arange(pages * 64, device=device), "index"
+    )
     # A null page, a page past the cache, and a reused page.
     row = torch.tensor([3, 1, -1, 2, 9, 0, 5, 3], device=device, dtype=torch.int32)
     table = (

@@ -33,7 +33,9 @@ from tokenspeed_kernel.numerics.torch.attention.deepseek_v41 import (
 )
 from tokenspeed_kernel.ops.attention import deepseek_v41
 from tokenspeed_kernel.ops.attention.deepseek_v41 import triton as implementation
-from tokenspeed_kernel.ops.attention.deepseek_v41._deep_gemm.indexer import gather_index_pages
+from tokenspeed_kernel.ops.attention.deepseek_v41._deep_gemm.indexer import (
+    gather_index_pages,
+)
 from tokenspeed_kernel.ops.attention.deepseek_v41.triton import (
     pack_index_inputs,
     pack_index_queries,
@@ -381,7 +383,9 @@ def run_index_topk_full_and_reindex(
     w = torch.randn((tokens, heads), dtype=torch.bfloat16, device=device)
     keys = torch.randn((pages * 64, 128), dtype=torch.bfloat16, device=device)
     cache = torch.zeros((pages, 64, 68), dtype=torch.uint8, device=device)
-    deepseek_v41.cache_scatter(keys, cache, torch.arange(pages * 64, device=device), "index")
+    deepseek_v41.cache_scatter(
+        keys, cache, torch.arange(pages * 64, device=device), "index"
+    )
     table = torch.arange(pages, dtype=torch.int32, device=device).expand(tokens, -1)
     lens = torch.tensor(visible, dtype=torch.int32, device=device)
     kwargs = dict(
@@ -873,7 +877,9 @@ def test_candidate_scores_graph_refresh(device):
         candidates.random_(-5, 512)
         logits.normal_()
         graph.replay()
-        expected = torch_deepseek_v41_gather_candidates(logits, lengths, candidates, 8, 64)
+        expected = torch_deepseek_v41_gather_candidates(
+            logits, lengths, candidates, 8, 64
+        )
         for got, want in zip(actual, expected, strict=True):
             torch.testing.assert_close(got.cpu(), want, rtol=0, atol=0)
 

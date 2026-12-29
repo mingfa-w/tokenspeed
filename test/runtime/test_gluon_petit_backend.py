@@ -489,7 +489,8 @@ _DEEPSEEK_V41_FLASH = _model_config(
 )
 # The draft worker's config names the DSpark class over the same text_config.
 _DEEPSEEK_V41_FLASH_DSPARK = _model_config(
-    "DeepseekV41ForCausalLMDSpark", PretrainedConfig(text_config=_DEEPSEEK_V41_FLASH_TEXT)
+    "DeepseekV41ForCausalLMDSpark",
+    PretrainedConfig(text_config=_DEEPSEEK_V41_FLASH_TEXT),
 )
 
 
@@ -631,8 +632,12 @@ def test_petit_capacity_is_the_smallest_among_the_served_models(cdna4) -> None:
     # either one in the draft's place decides the capacity.
     args = _chunk_args(ep_size=4)
     assert (
-        gluon_petit_model_capacity(args, _DEEPSEEK_V41_FLASH, _DEEPSEEK_V41_FLASH_DSPARK).profile
-        == gluon_petit_model_capacity(args, _DEEPSEEK_V41_FLASH_DSPARK, _DEEPSEEK_V41_FLASH).profile
+        gluon_petit_model_capacity(
+            args, _DEEPSEEK_V41_FLASH, _DEEPSEEK_V41_FLASH_DSPARK
+        ).profile
+        == gluon_petit_model_capacity(
+            args, _DEEPSEEK_V41_FLASH_DSPARK, _DEEPSEEK_V41_FLASH
+        ).profile
         == "deepseek_v41_flash"
     )
 

@@ -2334,7 +2334,9 @@ def _rope_quantize_fp8_grouped(
     traits={},
     priority=Priority.PORTABLE,
 )
-def triton_deepseek_v41_rope_quantize_fp8_grouped(values, positions, cos_sin_cache, groups):
+def triton_deepseek_v41_rope_quantize_fp8_grouped(
+    values, positions, cos_sin_cache, groups
+):
     """Rotate each head's interleaved RoPE tail, then quantize heads in groups.
 
     Args:

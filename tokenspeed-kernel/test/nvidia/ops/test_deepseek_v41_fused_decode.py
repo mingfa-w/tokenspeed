@@ -126,7 +126,10 @@ def _selected_rows(cache, slots, lengths, fmt):
     valid = (slots >= 0) & (
         torch.arange(slots.shape[1], device=slots.device) < lengths[:, None]
     )
-    return deepseek_v41.cache_gather(cache, slots.masked_fill(~valid, -1), fmt, None), valid
+    return (
+        deepseek_v41.cache_gather(cache, slots.masked_fill(~valid, -1), fmt, None),
+        valid,
+    )
 
 
 def _attention_reference(q, kv, valid, sink):

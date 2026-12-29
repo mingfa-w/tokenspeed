@@ -829,8 +829,8 @@ def load_builtin_kernels() -> None:
     # PyTorch references, the ground truth for numerics and benchmark checks.
     import tokenspeed_kernel.numerics.torch  # noqa: F401
     import tokenspeed_kernel.ops.attention  # noqa: F401
-    import tokenspeed_kernel.ops.attention.dsa  # noqa: F401
     import tokenspeed_kernel.ops.attention.deepseek_v41  # noqa: F401
+    import tokenspeed_kernel.ops.attention.dsa  # noqa: F401
     import tokenspeed_kernel.ops.attention.gdn  # noqa: F401
     import tokenspeed_kernel.ops.attention.kda  # noqa: F401
     import tokenspeed_kernel.ops.attention.kpool  # noqa: F401

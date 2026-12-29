@@ -133,7 +133,9 @@ if importlib.util.find_spec("tokenspeed_kernel_amd") is not None:
             _require(tensor.is_contiguous(), "a weight is not contiguous")
         tail = t.get("tail")
         if tail is not None:
-            _require(tail["rms_eps"] == _deepseek_v41_layer.RMS_EPS, "next norm's rms_eps")
+            _require(
+                tail["rms_eps"] == _deepseek_v41_layer.RMS_EPS, "next norm's rms_eps"
+            )
             tail = (tail["hc_fn"], tail["hc_scale"], tail["hc_base"], tail["norm"])
             for tensor, like in zip(tail, (fn, scale, base, norm)):
                 _require(

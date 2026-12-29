@@ -23,11 +23,11 @@ from __future__ import annotations
 from typing import TYPE_CHECKING, ClassVar
 
 import torch
-from tokenspeed_kernel.ops.attention.dsa.triton import (
-    index_k_layernorm_fp8_scatter_and_quantize_query,
-)
 from tokenspeed_kernel.ops.attention.deepseek_v41.triton import (
     index_k_layernorm_scatter_and_pack_query,
+)
+from tokenspeed_kernel.ops.attention.dsa.triton import (
+    index_k_layernorm_fp8_scatter_and_quantize_query,
 )
 from tokenspeed_kernel.ops.attention.prologue.types import RopeStyle
 from tokenspeed_kernel.ops.kvcache.index_k_scale import index_k_scale_dtype

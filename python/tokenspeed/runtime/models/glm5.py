@@ -28,6 +28,7 @@ from typing import Any
 
 import torch
 from tokenspeed_kernel.ops.activation.triton import sigmoid_mul
+from tokenspeed_kernel.ops.attention.deepseek_v41.triton import mla_query_absorb_folds
 from tokenspeed_kernel.ops.attention.dsa import (
     MXFP4_INDEX_QUERY_FORMAT,
     dsa_decode_topk,
@@ -38,7 +39,6 @@ from tokenspeed_kernel.ops.attention.dsa.triton import (
     local_topk_to_global_slots,
     workspace_topk_to_global_slots,
 )
-from tokenspeed_kernel.ops.attention.deepseek_v41.triton import mla_query_absorb_folds
 from tokenspeed_kernel.ops.attention.mla import (
     mla_absorb_prologue,
     mla_absorb_prologue_folds,

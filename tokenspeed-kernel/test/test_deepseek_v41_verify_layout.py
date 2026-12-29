@@ -22,7 +22,10 @@ import math
 
 import pytest
 import torch
-from tokenspeed_kernel.ops.attention.deepseek_v41 import select_verify_budget, verify_layout
+from tokenspeed_kernel.ops.attention.deepseek_v41 import (
+    select_verify_budget,
+    verify_layout,
+)
 from tokenspeed_kernel.ops.attention.deepseek_v41.triton import (
     _select_verify_budget_kernel,
 )
@@ -308,7 +311,9 @@ def test_fused_latest_scores_replay_and_history_fallback():
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA unavailable")
 def test_latest_layout_runtime_shapes_do_not_compile():
-    from tokenspeed_kernel.ops.attention.deepseek_v41.triton import _verify_layout_kernel
+    from tokenspeed_kernel.ops.attention.deepseek_v41.triton import (
+        _verify_layout_kernel,
+    )
     from utils import assert_no_triton_compile
 
     history = torch.randn(32, 5, device="cuda")
@@ -370,7 +375,9 @@ def test_cpu_layout_rejected():
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA unavailable")
 def test_padded_layout_replay_tracks_live_count_without_compiling():
-    from tokenspeed_kernel.ops.attention.deepseek_v41.triton import _verify_layout_kernel
+    from tokenspeed_kernel.ops.attention.deepseek_v41.triton import (
+        _verify_layout_kernel,
+    )
     from utils import assert_no_triton_compile
 
     history = torch.randn(8, 5, device="cuda")

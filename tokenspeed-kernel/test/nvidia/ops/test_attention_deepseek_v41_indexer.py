@@ -31,8 +31,12 @@ from tokenspeed_kernel.numerics.torch.attention.deepseek_v41 import (
     torch_deepseek_v41_sparse_scores,
 )
 from tokenspeed_kernel.ops.attention import deepseek_v41
-from tokenspeed_kernel.ops.attention.deepseek_v41 import _metadata as deepseek_v41_metadata
-from tokenspeed_kernel.ops.attention.deepseek_v41 import deep_gemm
+from tokenspeed_kernel.ops.attention.deepseek_v41 import (
+    _metadata as deepseek_v41_metadata,
+)
+from tokenspeed_kernel.ops.attention.deepseek_v41 import (
+    deep_gemm,
+)
 from tokenspeed_kernel.ops.attention.deepseek_v41._deep_gemm.indexer import (
     _sparse_candidate_scores,
     clean_logits_and_block_max,
@@ -1264,7 +1268,9 @@ def test_sparse_metadata_reuses_only_matching_input_geometry(monkeypatch, change
     api = args[-1]
     schedule = Mock(wraps=api.get_paged_sparse_mqa_logits_metadata)
     monkeypatch.setattr(api, "get_paged_sparse_mqa_logits_metadata", schedule)
-    metadata = deepseek_v41.new_index_metadata(args[3], args[4], None, history_rows=None)
+    metadata = deepseek_v41.new_index_metadata(
+        args[3], args[4], None, history_rows=None
+    )
     baseline = _sparse_candidate_scores(
         *args, skip_score_topk=0, index_metadata=metadata
     )
@@ -1306,7 +1312,9 @@ def test_sparse_metadata_reuse_across_streams_and_graph_replay(monkeypatch):
     consumer.wait_stream(current)
 
     def run():
-        metadata = deepseek_v41.new_index_metadata(table, lengths, None, history_rows=None)
+        metadata = deepseek_v41.new_index_metadata(
+            table, lengths, None, history_rows=None
+        )
         first = _sparse_candidate_scores(
             *args, skip_score_topk=0, index_metadata=metadata
         )
@@ -1887,7 +1895,9 @@ def test_prepared_index_query_replays_for_dense_and_sparse_scoring():
     rows = slice(0, len(q) - 1, 2)
     visible = lengths[rows].contiguous()
     pages = table[-1:].expand(len(visible), -1)
-    dense = deepseek_v41.new_index_metadata(pages, visible, None, history_rows=(len(visible),))
+    dense = deepseek_v41.new_index_metadata(
+        pages, visible, None, history_rows=(len(visible),)
+    )
 
     def select(query, head_weights, blocks, solution):
         return deepseek_v41.index_topk(

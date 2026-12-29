@@ -955,7 +955,9 @@ def test_optional_snapshot_quantization_oracle(device):
     """Opt in with DEEPSEEK_V41_REFERENCE_DIR; TileLang is not a runtime dependency."""
     directory = os.environ.get("DEEPSEEK_V41_REFERENCE_DIR")
     if directory is None:
-        pytest.skip("set DEEPSEEK_V41_REFERENCE_DIR to the reference inference directory")
+        pytest.skip(
+            "set DEEPSEEK_V41_REFERENCE_DIR to the reference inference directory"
+        )
     pytest.importorskip("tilelang")
     path = Path(directory) / "kernel.py"
     spec = importlib.util.spec_from_file_location("deepseek_v41_snapshot_kernel", path)
@@ -1024,7 +1026,9 @@ def test_fused_swa_matches_rope_quantization_and_page_bytes(device, fmt, normali
     deepseek_v41.swa_rope_scatter(
         values, positions, rope, cache, slots, fmt, out, weight, 1e-6
     )
-    reference = deepseek_v41.cache_unpack(deepseek_v41.cache_pack(rotated, fmt, None), fmt, None)
+    reference = deepseek_v41.cache_unpack(
+        deepseek_v41.cache_pack(rotated, fmt, None), fmt, None
+    )
     if normalize:
         error = (out.float() - reference.float()).square().mean().sqrt()
         assert error < 1e-3 * reference.float().square().mean().sqrt()
@@ -1716,7 +1720,9 @@ def test_dspark_rows_matches_norm_rope_round_trip_and_scatter(device):
     window = torch.zeros(8, 64, 512, device=device, dtype=torch.bfloat16)
 
     def round_trip(x):
-        return deepseek_v41.cache_unpack(deepseek_v41.cache_pack(x, "swa", None), "swa", None)
+        return deepseek_v41.cache_unpack(
+            deepseek_v41.cache_pack(x, "swa", None), "swa", None
+        )
 
     normalized = values.float()
     normalized = normalized * torch.rsqrt(
@@ -1846,7 +1852,9 @@ def test_dspark_block_expands_anchors_and_window_addressing(device):
         :, 0
     ]
     start = torch.tensor([10, 200, 7], device=device)
-    outputs = deepseek_v41.dspark_block(bonus, start, history, noise, rows_per_page, hc, block)
+    outputs = deepseek_v41.dspark_block(
+        bonus, start, history, noise, rows_per_page, hc, block
+    )
     ids, positions, pre_mix, requests, page, row, indices = outputs
     assert [t.dtype for t in outputs] == [
         torch.int32,
@@ -1879,7 +1887,9 @@ def test_dspark_block_expands_anchors_and_window_addressing(device):
     for got, reference in zip(outputs, cpu, strict=True):
         assert torch.equal(got.cpu(), reference.to(got.dtype))
     with pytest.raises(ValueError):
-        deepseek_v41.dspark_block(bonus[:2], start, history, noise, rows_per_page, hc, block)
+        deepseek_v41.dspark_block(
+            bonus[:2], start, history, noise, rows_per_page, hc, block
+        )
 
 
 def test_dspark_sparse_outputs_preserve_inactive_rows_without_recompile(device):
@@ -1945,7 +1955,9 @@ def test_indexer_rope_weights_match_separate_operations(
     table = torch.cat((angles.cos(), angles.sin()), dim=-1)
     positions = torch.arange(rows, device=device, dtype=torch.int64) - 1
     scale = dim**-0.5 * heads**-0.5
-    expected_q = deepseek_v41.rope_inplace(original_q.clone(), positions, table, "triton")
+    expected_q = deepseek_v41.rope_inplace(
+        original_q.clone(), positions, table, "triton"
+    )
     expected_w = original_w * scale
     q, w = deepseek_v41.rope_weights_inplace(
         queries, positions, table, weights, scale, "triton"
@@ -1984,7 +1996,9 @@ def test_indexer_rope_weight_dispatch_graph_replay(device, rows):
     angles = torch.randn(64, 32, device=device)
     table = torch.cat((angles.cos(), angles.sin()), dim=-1)
     scale = 128**-0.5 * 32**-0.5
-    deepseek_v41.rope_weights_inplace(queries, positions, table, weights, scale, "triton")
+    deepseek_v41.rope_weights_inplace(
+        queries, positions, table, weights, scale, "triton"
+    )
     torch.cuda.synchronize()
     graph = torch.cuda.CUDAGraph()
     with torch.cuda.graph(graph):
@@ -1995,7 +2009,9 @@ def test_indexer_rope_weight_dispatch_graph_replay(device, rows):
         queries.copy_(initial_q)
         weights.copy_(initial_w)
         positions.fill_(position)
-        expected_q = deepseek_v41.rope_inplace(initial_q.clone(), positions, table, "triton")
+        expected_q = deepseek_v41.rope_inplace(
+            initial_q.clone(), positions, table, "triton"
+        )
         graph.replay()
         assert actual_q is queries and actual_w is weights
         torch.testing.assert_close(actual_q, expected_q, rtol=0, atol=0)
@@ -2173,7 +2189,9 @@ def test_mask_invalid_table_pages_chunks_match_the_reference(
     storage[:, capacity:] = torch.nan
 
     reference = storage.to("cpu", copy=True)
-    deepseek_v41_mask_table_pages(reference[:, :capacity], lengths.cpu(), table, pages, 64)
+    deepseek_v41_mask_table_pages(
+        reference[:, :capacity], lengths.cpu(), table, pages, 64
+    )
     out = implementation.mask_invalid_table_pages(
         storage[:, :capacity], lengths, device_table, pages, 64
     )
@@ -2195,7 +2213,9 @@ def _fused_slots(rows, k, ratio, device):
         device=device,
     ).repeat_interleave(2, dim=1)
     out = torch.full((rows, k), 4444, dtype=torch.int32, device=device)
-    return deepseek_v41.SelectionSlots(out, positions, requests, storage[:, ::2], ratio, 8)
+    return deepseek_v41.SelectionSlots(
+        out, positions, requests, storage[:, ::2], ratio, 8
+    )
 
 
 def test_selection_slots_slices_keep_out_a_view():
@@ -2766,10 +2786,14 @@ def test_prepared_paged_geometry_is_the_scoring_geometry(monkeypatch):
         )
         return seen[0]
 
-    plain = score(deepseek_v41.new_index_metadata(table, lengths, requests, history_rows=None))
+    plain = score(
+        deepseek_v41.new_index_metadata(table, lengths, requests, history_rows=None)
+    )
     assert built == ["table", "schedule"]
     built.clear()
-    metadata = deepseek_v41.new_index_metadata(table, lengths, requests, history_rows=None)
+    metadata = deepseek_v41.new_index_metadata(
+        table, lengths, requests, history_rows=None
+    )
     native.prepare_index_topk(
         index_cache, table, lengths, None, 4, 0, 32, rows, metadata
     )
@@ -2869,7 +2893,9 @@ def test_prepared_sparse_geometry_is_the_scoring_geometry(monkeypatch):
             index_metadata=metadata,
         )
 
-    plain = score(deepseek_v41.new_index_metadata(table, visible, None, history_rows=None))
+    plain = score(
+        deepseek_v41.new_index_metadata(table, visible, None, history_rows=None)
+    )
     assert built == ["normalize", "schedule"]
     built.clear()
     metadata = deepseek_v41.new_index_metadata(table, visible, None, history_rows=None)
@@ -2928,7 +2954,9 @@ def test_prepare_index_topk_follows_the_selected_scorer(monkeypatch):
     ]
     with pytest.raises(TypeError, match="new_index_metadata"):
         deepseek_v41.prepare_index_topk(*args[:-1], object())
-    other = deepseek_v41.new_index_metadata(table.clone(), lengths, None, history_rows=None)
+    other = deepseek_v41.new_index_metadata(
+        table.clone(), lengths, None, history_rows=None
+    )
     with pytest.raises(ValueError, match="different table"):
         deepseek_v41.prepare_index_topk(*args[:-1], other)
 
@@ -2943,8 +2971,12 @@ def test_dspark_rows_reuses_compilation_across_strides_and_pools(device):
     slots = torch.arange(4, device=device, dtype=torch.int32)
     window = torch.zeros(4, 64, 512, device=device, dtype=torch.bfloat16)
     warm_out = torch.empty(4, 512, device=device, dtype=torch.bfloat16)
-    deepseek_v41.dspark_rows(values, weight, 1e-6, positions, table, window, slots, None)
-    deepseek_v41.dspark_rows(values, weight, 1e-6, positions, table, window, slots, warm_out)
+    deepseek_v41.dspark_rows(
+        values, weight, 1e-6, positions, table, window, slots, None
+    )
+    deepseek_v41.dspark_rows(
+        values, weight, 1e-6, positions, table, window, slots, warm_out
+    )
 
     with assert_no_triton_compile(implementation._dspark_rows_kernel):
         rows = 11

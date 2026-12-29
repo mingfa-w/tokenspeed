@@ -44,7 +44,9 @@ from tokenspeed.runtime.utils.server_args import prepare_server_args
 )
 def test_adaptive_opt_in_requires_v41_model(monkeypatch, flag):
     model = nn.Linear(1, 1)
-    monkeypatch.setitem(global_server_args_dict, "enable_deepseek_v41_adaptive_dspark", False)
+    monkeypatch.setitem(
+        global_server_args_dict, "enable_deepseek_v41_adaptive_dspark", False
+    )
     monkeypatch.setitem(global_server_args_dict, "enable_dp_local_cuda_graph", False)
     assert get_drafter_impl("DSPARK", model) is DSpark
     monkeypatch.setitem(global_server_args_dict, flag, True)

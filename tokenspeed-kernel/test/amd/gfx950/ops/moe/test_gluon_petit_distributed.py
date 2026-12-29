@@ -527,7 +527,9 @@ _PETIT_KERNELS = frozenset({"MegaMoEStage1", "MegaMoEStage2", "MegaMoECombine"})
     _WORLD_SIZE != 4 or not is_cdna4(),
     reason="requires torchrun with four gfx950 GPUs",
 )
-@pytest.mark.parametrize("profile_name", ("deepseek_v41_flash", "deepseek_v41_flash_dspark"))
+@pytest.mark.parametrize(
+    "profile_name", ("deepseek_v41_flash", "deepseek_v41_flash_dspark")
+)
 def test_distributed_petit_startup_warmup_compiles_every_variant(profile_name):
     """After one Petit call under startup warmup, no serving count compiles.
 

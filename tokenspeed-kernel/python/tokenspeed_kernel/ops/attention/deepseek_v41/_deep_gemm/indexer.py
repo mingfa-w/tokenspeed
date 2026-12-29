@@ -26,7 +26,10 @@ from functools import lru_cache
 
 import torch
 from tokenspeed_kernel._triton import tl, triton
-from tokenspeed_kernel.ops.attention.deepseek_v41._metadata import IndexGeometry, IndexMetadata
+from tokenspeed_kernel.ops.attention.deepseek_v41._metadata import (
+    IndexGeometry,
+    IndexMetadata,
+)
 from tokenspeed_kernel.platform import pdl_enabled
 from tokenspeed_kernel.thirdparty.deep_select import deep_select_alignment
 from tokenspeed_kernel.warmup import kernel_launcher, register_triton_warmup

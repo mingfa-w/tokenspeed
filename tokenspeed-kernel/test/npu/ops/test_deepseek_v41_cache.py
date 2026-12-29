@@ -25,7 +25,9 @@ import pytest
 import torch
 
 pytest.importorskip("torch_npu")
-from tokenspeed_kernel.numerics.torch.attention.deepseek_v41 import torch_deepseek_v41_cache_quantize
+from tokenspeed_kernel.numerics.torch.attention.deepseek_v41 import (
+    torch_deepseek_v41_cache_quantize,
+)
 from tokenspeed_kernel.ops.attention import deepseek_v41
 from tokenspeed_kernel.platform import current_platform
 
@@ -44,7 +46,10 @@ def test_page_planar_round_trip(fmt, dim, data_bytes):
     packed = deepseek_v41.cache_pack(rows.npu(), fmt, None)
     torch.testing.assert_close(packed.cpu(), expected, rtol=0, atol=0)
     torch.testing.assert_close(
-        deepseek_v41.cache_unpack(packed, fmt, None).cpu(), decoded.bfloat16(), rtol=0, atol=0
+        deepseek_v41.cache_unpack(packed, fmt, None).cpu(),
+        decoded.bfloat16(),
+        rtol=0,
+        atol=0,
     )
     width = packed.size(1)
     cache = torch.full((3, 64, width), 97, device="npu", dtype=torch.uint8)
@@ -145,7 +150,9 @@ def test_native_index_selects_scored_rows_and_candidate_blocks(strided):
             None,
             None,
             "deep_gemm",
-            deepseek_v41.new_index_metadata(table, visible, None, history_rows=history_rows),
+            deepseek_v41.new_index_metadata(
+                table, visible, None, history_rows=history_rows
+            ),
         )
 
     rows, counts, blocks, block_counts = select(None, 2)
@@ -322,7 +329,9 @@ def test_batched_dense_request_ranges_and_candidate_ids(chunk):
     # place the larger scores on different logical pages and have different holes.
     cache = torch.zeros((2, 64, 68), dtype=torch.uint8, device="npu")
     keys = (torch.arange(128)[None, :] <= torch.arange(128)[:, None]).bfloat16()
-    deepseek_v41.cache_scatter(keys.npu(), cache, torch.arange(128, device="npu"), "index")
+    deepseek_v41.cache_scatter(
+        keys.npu(), cache, torch.arange(128, device="npu"), "index"
+    )
     tables = [[1, -1, 0]] * 3 + [[0, 1, 2]] * 4
     lengths = [0, 70, 190, 1, 66, 127, 192]
     table = torch.tensor(tables, dtype=torch.int32, device="npu")

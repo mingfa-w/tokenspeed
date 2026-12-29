@@ -24,13 +24,18 @@ from __future__ import annotations
 
 import pytest
 import torch
-from tokenspeed_kernel.numerics.torch.attention.deepseek_v41 import deepseek_v41_key_norm_rope
+from tokenspeed_kernel.numerics.torch.attention.deepseek_v41 import (
+    deepseek_v41_key_norm_rope,
+)
 from tokenspeed_kernel.ops.attention import deepseek_v41
 from tokenspeed_kernel.ops.attention.deepseek_v41 import (
     index_key_norm_rope,
     index_query_rope_weights,
 )
-from tokenspeed_kernel.ops.attention.deepseek_v41.triton import pack_index_inputs, rope_inplace
+from tokenspeed_kernel.ops.attention.deepseek_v41.triton import (
+    pack_index_inputs,
+    rope_inplace,
+)
 
 pytestmark = pytest.mark.skipif(not torch.cuda.is_available(), reason="requires a GPU")
 
@@ -450,7 +455,9 @@ def test_global_rope_scatter_graph_refresh_and_raw_slot_zero(strided, dtype):
     stream = torch.cuda.Stream()
     stream.wait_stream(torch.cuda.current_stream())
     with torch.cuda.stream(stream):
-        deepseek_v41.global_rope_scatter(values, positions, rope_cache, actual_cache, slots)
+        deepseek_v41.global_rope_scatter(
+            values, positions, rope_cache, actual_cache, slots
+        )
         graph = torch.cuda.CUDAGraph()
         with torch.cuda.graph(graph, stream=stream):
             deepseek_v41.global_rope_scatter(
@@ -631,7 +638,9 @@ def test_global_rope_scatter_warmup_covers_warps_and_strides():
     values, positions, rope_cache, slots, pages = _global_inputs(17, False, "normal")
     _, warm_cache = _global_cache(pages, False)
     with kernel_warmup(enabled=True):
-        deepseek_v41.global_rope_scatter(values, positions, rope_cache, warm_cache, slots)
+        deepseek_v41.global_rope_scatter(
+            values, positions, rope_cache, warm_cache, slots
+        )
 
     with assert_no_triton_compile(rope._global_rope_scatter):
         for tokens in (1, 17, 500, 513, 1024):

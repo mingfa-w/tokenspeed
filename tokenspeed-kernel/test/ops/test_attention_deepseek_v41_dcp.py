@@ -70,7 +70,9 @@ def test_selected_attention_partial_lse(native, heads, scale, compact):
     sl = torch.tensor([128, 17, 0], dtype=torch.int32, device="cuda")
     glen = torch.tensor([512, 65, 0], dtype=torch.int32, device="cuda")
     lse = torch.empty(3, heads, dtype=torch.float32, device="cuda")
-    used_slots, used_lens = deepseek_v41.compact_slots(gs, glen) if compact else (gs, glen)
+    used_slots, used_lens = (
+        deepseek_v41.compact_slots(gs, glen) if compact else (gs, glen)
+    )
     out = implementation(
         q,
         sw,

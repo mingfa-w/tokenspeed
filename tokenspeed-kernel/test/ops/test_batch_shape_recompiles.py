@@ -639,7 +639,9 @@ def test_cache_pack_row_count():
 
     run(32)
     run(33)
-    with assert_no_triton_compile(deepseek_v41._pack_kernel, deepseek_v41._gather_kernel):
+    with assert_no_triton_compile(
+        deepseek_v41._pack_kernel, deepseek_v41._gather_kernel
+    ):
         for rows in (48, 97, 130, 1483):
             run(rows)
 

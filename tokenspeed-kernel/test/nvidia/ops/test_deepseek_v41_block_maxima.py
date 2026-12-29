@@ -368,7 +368,9 @@ def test_clean_block_empty_rows():
 
 
 def test_clean_block_capacity_does_not_recompile():
-    from tokenspeed_kernel.ops.attention.deepseek_v41.triton import _clean_block_maxima_kernel
+    from tokenspeed_kernel.ops.attention.deepseek_v41.triton import (
+        _clean_block_maxima_kernel,
+    )
 
     def run(rows, width):
         pages = (width + 63) // 64

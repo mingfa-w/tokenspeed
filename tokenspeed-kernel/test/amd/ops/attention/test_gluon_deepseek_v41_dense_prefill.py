@@ -60,7 +60,9 @@ def _reference(
         (16, 640),
     ],
 )
-def test_gluon_deepseek_v41_dense_prefill_matches_reference(heads: int, width: int) -> None:
+def test_gluon_deepseek_v41_dense_prefill_matches_reference(
+    heads: int, width: int
+) -> None:
     torch.manual_seed(17)
     device = torch.device("cuda:0")
     tokens = 5
@@ -250,7 +252,9 @@ def test_gluon_deepseek_v41_dense_prefill_dspark_window(requests: int) -> None:
     )
     expected = _reference(q, kv, indices, lens, sink, scale)
     torch.testing.assert_close(actual, expected, atol=4e-3, rtol=1e-2)
-    direct = launch_gluon_deepseek_v41_dense_prefill_gfx1250(q, kv, indices, lens, sink, scale)
+    direct = launch_gluon_deepseek_v41_dense_prefill_gfx1250(
+        q, kv, indices, lens, sink, scale
+    )
     assert torch.equal(actual, direct)
 
 

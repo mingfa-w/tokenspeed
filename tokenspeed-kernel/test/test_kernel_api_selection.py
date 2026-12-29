@@ -44,15 +44,15 @@ import pytest
 import tokenspeed_kernel.numerics.torch.gemm as _gemm_reference
 import tokenspeed_kernel.ops.attention as _attention_pkg
 import tokenspeed_kernel.ops.attention.cuda as _attention_cuda
+import tokenspeed_kernel.ops.attention.deepseek_v41 as _attention_deepseek_v41_pkg
+import tokenspeed_kernel.ops.attention.deepseek_v41.flash_mla as _attention_flash_mla_deepseek_v41
+import tokenspeed_kernel.ops.attention.deepseek_v41.gluon as _attention_gluon_deepseek_v41
+import tokenspeed_kernel.ops.attention.deepseek_v41.triton as _attention_triton_deepseek_v41
 import tokenspeed_kernel.ops.attention.dsa as _attention_dsa_pkg
 import tokenspeed_kernel.ops.attention.dsa.cuda as _attention_cuda_dsa
 import tokenspeed_kernel.ops.attention.dsa.deep_gemm as _attention_deep_gemm_dsa
 import tokenspeed_kernel.ops.attention.dsa.flashinfer as _attention_flashinfer_dsa
 import tokenspeed_kernel.ops.attention.dsa.gluon as _attention_gluon_dsa
-import tokenspeed_kernel.ops.attention.deepseek_v41 as _attention_deepseek_v41_pkg
-import tokenspeed_kernel.ops.attention.deepseek_v41.flash_mla as _attention_flash_mla_deepseek_v41
-import tokenspeed_kernel.ops.attention.deepseek_v41.gluon as _attention_gluon_deepseek_v41
-import tokenspeed_kernel.ops.attention.deepseek_v41.triton as _attention_triton_deepseek_v41
 import tokenspeed_kernel.ops.attention.gdn as _attention_gdn_pkg
 import tokenspeed_kernel.ops.attention.gdn.flashinfer as _attention_flashinfer_gdn
 import tokenspeed_kernel.ops.attention.kda as _attention_kda_pkg
@@ -113,10 +113,10 @@ import tokenspeed_kernel.ops.transform as _transform_pkg
 import tokenspeed_kernel.ops.transform.gluon as _transform_gluon
 import tokenspeed_kernel.ops.transform.triton as _transform_triton
 import torch
-from tokenspeed_kernel.ops.attention.dsa import triton as _attention_triton_dsa
 from tokenspeed_kernel.ops.attention.deepseek_v41._triton import (
     dense_prefill as _attention_triton_deepseek_v41_dense,
 )
+from tokenspeed_kernel.ops.attention.dsa import triton as _attention_triton_dsa
 from tokenspeed_kernel.ops.attention.gdn import GdnChunkPrefillResult
 from tokenspeed_kernel.ops.attention.gdn import triton as _attention_triton_gdn
 from tokenspeed_kernel.ops.attention.kda import KdaPrefillResult
@@ -2482,9 +2482,7 @@ def _attention_dsa_prefill_fp8_packed_rank512() -> object:
     )
 
 
-def _attention_index_topk(
-    heads: int, process_group: object, row_bytes: int
-) -> object:
+def _attention_index_topk(heads: int, process_group: object, row_bytes: int) -> object:
     q = torch.empty((2, heads, 128), dtype=torch.bfloat16)
     return _attention_deepseek_v41_pkg.index_topk(
         q,

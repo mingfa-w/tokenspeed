@@ -27,7 +27,10 @@ import pytest
 
 
 def test_deepseek_v41_kernel_sources_have_no_legacy_spelling():
-    source_root = Path(__file__).resolve().parents[1] / "python/tokenspeed_kernel/ops/attention/deepseek_v41"
+    source_root = (
+        Path(__file__).resolve().parents[1]
+        / "python/tokenspeed_kernel/ops/attention/deepseek_v41"
+    )
     legacy = "d" + "sv41"
     for path in source_root.rglob("*"):
         if path.is_file() and path.suffix != ".pyc":

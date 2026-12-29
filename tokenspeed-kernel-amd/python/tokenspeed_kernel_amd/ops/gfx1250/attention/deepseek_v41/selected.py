@@ -1622,7 +1622,9 @@ def launch_gluon_selected_attention_gfx1250(
     elif rope:
         # Rotating in the single-split epilogue costs this register-heavy
         # kernel more than a separate pass.
-        gluon_deepseek_v41_output_rope_gfx1250[(tokens, triton.cdiv(q.shape[1], _BLOCK_H))](
+        gluon_deepseek_v41_output_rope_gfx1250[
+            (tokens, triton.cdiv(q.shape[1], _BLOCK_H))
+        ](
             out,
             rope_positions,
             rope_cos_sin,

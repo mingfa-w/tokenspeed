@@ -52,7 +52,9 @@ def _fixture(rows, device):
     weights = torch.randn(rows, 4, device=device, dtype=torch.bfloat16)
     cache = torch.zeros(3, 64, 68, dtype=torch.uint8, device=device)
     keys = torch.randn(128, 128, device=device, dtype=torch.bfloat16)
-    deepseek_v41.cache_scatter(keys, cache, torch.arange(64, 192, device=device), "index")
+    deepseek_v41.cache_scatter(
+        keys, cache, torch.arange(64, 192, device=device), "index"
+    )
     table = torch.tensor([1, 2], device=device, dtype=torch.int32)[None, :].repeat(
         rows, 1
     )

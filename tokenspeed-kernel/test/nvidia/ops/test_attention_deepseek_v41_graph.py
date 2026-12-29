@@ -35,7 +35,9 @@ def _make_index_cache(x):
     cache = torch.zeros(
         ((x.shape[0] + 63) // 64, 64, 68), dtype=torch.uint8, device=x.device
     )
-    deepseek_v41.cache_scatter(x, cache, torch.arange(x.shape[0], device=x.device), "index")
+    deepseek_v41.cache_scatter(
+        x, cache, torch.arange(x.shape[0], device=x.device), "index"
+    )
     return cache
 
 
@@ -101,7 +103,9 @@ def _hopper_index_case(device, tokens, heads, blocks, pages, table_width, seed):
     candidate of the second row is null. Visibility ends inside a block for
     the first row and at zero for the last.
     """
-    from tokenspeed_kernel.ops.attention.deepseek_v41.triton import quantize_index_queries
+    from tokenspeed_kernel.ops.attention.deepseek_v41.triton import (
+        quantize_index_queries,
+    )
 
     torch.manual_seed(seed)
     rows = pages * 64

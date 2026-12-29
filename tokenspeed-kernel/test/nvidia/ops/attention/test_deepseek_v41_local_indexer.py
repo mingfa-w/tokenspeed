@@ -34,7 +34,9 @@ def test_local_reindex_graph_matches_replicated(width, topk, full):
     torch.manual_seed(37)
     cache = torch.zeros(17, 64, 132, dtype=torch.uint8, device="cuda")
     keys = torch.randn(17 * 64, 128, device="cuda", dtype=torch.bfloat16)
-    deepseek_v41.cache_scatter(keys, cache, torch.arange(17 * 64, device="cuda"), "index_v4")
+    deepseek_v41.cache_scatter(
+        keys, cache, torch.arange(17 * 64, device="cuda"), "index_v4"
+    )
     table = (
         (torch.randperm(16, device="cuda") + 1)
         .int()[None, :]

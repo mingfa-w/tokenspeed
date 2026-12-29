@@ -549,7 +549,9 @@ def new_attention_schedule() -> object | None:
 
     if not is_flash_mla_v41_available():
         return None
-    from tokenspeed_kernel.ops.attention.deepseek_v41.flash_mla import new_flashmla_schedule
+    from tokenspeed_kernel.ops.attention.deepseek_v41.flash_mla import (
+        new_flashmla_schedule,
+    )
 
     return new_flashmla_schedule()
 
@@ -1177,7 +1179,9 @@ def index_topk(
         u = _uni()
         types_bundle = _UNI_TYPES_CACHE
         if types_bundle is None:
-            from tokenspeed_kernel.ops.attention.deepseek_v41._metadata import IndexMetadata
+            from tokenspeed_kernel.ops.attention.deepseek_v41._metadata import (
+                IndexMetadata,
+            )
             from uni_ops.ops.deepseek.v41.baseline.attention import (
                 IndexQueryInput as UniIndexQueryInput,
             )

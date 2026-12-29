@@ -5,6 +5,10 @@ from collections.abc import Callable
 
 import torch
 from tokenspeed_kernel._optional import has_optional_package
+from tokenspeed_kernel.ops.attention.deepseek_v41._deep_gemm.indexer import (
+    _mxfp4_cache_view,
+)
+from tokenspeed_kernel.ops.attention.deepseek_v41.triton import _LAYOUTS
 
 # The package defines its feature names before importing its leaves, so the
 # partially initialized package already carries them here.
@@ -36,8 +40,6 @@ from tokenspeed_kernel.ops.attention.dsa.triton import (
     mark_forced_initial_local_logits,
     quantize_index_query_weights,
 )
-from tokenspeed_kernel.ops.attention.deepseek_v41._deep_gemm.indexer import _mxfp4_cache_view
-from tokenspeed_kernel.ops.attention.deepseek_v41.triton import _LAYOUTS
 from tokenspeed_kernel.ops.kvcache.index_k_scale import UNIT_UE8M0_X4
 from tokenspeed_kernel.platform import (
     ArchVersion,

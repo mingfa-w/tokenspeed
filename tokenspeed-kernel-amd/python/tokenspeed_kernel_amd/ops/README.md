@@ -1851,7 +1851,8 @@ inside the core, costs more than either core.
 ### DeepSeek V4.1 dense prefill
 
 The gfx950 and gfx1250 packages provide dense-workspace selected prefill
-(`deepseek_v41_dense_prefill`), which DeepSeek V4.1 calls for its dense-workspace prefill.
+(`deepseek_v41_dense_prefill`), which DeepSeek V4.1 calls for its
+dense-workspace prefill.
 
 #### Contract
 

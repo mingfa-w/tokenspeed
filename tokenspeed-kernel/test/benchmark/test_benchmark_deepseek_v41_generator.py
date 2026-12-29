@@ -51,7 +51,9 @@ def _request(mode: str, parameters: dict[str, Any]) -> BenchmarkRequest:
 
 
 def test_spread_rows_selects_distinct_sorted_visible_rows() -> None:
-    rows, lens = deepseek_v41_generator.spread_rows(torch.tensor([0, 3, 512, 5000]), 512)
+    rows, lens = deepseek_v41_generator.spread_rows(
+        torch.tensor([0, 3, 512, 5000]), 512
+    )
 
     assert lens.tolist() == [0, 3, 512, 512]
     assert (rows[0] == -1).all()

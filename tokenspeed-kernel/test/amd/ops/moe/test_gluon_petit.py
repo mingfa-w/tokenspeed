@@ -26,9 +26,9 @@ import pytest
 import torch
 from tokenspeed_kernel.ops.moe import moe_plan
 from tokenspeed_kernel.ops.moe.gluon import (
-    _DSV4_PROFILE,
     _DEEPSEEK_V41_FLASH_DSPARK_PROFILE,
     _DEEPSEEK_V41_FLASH_PROFILE,
+    _DSV4_PROFILE,
     _GPT_OSS_120B_PROFILE,
     _KIMI_K3_PROFILE,
     _MUSE_SPARK_PROFILE,
@@ -247,7 +247,9 @@ def _kimi_k3_layer(ep_size: int = 8) -> SimpleNamespace:
 
 
 @pytest.mark.parametrize(
-    "profile", [_DEEPSEEK_V41_FLASH_PROFILE, _DEEPSEEK_V41_FLASH_DSPARK_PROFILE], ids=lambda p: p.name
+    "profile",
+    [_DEEPSEEK_V41_FLASH_PROFILE, _DEEPSEEK_V41_FLASH_DSPARK_PROFILE],
+    ids=lambda p: p.name,
 )
 @pytest.mark.parametrize("ep_size", [4, 8])
 def test_validate_layer_accepts_deepseek_v41_at_ep4_and_ep8(profile, ep_size) -> None:
@@ -281,7 +283,11 @@ def test_validate_layer_rejects_ep_sizes_outside_the_profile(
     "profile,world_size,error",
     [
         (_DSV4_PROFILE, 4, "world size of 8 for dsv4; got 4"),
-        (_DEEPSEEK_V41_FLASH_PROFILE, 2, "world size of 4/8 for deepseek_v41_flash; got 2"),
+        (
+            _DEEPSEEK_V41_FLASH_PROFILE,
+            2,
+            "world size of 4/8 for deepseek_v41_flash; got 2",
+        ),
     ],
     ids=["dsv4-ws4", "deepseek_v41_flash-ws2"],
 )

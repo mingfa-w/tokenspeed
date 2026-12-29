@@ -586,6 +586,8 @@ def torch_deepseek_v41_dense_attention(
     for token in range(q.shape[0]):
         selected = slots[token, : int(lens[token])].long()
         selected = selected[(selected >= 0) & (selected < rows.shape[0])]
-        token_out, lse[token] = deepseek_v41_attend_rows(q[token], rows[selected], sink, scale)
+        token_out, lse[token] = deepseek_v41_attend_rows(
+            q[token], rows[selected], sink, scale
+        )
         out[token] = token_out.to(q.dtype)
     return out, lse

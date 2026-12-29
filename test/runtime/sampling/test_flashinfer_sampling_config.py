@@ -87,7 +87,9 @@ def _cpu_constructor(monkeypatch):
 def test_sampled_adaptive_dspark_rejects_unsupported_modes(
     monkeypatch, stream, method, synthetic_length
 ):
-    monkeypatch.setitem(global_server_args_dict, "enable_deepseek_v41_adaptive_dspark", True)
+    monkeypatch.setitem(
+        global_server_args_dict, "enable_deepseek_v41_adaptive_dspark", True
+    )
     monkeypatch.setitem(
         global_server_args_dict, "speculative_rejection_sample_method", method
     )
@@ -129,7 +131,9 @@ def test_flashinfer_requires_adaptive_dspark_configuration(monkeypatch):
 
 
 def test_flashinfer_rejects_packed_offsets_outside_sampled_adaptive_dspark(monkeypatch):
-    monkeypatch.setitem(global_server_args_dict, "enable_deepseek_v41_adaptive_dspark", False)
+    monkeypatch.setitem(
+        global_server_args_dict, "enable_deepseek_v41_adaptive_dspark", False
+    )
     monkeypatch.setitem(
         global_server_args_dict, "speculative_rejection_sample_method", "standard"
     )
