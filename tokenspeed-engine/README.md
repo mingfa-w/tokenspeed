@@ -345,7 +345,8 @@ polling while the Python worker launches a full opening batch of eight
 1K prompts with another request pending. This requires the existing
 short-Prefill burst policy, a single Prefill replica without PP or
 storage tiers, and zero scheduling overlap. The replica agrees before
-entering the window, does not plan another batch, and resumes ordinary
-completion when any launcher finishes, a stop is requested or 96 ms
+entering at most one window per burst, does not plan another batch, and resumes ordinary
+completion when the advertised tail is ready, any launcher finishes,
+a stop is requested or 96 ms
 elapse. The deadline bounds the admission window, not device execution.
 The default is off.

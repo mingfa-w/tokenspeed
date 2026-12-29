@@ -81,6 +81,8 @@ struct Opening {
 
 #[derive(Default)]
 pub(super) struct Burst {
+    // Frontend owner only. Reset with the rest of the cohort when it drains.
+    receive_target: Option<usize>,
     opening_checked: bool,
     opening: Option<Opening>,
     since: Option<Instant>,
@@ -130,6 +132,30 @@ impl Burst {
             && sizes.prefilling + sizes.decoding + sizes.prefill_inflight == 0
             && sizes.waiting >= BLOCK_BATCH
             && sizes.waiting + sizes.bootstrapping > BLOCK_BATCH
+    }
+
+    pub(super) fn begin_receive(&mut self, sizes: &SchedulerSizes) -> bool {
+        self.reserve_tail(sizes, ingress_active)
+    }
+
+    fn reserve_tail(
+        &mut self,
+        sizes: &SchedulerSizes,
+        snapshot: impl FnOnce() -> Option<u64>,
+    ) -> bool {
+        if self.receive_target.is_some() || !self.opening_has_tail(sizes) {
+            return false;
+        }
+        // Pressure and admitted requests overlap. Never add the two counts.
+        // If the snapshot has expired we can still progress known bootstraps.
+        let outstanding = snapshot().unwrap_or(0).min(FULL_BATCH as u64) as usize;
+        let demand = outstanding.max(sizes.waiting + sizes.bootstrapping);
+        self.receive_target = Some(demand - BLOCK_BATCH);
+        demand > sizes.waiting
+    }
+
+    pub(super) fn tail_ready(&self, waiting: usize) -> bool {
+        self.receive_target.is_some_and(|target| waiting >= target)
     }
 
     pub(super) fn forwarded(&mut self) {
@@ -396,6 +422,25 @@ mod tests {
         assert!(!b.opening_has_tail(&wave(9, 0, 1, 0)));
         b.admit(512);
         assert!(!b.opening_has_tail(&wave(16, 0, 0, 0)));
+    }
+
+    #[test]
+    fn receive_budget_is_shared_by_the_wave_and_rearmed_after_drain() {
+        let mut b = Burst::default();
+        b.admit(1024);
+        assert!(b.reserve_tail(&wave(8, 4, 0, 0), || Some(32)));
+        assert!(!b.tail_ready(23));
+        assert!(b.tail_ready(24));
+        b.forwarded();
+        assert!(!b.reserve_tail(&wave(24, 0, 0, 0), || panic!()));
+        b.decide(Instant::now(), &wave(0, 0, 0, 0));
+        b.admit(1024);
+        assert!(b.reserve_tail(&wave(9, 3, 0, 0), || None));
+        assert!(b.tail_ready(4));
+        let mut ready = Burst::default();
+        ready.admit(1024);
+        assert!(!ready.reserve_tail(&wave(16, 0, 0, 0), || Some(12)));
+        assert!(!ready.reserve_tail(&wave(16, 0, 0, 0), || panic!()));
     }
 
     #[test]

@@ -1859,13 +1859,19 @@ impl<D: DataPlane, F: Frontend> EventLoop<D, F> {
                 .in_flight
                 .front()
                 .is_some_and(|flight| self.data_plane.launch_pending(&flight.pending));
-            if self
-                .replica_any(stop || !launching || started.elapsed() >= Duration::from_millis(96))?
-            {
-                if self.owns_frontend() {
-                    let sizes = self.scheduler.sizes();
+            let sizes = self.owns_frontend().then(|| self.scheduler.sizes());
+            let caught_up = sizes.as_ref().is_some_and(|s| {
+                self.burst
+                    .as_ref()
+                    .is_some_and(|burst| burst.tail_ready(s.waiting))
+            });
+            if self.replica_any(
+                stop || !launching || caught_up || started.elapsed() >= Duration::from_millis(96),
+            )? {
+                if let Some(sizes) = sizes {
                     tracing::info!(
                         elapsed_us = started.elapsed().as_micros() as u64,
+                        caught_up,
                         ready = sizes.waiting,
                         pending = sizes.bootstrapping,
                         "event=ts_prefill_receive_end"
@@ -5020,7 +5026,7 @@ impl<D: DataPlane, F: Frontend> EventLoop<D, F> {
                 let decision = burst.decide(Instant::now(), &sizes);
                 if self.receive_on_launch
                     && decision == Decision::Admit
-                    && burst.opening_has_tail(&sizes)
+                    && burst.begin_receive(&sizes)
                 {
                     Decision::AdmitAndReceive
                 } else {
