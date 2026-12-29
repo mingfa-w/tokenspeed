@@ -462,8 +462,8 @@ void SchedulerConfig::ValidateCapacityInputs() const {
         throw std::invalid_argument(
             "Scheduler: max_resident_requests must cover max_batch_size and leave room for null and padding rows");
     }
-    if (role != Role::kD && max_resident_requests != max_batch_size) {
-        throw std::invalid_argument("Scheduler: extra resident requests require the decode role");
+    if (role != Role::kD && role != Role::kP && max_resident_requests != max_batch_size) {
+        throw std::invalid_argument("Scheduler: extra resident requests require a disaggregated role");
     }
     if (checkpoint_retention_requests &&
         (*checkpoint_retention_requests < 0 || *checkpoint_retention_requests > kMaxCheckpointRetentionRequests)) {

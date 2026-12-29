@@ -1233,6 +1233,56 @@ fn a_remote_partial_prefix_has_a_live_transfer_destination() {
 }
 
 #[test]
+fn prefill_pipeline_overlaps_plans_without_publishing_unfinished_pages() {
+    interpreter();
+    let code = pd_scheduler("P")
+        .replace("max_resident_requests = 8", "max_resident_requests = 3")
+        .replace("max_batch_size = 8", "max_batch_size = 1");
+    let mut scheduler = Python::attach(|py| Scheduler::from_python(&run(py, &code)).unwrap());
+    for (i, rid) in ["a", "b", "c", "d"].iter().enumerate() {
+        scheduler
+            .submit_requests(&[spec(rid, vec![i as i32 + 1, 5])])
+            .unwrap();
+        scheduler
+            .advance(&[event(ForwardEventKind::PdBootstrapped, rid, vec![])])
+            .unwrap();
+    }
+    let a = scheduler.next_execution_plan(true, false);
+    let b = scheduler.next_execution_plan(true, false);
+    assert_eq!(a.forward_transfer().unwrap().request_ids, ["a"]);
+    assert_eq!(b.forward_transfer().unwrap().request_ids, ["b"]);
+    assert!(b.remote_decode_transfer().is_none());
+    scheduler
+        .advance(&[event(ForwardEventKind::ExtendResult, "a", vec![42])])
+        .unwrap();
+    let c = scheduler.next_execution_plan(true, false);
+    assert_eq!(c.remote_decode_transfer().unwrap().request_ids, ["a"]);
+    assert_eq!(c.forward_transfer().unwrap().request_ids, ["c"]);
+    let mut slots: Vec<_> = [&a, &b, &c]
+        .iter()
+        .map(|p| p.forward_batches()[0].request_pool_indices[0])
+        .collect();
+    slots.sort_unstable();
+    slots.dedup();
+    assert_eq!(slots.len(), 3);
+    assert_eq!(scheduler.sizes().free_request_slots, 0);
+    let stalled = scheduler.next_execution_plan(true, false);
+    assert!(stalled.forward_batches().iter().all(|b| b.request_ids.is_empty()));
+    assert_eq!(scheduler.sizes().free_request_slots, 0);
+    assert_eq!(scheduler.sizes().waiting, 1);
+    scheduler
+        .advance(&[event(ForwardEventKind::PdSucceeded, "a", vec![])])
+        .unwrap();
+    let d = scheduler.next_execution_plan(true, false);
+    assert_eq!(d.forward_transfer().unwrap().request_ids, ["d"]);
+    assert_eq!(
+        d.forward_batches()[0].request_pool_indices,
+        a.forward_batches()[0].request_pool_indices
+    );
+    assert!(d.remote_decode_transfer().is_none());
+}
+
+#[test]
 fn prefill_handoff_keeps_the_source_slot_until_ack_and_admits_the_next_wave_together() {
     interpreter();
     for handoff in [true, false] {

@@ -1754,6 +1754,28 @@ class HostBootstrap:
             max_resident_requests = (
                 max_batch_size + server_args.disaggregation_decode_extra_slots
             )
+            if (
+                server_args.disaggregation_mode == "prefill"
+                and os.environ.get("TS_DEEPSEEK_V41_PREFILL_PIPELINE") == "1"
+            ):
+                if (
+                    server_args.device != "npu"
+                    or server_args.attention_backend != "deepseek_v41"
+                    or max_batch_size != 8
+                    or server_args.chunked_prefill_size != 8192
+                    or mapping.has_pp
+                    or mapping.attn.dp_size != 1
+                    or in_flight_depth != 0
+                    or os.environ.get("TS_DEEPSEEK_V41_PREFILL_BURST") != "1"
+                ):
+                    raise ValueError(
+                        "Prefill pipeline requires single-replica NPU DeepSeek V4.1 "
+                        "burst scheduling with 8 requests, 8192 tokens and depth zero"
+                    )
+                # Reserve independent rows for the new launch, its predecessor
+                # awaiting completion, and the last committed KV handoff.
+                # Both the device tables and scheduler must use this capacity.
+                max_resident_requests = 3 * max_batch_size
             device = build_device_side(
                 server_args=server_args,
                 model_config=model_config,

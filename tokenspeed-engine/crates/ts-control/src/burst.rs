@@ -31,6 +31,7 @@ use ts_scheduler::SchedulerSizes;
 pub(super) enum Decision {
     Admit,
     AdmitAndReceive,
+    Pipeline,
     Handoff,
     Wait,
 }
@@ -149,6 +150,30 @@ impl Burst {
             && sizes.prefilling + sizes.decoding + sizes.prefill_inflight == 0
             && sizes.waiting >= BLOCK_BATCH
             && sizes.waiting + sizes.bootstrapping > BLOCK_BATCH
+    }
+
+    // Only pipeline independent full blocks. A held forward must drain on
+    // the first round without a full successor, even on cancellation.
+    pub(super) fn pipeline_decision(
+        &self,
+        sizes: &SchedulerSizes,
+        holding: bool,
+    ) -> Option<Decision> {
+        let ready = sizes.waiting
+            >= if holding {
+                BLOCK_BATCH
+            } else {
+                2 * BLOCK_BATCH
+            };
+        if self.cohort == Some(Cohort::Block1024)
+            && ready
+            && sizes.free_request_slots >= BLOCK_BATCH
+            && sizes.free_request_slots + sizes.allocated_request_slots >= 3 * BLOCK_BATCH
+            && sizes.retracted == 0
+        {
+            return Some(Decision::Pipeline);
+        }
+        holding.then_some(Decision::Handoff)
     }
 
     pub(super) fn begin_receive(&mut self, sizes: &SchedulerSizes) -> bool {
@@ -1043,6 +1068,37 @@ mod tests {
             b.forwarded(next);
             assert_eq!(b.decide(t + limit, &wave(8, 16, 0, 0)), Decision::Admit);
         }
+    }
+
+    #[test]
+    fn pipeline_uses_disjoint_slots_and_drains_without_a_successor() {
+        let mut b = Burst::default();
+        b.admit(1024);
+        let mut s = wave(16, 0, 0, 0);
+        assert_eq!(b.pipeline_decision(&s, false), None);
+        s.free_request_slots = 24;
+        assert_eq!(b.pipeline_decision(&s, false), Some(Decision::Pipeline));
+        s.waiting = 15;
+        assert_eq!(b.pipeline_decision(&s, false), None);
+        s.waiting = 8;
+        s.allocated_request_slots = 16;
+        s.free_request_slots = 8;
+        assert_eq!(b.pipeline_decision(&s, true), Some(Decision::Pipeline));
+        s.waiting = 7;
+        s.bootstrapping = 20;
+        assert_eq!(b.pipeline_decision(&s, true), Some(Decision::Handoff));
+        s.waiting = 16;
+        s.free_request_slots = 7;
+        s.allocated_request_slots = 17;
+        assert_eq!(b.pipeline_decision(&s, true), Some(Decision::Handoff));
+        s.free_request_slots = 24;
+        s.allocated_request_slots = 0;
+        s.retracted = 1;
+        assert_eq!(b.pipeline_decision(&s, true), Some(Decision::Handoff));
+        s.retracted = 0;
+        b.admit(512);
+        assert_eq!(b.pipeline_decision(&s, false), None);
+        assert_eq!(b.pipeline_decision(&s, true), Some(Decision::Handoff));
     }
 
     #[test]

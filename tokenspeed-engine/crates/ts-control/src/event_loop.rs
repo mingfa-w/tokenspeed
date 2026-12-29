@@ -845,6 +845,7 @@ pub struct EventLoop<D: DataPlane, F: Frontend> {
     burst: Option<burst::Burst>,
     burst_checked: bool,
     receive_on_launch: bool,
+    prefill_pipeline: bool,
     receive_started: Option<Instant>,
     /// Admissions waiting for their grammars to compile, in arrival order.
     grammar_queue: Vec<(Submission, GrammarKey, Instant)>,
@@ -1003,6 +1004,7 @@ impl<D: DataPlane, F: Frontend> EventLoop<D, F> {
             frontend_wait: IDLE_WAIT,
             burst_checked: false,
             receive_on_launch: false,
+            prefill_pipeline: false,
             receive_started: None,
             burst: (outputs.role() == crate::output::Role::Prefill
                 && ranks.dp.is_none()
@@ -1899,7 +1901,7 @@ impl<D: DataPlane, F: Frontend> EventLoop<D, F> {
                     &mut outputs,
                     &mut released,
                     allow_prefill && decision != burst::Decision::Handoff,
-                    decision == burst::Decision::AdmitAndReceive,
+                    decision,
                 )?;
             }
             self.poll_transfers(&mut events, &mut outputs, &mut released)?;
@@ -2028,7 +2030,7 @@ impl<D: DataPlane, F: Frontend> EventLoop<D, F> {
         outputs: &mut Vec<StreamedOutput>,
         released: &mut Vec<String>,
         allow_prefill: bool,
-        receive_during_launch: bool,
+        decision: burst::Decision,
     ) -> Result<bool, LoopError> {
         let _span = profile::span("EventLoop::plan_and_dispatch");
         if let Some(rid) = self.permit_probe_round(released)? {
@@ -2281,7 +2283,21 @@ impl<D: DataPlane, F: Frontend> EventLoop<D, F> {
 
         // Commit from the head once the queue exceeds the depth; a round with
         // no new work drains fully so results never wait on future traffic.
-        let depth = if has_forward {
+        // Queue one independent successor on the existing forward FIFO.
+        // Commit the oldest result before its KV handoff can be planned.
+        // Cache hits, chunk splits and copy dependencies drain immediately.
+        let pipeline = decision == burst::Decision::Pipeline
+            && queued
+            && self.copies_confirmed_at.is_none()
+            && self.in_flight.back().is_some_and(|f| {
+                f.batch.num_extends == 8 && f.batch.input_lengths.as_slice() == [1024; 8]
+            });
+        let depth = if pipeline {
+            if self.owns_frontend() {
+                tracing::info!(pending = self.in_flight.len(), "event=ts_prefill_pipeline");
+            }
+            1
+        } else if has_forward {
             self.config.in_flight_depth
         } else {
             0
@@ -2293,7 +2309,7 @@ impl<D: DataPlane, F: Frontend> EventLoop<D, F> {
         {
             self.finish_transfers_before_commit(events, released)?;
         }
-        if receive_during_launch
+        if decision == burst::Decision::AdmitAndReceive
             && !self.replica_any(!queued || *stop || self.copies_confirmed_at.is_some())?
         {
             debug_assert_eq!(self.in_flight.len(), 1);
@@ -5014,7 +5030,12 @@ impl<D: DataPlane, F: Frontend> EventLoop<D, F> {
             }
             self.receive_on_launch =
                 owner && std::env::var("TS_DEEPSEEK_V41_PREFILL_RECEIVE").as_deref() == Ok("1");
-            tracing::info!("short prefill batching enabled");
+            self.prefill_pipeline =
+                owner && std::env::var("TS_DEEPSEEK_V41_PREFILL_PIPELINE").as_deref() == Ok("1");
+            tracing::info!(
+                pipeline = self.prefill_pipeline,
+                "short prefill batching enabled"
+            );
         }
         let local = match (sizes, &mut self.burst) {
             (Some(sizes), Some(burst))
@@ -5024,21 +5045,30 @@ impl<D: DataPlane, F: Frontend> EventLoop<D, F> {
                         .as_ref()
                         .is_none_or(|health| health.active.is_none()) =>
             {
-                let now = Instant::now();
-                let followup = self
-                    .receive_on_launch
-                    .then(|| burst.after_partial(now, &sizes))
+                let pipeline = self
+                    .prefill_pipeline
+                    .then(|| burst.pipeline_decision(&sizes, !self.in_flight.is_empty()))
                     .flatten();
-                let decision = followup.unwrap_or_else(|| burst.decide(now, &sizes));
-                if self.receive_on_launch
-                    && decision == Decision::Admit
-                    && burst.begin_receive(&sizes)
-                {
-                    Decision::AdmitAndReceive
-                } else {
+                if let Some(decision) = pipeline {
                     decision
+                } else {
+                    let now = Instant::now();
+                    let followup = self
+                        .receive_on_launch
+                        .then(|| burst.after_partial(now, &sizes))
+                        .flatten();
+                    let decision = followup.unwrap_or_else(|| burst.decide(now, &sizes));
+                    if self.receive_on_launch
+                        && decision == Decision::Admit
+                        && burst.begin_receive(&sizes)
+                    {
+                        Decision::AdmitAndReceive
+                    } else {
+                        decision
+                    }
                 }
             }
+            _ if self.prefill_pipeline && !self.in_flight.is_empty() => Decision::Handoff,
             _ => Decision::Admit,
         };
         if self.ranks.replica.size() == 1 {
@@ -5052,6 +5082,7 @@ impl<D: DataPlane, F: Frontend> EventLoop<D, F> {
                 i64::from(local == Decision::Wait),
                 i64::from(local == Decision::Handoff),
                 i64::from(local == Decision::AdmitAndReceive),
+                i64::from(local == Decision::Pipeline),
             ],
             Reduce::Max,
         )?;
@@ -5061,6 +5092,8 @@ impl<D: DataPlane, F: Frontend> EventLoop<D, F> {
             Decision::Handoff
         } else if vote[2] != 0 {
             Decision::AdmitAndReceive
+        } else if vote[3] != 0 {
+            Decision::Pipeline
         } else {
             Decision::Admit
         })

@@ -386,3 +386,23 @@ and applies the results once before scheduling a partial forward. Look for
 This does not extend isolated requests, partial admissions, mixed prompts or
 KV handoff. A bootstrap-only status vote skips the retirement lock and scratch
 vector. Terminal transfers still require the replica-wide retirement check.
+
+### Pipelining full Prefill blocks
+
+On the DeepSeek V4.1 NPU Prefill role set
+`TS_DEEPSEEK_V41_PREFILL_PIPELINE=1` together with
+`TS_DEEPSEEK_V41_PREFILL_BURST=1` for the single-replica, PP=1 setup
+with eight sequences and an 8192-token chunk. Keep the generic overlap
+schedule disabled. Leave the pipeline flag unset to use the normal
+resident capacity and synchronous commit.
+
+The scheduler and device request tables reserve three batches of rows
+for the next launch, the pending result and the outstanding KV handoff.
+The per-forward limit stays at eight requests. Once two full groups of
+fresh 1024-token prompts are ready, the controller may enqueue a
+successor on the same execution FIFO while awaiting the preceding
+result. The issue thread can prepare metadata and enqueue device work
+without waiting for the preceding host commit. All ranks vote on the
+same action. KV publication still requires the result, and the source
+row stays pinned through transfer acknowledgement. A short queue drains
+the pending result without waiting for future traffic.
