@@ -233,14 +233,24 @@ For the 1024-token cohort, the owner compares the free request slots with
 the next wave (waiting plus bootstrapping, capped at eight). If at least
 two prompts are queued, they would not fit, and all resident prompts have
 completed their forwards, P plans the outgoing KV with `allow_prefill=false`.
-P keeps polling for arrivals and completions for up to 4 ms from the KV
-submission. Partial acknowledgments do not reset the deadline. A new
+P keeps polling for arrivals and completions for up to 4 ms from KV
+submission while fewer than eight are ready. When eight or more are
+ready, the limit is 12 ms from that same submission. This gives the last
+acknowledgments time to free a full group without splitting a ready batch.
+Partial acknowledgments do not reset the deadline. A new
 forward ends the previous window even if it ran after a timeout with
 some slots still pinned. Its KV send gets its own window. Having enough
 slots ends the slot wait immediately. The ordinary arrival window still
 applies to an incomplete wave. A slow transfer stays pinned after the
 deadline and the scheduler may use the other slots. No page or slot is
 freed before the usual acknowledgment and round-tail feedback.
+
+With launch-time receive enabled, a partial 1024-token forward arms one
+follow-up pressure check. If fewer than eight are ready and the sidecar
+reports at least 16 active requests, give the next group up to 48 ms
+from that check to reach eight. Continue planning KV handoff and polling
+completions during the wait. Progress does not extend the deadline. An
+idle opening singleton still runs immediately.
 
 The prefill count includes completed prompts awaiting their handoff.
 When all 32 are complete and 1–31 new short prompts are ready, the
