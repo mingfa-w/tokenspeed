@@ -2251,6 +2251,7 @@ impl<D: DataPlane, F: Frontend> EventLoop<D, F> {
                 // The batch itself waits for its commit: nothing below reads it.
                 let batch = forward.take().expect("a pending forward has a batch");
                 let input_logprobs = logprobs.and_then(|plan| plan.input);
+                let rows = batch.request_ids.len();
                 self.in_flight.push_back(InFlight {
                     batch,
                     input_logprobs,
@@ -2265,7 +2266,7 @@ impl<D: DataPlane, F: Frontend> EventLoop<D, F> {
                 });
                 self.forwards_dispatched += 1;
                 if let Some(burst) = &mut self.burst {
-                    burst.forwarded();
+                    burst.forwarded(rows);
                 }
                 forwarded = true;
                 queued = true;
@@ -5023,7 +5024,12 @@ impl<D: DataPlane, F: Frontend> EventLoop<D, F> {
                         .as_ref()
                         .is_none_or(|health| health.active.is_none()) =>
             {
-                let decision = burst.decide(Instant::now(), &sizes);
+                let now = Instant::now();
+                let followup = self
+                    .receive_on_launch
+                    .then(|| burst.after_partial(now, &sizes))
+                    .flatten();
+                let decision = followup.unwrap_or_else(|| burst.decide(now, &sizes));
                 if self.receive_on_launch
                     && decision == Decision::Admit
                     && burst.begin_receive(&sizes)

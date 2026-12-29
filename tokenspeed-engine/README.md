@@ -351,6 +351,14 @@ a stop is requested or 96 ms
 elapse. The deadline bounds the admission window, not device execution.
 The default is off.
 
+For 1K prompts the burst policy allows up to 12 ms from KV submission
+to recover slots when a full group of eight is already ready. Partial
+groups retain the 4 ms limit. With launch-time receive enabled, the
+first partial dispatch also arms a single ingress check for the next
+group. At least 16 active requests in a fresh snapshot permit up to
+48 ms to fill that group. KV handoff and polling continue throughout.
+An isolated opening request pays no additional wait.
+
 ### Prefill query sharding
 
 Each eager NPU executor retains one immutable QCP row map for repeated

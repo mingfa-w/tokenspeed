@@ -37,15 +37,17 @@ pub(super) enum Decision {
 
 const BLOCK_BATCH: usize = 8;
 const SLOT_BUDGET: Duration = Duration::from_millis(4);
+const FULL_SLOT_BUDGET: Duration = Duration::from_millis(12);
 const FULL_BATCH: usize = 32;
 const HANDOFF_BUDGET: Duration = Duration::from_millis(8);
 
 const SMALL_BOOTSTRAP_LIMIT: Duration = Duration::from_millis(24);
+const FOLLOWUP_LIMIT: Duration = Duration::from_millis(48);
 const PRESSURE_CHECK: Duration = Duration::from_millis(36);
 const FIRST_BATCH_LIMIT: Duration = Duration::from_millis(96);
 const MAX_HINT_AGE_NS: u64 = 100_000_000;
 
-// Sample only on the frontend owner before the first forward.
+// Sample only on the frontend owner, at bounded admission transitions.
 // The local sidecar publishes CLOCK_MONOTONIC ns and its active count
 // in one pwrite. Missing, short or stale snapshots convey no pressure.
 fn read_active(path: &Path, now_ns: u64) -> Option<u64> {
@@ -83,6 +85,8 @@ struct Opening {
 pub(super) struct Burst {
     // Frontend owner only. Reset with the rest of the cohort when it drains.
     receive_target: Option<usize>,
+    followup_probe: bool,
+    followup_start: Option<Instant>,
     opening_checked: bool,
     opening: Option<Opening>,
     since: Option<Instant>,
@@ -158,12 +162,66 @@ impl Burst {
         self.receive_target.is_some_and(|target| waiting >= target)
     }
 
-    pub(super) fn forwarded(&mut self) {
+    pub(super) fn forwarded(&mut self, rows: usize) {
+        self.followup_probe = rows < BLOCK_BATCH && self.cohort == Some(Cohort::Block1024);
+        self.followup_start = None;
         // A timeout can admit a partial forward without ever seeing an
         // empty pool. Its eventual handoff must get its own deadline.
         self.draining_since = None;
         self.opening_checked = true;
         self.opening = None;
+    }
+
+    // A first singleton can precede the rest of a burst by an entire
+    // forward. Re-sample only after a partial dispatch. Never delay a
+    // singleton on speculation or hold up the preceding KV submission.
+    pub(super) fn followup(
+        &mut self,
+        now: Instant,
+        sizes: &SchedulerSizes,
+        snapshot: impl FnOnce() -> Option<u64>,
+    ) -> Option<Decision> {
+        if self.cohort != Some(Cohort::Block1024)
+            || sizes.waiting >= BLOCK_BATCH
+            || sizes.prefilling + sizes.decoding != sizes.prefill_inflight
+        {
+            self.followup_probe = false;
+            self.followup_start = None;
+            return None;
+        }
+        if sizes.waiting == 0 {
+            if sizes.bootstrapping == 0 && sizes.prefill_inflight == 0 {
+                self.followup_start = None;
+                self.followup_probe = false;
+            }
+            return None;
+        }
+        if std::mem::take(&mut self.followup_probe) {
+            let active = snapshot().unwrap_or(0);
+            if active >= (2 * BLOCK_BATCH) as u64 {
+                self.followup_start = Some(now);
+                tracing::info!(active, ready = sizes.waiting, "event=ts_partial_window");
+            }
+        }
+        let start = self.followup_start?;
+        if now.duration_since(start) >= FOLLOWUP_LIMIT {
+            self.followup_start = None;
+            self.since = None;
+            return Some(Decision::Admit);
+        }
+        Some(if sizes.prefilling > 0 {
+            Decision::Handoff
+        } else {
+            Decision::Wait
+        })
+    }
+
+    pub(super) fn after_partial(
+        &mut self,
+        now: Instant,
+        sizes: &SchedulerSizes,
+    ) -> Option<Decision> {
+        self.followup(now, sizes, ingress_active)
     }
 
     // Only an idle replica can spend this budget. Keep the same deadline
@@ -254,7 +312,14 @@ impl Burst {
             && sizes.prefill_inflight > 0
             && sizes.prefill_inflight == sizes.prefilling + sizes.decoding
         {
-            if now.duration_since(*self.draining_since.get_or_insert(now)) < SLOT_BUDGET {
+            // A split costs another forward even when all eight bootstraps
+            // are ready. Give only complete groups more time to collect acks.
+            let budget = if sizes.waiting >= BLOCK_BATCH {
+                FULL_SLOT_BUDGET
+            } else {
+                SLOT_BUDGET
+            };
+            if now.duration_since(*self.draining_since.get_or_insert(now)) < budget {
                 return if sizes.prefilling > 0 {
                     Decision::Handoff
                 } else {
@@ -292,7 +357,11 @@ impl Burst {
     ) -> bool {
         if prefilling == 0 || ready + pending == 0 {
             let busy = prefilling + decoding + prefill_inflight != 0;
+            let probe = self.followup_probe;
             let hold = self.hold(now, ready, pending);
+            self.followup_probe |= busy && probe;
+            // A transfer-only tick may reset the cohort before the next
+            // admission. Preserve its one-shot probe until the handoff drains.
             self.opening_checked |= busy;
             return hold;
         }
@@ -411,6 +480,57 @@ mod tests {
     }
 
     #[test]
+    fn split_head_sends_kv_then_collects_an_advertised_followup() {
+        let mut b = Burst::default();
+        let t = Instant::now();
+        b.admit(1024);
+        assert_eq!(b.followup(t, &wave(1, 0, 0, 0), || panic!()), None);
+        b.forwarded(1);
+        assert_eq!(
+            b.followup(t, &wave(2, 1, 1, 0), || Some(31)),
+            Some(Decision::Handoff)
+        );
+        assert_eq!(
+            b.followup(t, &wave(2, 1, 0, 1), || panic!()),
+            Some(Decision::Wait)
+        );
+        assert_eq!(
+            b.followup(t, &wave(7, 3, 0, 0), || panic!()),
+            Some(Decision::Wait)
+        );
+        assert_eq!(b.followup(t, &wave(8, 2, 0, 0), || panic!()), None);
+        assert_eq!(b.followup(t, &wave(1, 2, 0, 0), || panic!()), None);
+    }
+
+    #[test]
+    fn followup_is_bounded_by_one_deadline_and_requires_pressure() {
+        let t = Instant::now();
+        for active in [None, Some(1), Some(8), Some(15)] {
+            let mut b = Burst::default();
+            b.admit(1024);
+            b.forwarded(2);
+            assert_eq!(b.followup(t, &wave(1, 0, 0, 0), || active), None);
+            assert_eq!(b.followup(t, &wave(3, 0, 0, 0), || panic!()), None);
+        }
+        let mut b = Burst::default();
+        b.admit(1024);
+        b.forwarded(1);
+        b.decide(t, &wave(0, 0, 0, 1));
+        b.admit(1024);
+        assert_eq!(
+            b.followup(t, &wave(2, 0, 0, 0), || Some(32)),
+            Some(Decision::Wait)
+        );
+        assert_eq!(
+            b.followup(t + FOLLOWUP_LIMIT, &wave(4, 2, 0, 0), || panic!()),
+            Some(Decision::Admit)
+        );
+        b.forwarded(3);
+        b.admit(513);
+        assert_eq!(b.followup(t, &wave(4, 4, 0, 0), || panic!()), None);
+    }
+
+    #[test]
     fn receive_only_while_opening_a_full_one_k_wave_with_a_tail() {
         let mut b = Burst::default();
         b.admit(1024);
@@ -431,7 +551,7 @@ mod tests {
         assert!(b.reserve_tail(&wave(8, 4, 0, 0), || Some(32)));
         assert!(!b.tail_ready(23));
         assert!(b.tail_ready(24));
-        b.forwarded();
+        b.forwarded(BLOCK_BATCH);
         assert!(!b.reserve_tail(&wave(24, 0, 0, 0), || panic!()));
         b.decide(Instant::now(), &wave(0, 0, 0, 0));
         b.admit(1024);
@@ -515,7 +635,7 @@ mod tests {
                 b.decide(t + Duration::from_millis(ms), &wave(6, 1, 0, 0)),
                 Decision::Admit
             );
-            b.forwarded();
+            b.forwarded(BLOCK_BATCH);
             b.decide(t, &wave(0, 0, 0, 6));
             b.admit(1024);
             assert_eq!(b.opening_decision(t, &wave(1, 0, 0, 0), || panic!()), None);
@@ -612,11 +732,14 @@ mod tests {
         let later = t + Duration::from_millis(3);
         assert_eq!(b.decide(later, &wave(15, 0, 0, 4)), Decision::Wait);
         assert_eq!(
-            b.decide(t + SLOT_BUDGET, &wave(16, 0, 0, 1)),
+            b.decide(t + FULL_SLOT_BUDGET, &wave(16, 0, 0, 1)),
             Decision::Admit
         );
         assert_eq!(
-            b.decide(t + Duration::from_millis(8), &wave(17, 0, 0, 1)),
+            b.decide(
+                t + FULL_SLOT_BUDGET + Duration::from_millis(1),
+                &wave(17, 0, 0, 1)
+            ),
             Decision::Admit
         );
     }
@@ -632,13 +755,30 @@ mod tests {
         assert_eq!(b.decide(t + SLOT_BUDGET, &wave(8, 0, 0, 4)), Decision::Wait);
         assert_eq!(
             b.decide(sent + SLOT_BUDGET, &wave(8, 0, 0, 3)),
+            Decision::Wait
+        );
+        assert_eq!(
+            b.decide(sent + FULL_SLOT_BUDGET, &wave(8, 0, 0, 3)),
             Decision::Admit
         );
-        b.forwarded();
+        b.forwarded(BLOCK_BATCH);
         let next = t + Duration::from_millis(120);
         assert_eq!(b.decide(next, &wave(9, 0, 5, 0)), Decision::Handoff);
         b.sent(next);
         assert_eq!(b.decide(next, &wave(9, 0, 0, 3)), Decision::Wait);
+    }
+
+    #[test]
+    fn partial_ready_group_keeps_short_slot_deadline() {
+        let mut b = Burst::default();
+        b.admit(1024);
+        let t = Instant::now();
+        b.sent(t);
+        assert_eq!(b.decide(t, &wave(4, 0, 6, 0)), Decision::Handoff);
+        assert_eq!(
+            b.decide(t + SLOT_BUDGET, &wave(4, 0, 6, 0)),
+            Decision::Admit
+        );
     }
 
     #[test]
@@ -771,7 +911,7 @@ mod tests {
         for ready in [7, 8] {
             let mut b = Burst::default();
             b.admit(1024);
-            b.forwarded();
+            b.forwarded(BLOCK_BATCH);
             let t = Instant::now();
             assert_eq!(b.decide(t, &wave(3, 5, 0, 0)), Decision::Wait);
             let later = t + Duration::from_millis(19);
