@@ -22,6 +22,8 @@
 
 from __future__ import annotations
 
+import logging
+import os
 import time
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any
@@ -29,6 +31,8 @@ from typing import TYPE_CHECKING, Any
 import torch
 
 from tokenspeed.runtime.utils.common import copy_to_cpu_non_blocking
+
+_TRACE_PREFILL_SYNC = os.getenv("TS_DEEPSEEK_V41_PREFILL_TIMING") == "1"
 
 if TYPE_CHECKING:
     from tokenspeed.runtime.execution._draft_overlap import RoundFence
@@ -455,7 +459,14 @@ class ModelExecutionResult:
         if self.copy_event is None:
             raise RuntimeError("copy_event is required before synchronizing results.")
         if _is_npu_event(self.copy_event):
+            start = time.monotonic_ns() if _TRACE_PREFILL_SYNC else 0
             _poll_npu_event(self.copy_event)
+            if _TRACE_PREFILL_SYNC and torch.npu.current_device() == 0:
+                logging.getLogger(__name__).info(
+                    "event=ts_prefill_sync wait_us=%d end_ns=%d",
+                    (time.monotonic_ns() - start) // 1000,
+                    time.time_ns(),
+                )
         else:
             self.copy_event.synchronize()
         self._synced = True

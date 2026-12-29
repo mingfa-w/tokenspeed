@@ -1046,25 +1046,41 @@ class DeepseekV41AttentionBackend(AttentionBackend):
         self._prefill_spans = tuple(spans)
         if total > self.spec.max_query_tokens:
             raise ValueError("V4.1 forward exceeds budgeted query workspace")
-        lengths = self._upload_int64(counts)
-        requests = torch.repeat_interleave(
-            torch.arange(bs, device=self.device), lengths, output_size=total
-        )
-        starts = lengths.cumsum(0) - lengths
-        prefix = torch.cat(
-            (
-                extend_prefix_lens[:num_extends],
-                seq_lens[num_extends:bs].clamp_min(width) - width,
+        if (
+            query_shard is not None
+            and bs == num_extends
+            and bs > 1
+            and total <= 8192
+            and len(set(counts)) == 1
+            and not any(prefixes)
+            and not any(replays)
+            and torch.device(self.device).type == "npu"
+        ):
+            # Uniform, prefix-free batches need no device lengths, cumsum
+            # or gather. Use the actual prefix below for all other layouts.
+            requests = torch.arange(bs, device=self.device).repeat_interleave(counts[0])
+            positions = torch.arange(counts[0], device=self.device).repeat(bs)
+            seq_lens = seq_lens[:bs].clone()
+        else:
+            lengths = self._upload_int64(counts)
+            requests = torch.repeat_interleave(
+                torch.arange(bs, device=self.device), lengths, output_size=total
             )
-        ).to(torch.int64)
-        positions = (
-            torch.arange(total, device=self.device)
-            - starts[requests]
-            + prefix[requests]
-        )
-        seq_lens = torch.cat(
-            (seq_lens[:num_extends], seq_lens[num_extends:bs].clamp_min(width))
-        )
+            starts = lengths.cumsum(0) - lengths
+            prefix = torch.cat(
+                (
+                    extend_prefix_lens[:num_extends],
+                    seq_lens[num_extends:bs].clamp_min(width) - width,
+                )
+            ).to(torch.int64)
+            positions = (
+                torch.arange(total, device=self.device)
+                - starts[requests]
+                + prefix[requests]
+            )
+            seq_lens = torch.cat(
+                (seq_lens[:num_extends], seq_lens[num_extends:bs].clamp_min(width))
+            )
         tables = {
             gid: t[:bs] for gid, t in block_tables.items() if gid in V41_GROUP_GEOMETRY
         }

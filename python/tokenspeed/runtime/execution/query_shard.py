@@ -502,3 +502,38 @@ __all__ = [
     "scatter_count",
     "zigzag_segment_lengths",
 ]
+
+
+class QueryShardPlanCache:
+    """Last uniform QCP geometry on one executor stream, without request state."""
+
+    def __init__(self):
+        self.clear()
+
+    def clear(self) -> None:
+        self._key = None
+        self._plan = None
+
+    def get(self, *, stream, total_tokens, input_lengths, size, rank, device):
+        lengths = tuple(map(int, input_lengths))
+        # Keep at most one ordinary batch. Avoid pinning a long-context plan
+        # or displacing a hot plan when the scheduler drains a ragged tail.
+        reusable = (
+            stream is not None
+            and 0 < total_tokens <= 8192
+            and len(lengths) > 1
+            and len(set(lengths)) == 1
+        )
+        key = (lengths, total_tokens, size, rank, device, stream)
+        if reusable and self._key == key:
+            return self._plan
+        plan = QueryShardPlan.from_forward(
+            total_tokens=total_tokens,
+            input_lengths=lengths,
+            size=size,
+            rank=rank,
+            device=device,
+        )
+        if reusable:
+            self._key, self._plan = key, plan
+        return plan

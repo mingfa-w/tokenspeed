@@ -101,7 +101,7 @@ from tokenspeed.runtime.execution.prefill_graph import (
     get_prefill_token_buckets,
     narrowing_prefill_model,
 )
-from tokenspeed.runtime.execution.query_shard import QueryShardPlan
+from tokenspeed.runtime.execution.query_shard import QueryShardPlan, QueryShardPlanCache
 from tokenspeed.runtime.execution.runtime_states import RuntimeStates
 from tokenspeed.runtime.execution.slot_state import SlotStateExporter
 from tokenspeed.runtime.execution.tree_spec import TreeSpec, TreeSpecConfig
@@ -976,6 +976,7 @@ class ModelExecutor:
         # themselves.
         self.default_stream = self.device_module.default_stream(self.device)
         self.execution_stream = self.device_module.Stream()
+        self._query_shards = QueryShardPlanCache()
         # Throttles the mm_timing line inside execute_forward_op; the
         # per-round batch lines have their own counter on the control plane.
         self.log_step = 0
@@ -1113,6 +1114,7 @@ class ModelExecutor:
         collection is what actually drops them; without it empty_cache returns
         0.34 GB less on Qwen3-8B.
         """
+        self._query_shards.clear()
         self.forward_step.release_graphs()
         self.prefill_graph.release_graphs()
         if self.drafter is not None:
@@ -3420,7 +3422,16 @@ class ModelExecutor:
                             "query context parallelism shards pure extend "
                             f"forwards; got {bs - num_extends} decode requests"
                         )
-                    query_shard = QueryShardPlan.from_forward(
+                    # Only eager NPU forwards use the execution stream's
+                    # cached maps. Captures must own their index storage.
+                    stream = None
+                    if (
+                        torch.device(self.device).type == "npu"
+                        and not torch.npu.is_current_stream_capturing()
+                    ):
+                        stream = torch.npu.current_stream(self.device)
+                    query_shard = self._query_shards.get(
+                        stream=stream,
                         total_tokens=total_tokens,
                         input_lengths=forward_op.input_lengths[:bs],
                         size=self.config.query_shard_size,

@@ -350,3 +350,11 @@ completion when the advertised tail is ready, any launcher finishes,
 a stop is requested or 96 ms
 elapse. The deadline bounds the admission window, not device execution.
 The default is off.
+
+### Prefill query sharding
+
+Each eager NPU executor retains one immutable QCP row map for repeated
+uniform multi-request batches up to 8192 tokens. The key includes lengths,
+rank, group size, device and execution stream. Graph capture and ragged tails
+build fresh plans. Every forward still prepares live slot and page metadata.
+Releasing graphs also drops the executor's cached map.
