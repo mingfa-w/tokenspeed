@@ -341,14 +341,17 @@ available. It includes polling delay and does not measure wire latency alone.
 ### Receiving requests during Prefill launch
 
 `TS_DEEPSEEK_V41_PREFILL_RECEIVE=1` opts into admission and bootstrap
-polling while the Python worker launches a full opening batch of eight
-1K prompts with another request pending. This requires the existing
+polling while the Python worker launches a batch of 1K prompts.
+This requires the existing
 short-Prefill burst policy, a single Prefill replica without PP or
-storage tiers, and zero scheduling overlap. The replica agrees before
-entering at most one window per burst, does not plan another batch, and resumes ordinary
-completion when the advertised tail is ready, any launcher finishes,
-a stop is requested or 96 ms
-elapse. The deadline bounds the admission window, not device execution.
+storage tiers, and zero scheduling overlap. A full opening batch with
+another request pending can receive its advertised tail once per burst.
+With at least 16 admitted requests and eight bootstraps outstanding,
+subsequent launches and partial batches can also receive until eight
+successors are ready. All slots must be free before dispatch.
+The replica agrees before entering each window and resumes completion
+as soon as the target is ready, any launcher finishes, a stop is
+requested or 96 ms elapse. No new forward is planned inside the window.
 The default is off.
 
 For 1K prompts the burst policy allows up to 12 ms from KV submission
@@ -372,6 +375,11 @@ Releasing graphs also drops the executor's cached map.
 With the short-Prefill burst policy enabled, an idle 1K refill with eight
 admitted prompts and eight free slots waits up to 36 ms for a complete group.
 If only one or two are ready, the budget is 56 ms from the same first wait.
+Once at least 16 prompts are admitted with eight or more still bootstrapping,
+the refill uses a 12 ms probe instead of the speculative follow-up. If the
+ready count grows or reaches six, the deadline is 24 ms from the original
+start. New arrivals cannot slide that deadline. The frontend owner reports
+the selected budget in `budget_us`. KV handoff takes precedence.
 A complete group proceeds immediately. At expiry the replica polls transfers
 and applies the results once before scheduling a partial forward. Look for
 `ts_prefill_refill_poll` to distinguish these checks from full dispatches.

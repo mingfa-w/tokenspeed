@@ -47,6 +47,8 @@ const PRESSURE_CHECK: Duration = Duration::from_millis(36);
 // One additional decode step is cheaper than a singleton forward, but only
 // when a full block has actually arrived and most handshakes are outstanding.
 const REFILL_LIMIT: Duration = Duration::from_millis(56);
+const DEEP_PROBE: Duration = Duration::from_millis(12);
+const DEEP_LIMIT: Duration = Duration::from_millis(24);
 const FIRST_BATCH_LIMIT: Duration = Duration::from_millis(96);
 const MAX_HINT_AGE_NS: u64 = 100_000_000;
 
@@ -91,6 +93,7 @@ pub(super) struct Burst {
     followup_probe: bool,
     followup_start: Option<Instant>,
     refill_polled: bool,
+    deep_initial_ready: Option<usize>,
     opening_checked: bool,
     opening: Option<Opening>,
     since: Option<Instant>,
@@ -131,8 +134,14 @@ impl Burst {
         self.draining_since = Some(now);
     }
 
-    // Only overlap ingress for a full opening batch with a known tail.
-    // A singleton, a refill, or a mixed cohort must not pay for polling.
+    // Count admitted requests only. A sidecar hint can include the current
+    // batch and cannot establish that another whole batch is bootstrapping.
+    fn deep_queue(&self, sizes: &SchedulerSizes) -> bool {
+        self.cohort == Some(Cohort::Block1024)
+            && sizes.bootstrapping >= BLOCK_BATCH
+            && sizes.waiting + sizes.bootstrapping >= 2 * BLOCK_BATCH
+    }
+
     pub(super) fn opening_has_tail(&self, sizes: &SchedulerSizes) -> bool {
         self.cohort == Some(Cohort::Block1024)
             && sizes.allocated_request_slots == 0
@@ -152,7 +161,19 @@ impl Burst {
         snapshot: impl FnOnce() -> Option<u64>,
     ) -> bool {
         if self.receive_target.is_some() || !self.opening_has_tail(sizes) {
-            return false;
+            // Keep accepting manifests during a partial launch instead of
+            // repeatedly blocking on completion with the next batch empty.
+            // Never open another window with a full successor already ready.
+            if !self.deep_queue(sizes)
+                || !(1..2 * BLOCK_BATCH).contains(&sizes.waiting)
+                || sizes.allocated_request_slots != 0
+                || sizes.free_request_slots < BLOCK_BATCH
+                || sizes.prefilling + sizes.decoding + sizes.prefill_inflight != 0
+            {
+                return false;
+            }
+            self.receive_target = Some(BLOCK_BATCH);
+            return true;
         }
         // Pressure and admitted requests overlap. Never add the two counts.
         // If the snapshot has expired we can still progress known bootstraps.
@@ -168,6 +189,7 @@ impl Burst {
 
     pub(super) fn forwarded(&mut self, rows: usize) {
         self.refill_polled = false;
+        self.deep_initial_ready = None;
         self.since = None;
         self.followup_probe = rows < BLOCK_BATCH && self.cohort == Some(Cohort::Block1024);
         self.followup_start = None;
@@ -201,6 +223,15 @@ impl Burst {
                 self.followup_probe = false;
             }
             return None;
+        }
+        if self.deep_queue(sizes) {
+            // The admitted queue supersedes the speculative follow-up.
+            // Submit completed KV first, then let decide() own the budget.
+            self.followup_probe = false;
+            if let Some(start) = self.followup_start.take() {
+                self.since.get_or_insert(start);
+            }
+            return (sizes.prefilling > 0).then_some(Decision::Handoff);
         }
         if std::mem::take(&mut self.followup_probe) {
             let active = snapshot().unwrap_or(0);
@@ -347,7 +378,16 @@ impl Burst {
         {
             let since = *self.since.get_or_insert(now);
             let elapsed = now.duration_since(since);
-            let limit = if ready <= 2 {
+            let limit = if self.deep_queue(sizes) || self.deep_initial_ready.is_some() {
+                let initial = *self.deep_initial_ready.get_or_insert(ready);
+                // Permit one more probe if the group has grown or is
+                // nearly complete. Both windows use the original start.
+                if ready > initial || ready >= BLOCK_BATCH - 2 {
+                    DEEP_LIMIT
+                } else {
+                    DEEP_PROBE
+                }
+            } else if ready <= 2 {
                 REFILL_LIMIT
             } else {
                 PRESSURE_CHECK
@@ -358,6 +398,7 @@ impl Burst {
                     tracing::info!(
                         ready,
                         pending,
+                        budget_us = limit.as_micros() as u64,
                         waited_us = elapsed.as_micros() as u64,
                         "event=ts_prefill_refill_poll"
                     );
@@ -368,6 +409,7 @@ impl Burst {
             return Decision::Admit;
         }
         self.refill_polled = false;
+        self.deep_initial_ready = None;
         if self.defer(
             now,
             ready,
@@ -943,6 +985,64 @@ mod tests {
         assert!(!b.defer(t + Duration::from_millis(36), 7, 1, 0, 0, 0));
         assert!(!b.defer(t, 8, 1, 0, 0, 0));
         assert!(!b.defer(t, 1, 7, 32, 0, 32));
+    }
+
+    #[test]
+    fn deep_partial_receives_only_until_the_next_block_is_ready() {
+        let mut b = Burst::default();
+        b.admit(1024);
+        assert!(!b.reserve_tail(&wave(2, 13, 0, 0), || panic!()));
+        assert!(!b.reserve_tail(&wave(2, 20, 1, 0), || panic!()));
+        assert!(b.reserve_tail(&wave(2, 14, 0, 0), || panic!()));
+        b.forwarded(2);
+        assert!(!b.tail_ready(7));
+        assert!(b.tail_ready(8));
+        assert!(b.reserve_tail(&wave(8, 12, 0, 0), || panic!()));
+        b.forwarded(8);
+        assert!(!b.reserve_tail(&wave(16, 20, 0, 0), || panic!()));
+        assert!(!b.reserve_tail(&wave(9, 7, 0, 0), || panic!()));
+        b.admit(512);
+        assert!(!b.reserve_tail(&wave(3, 24, 0, 0), || panic!()));
+    }
+
+    #[test]
+    fn deep_refill_polls_once_and_reuses_the_original_deadline() {
+        let t = Instant::now();
+        for (initial, next, limit) in [(1, 1, DEEP_PROBE), (2, 3, DEEP_LIMIT), (6, 6, DEEP_LIMIT)] {
+            let mut b = Burst::default();
+            b.admit(1024);
+            b.forwarded(2);
+            let first = wave(initial, 21, 0, 0);
+            let later = wave(next, 20, 0, 0);
+            assert_eq!(b.followup(t, &first, || panic!()), None);
+            assert_eq!(b.decide(t, &first), Decision::Wait);
+            assert_eq!(
+                b.decide(t + limit - Duration::from_micros(1), &later),
+                Decision::Wait
+            );
+            assert_eq!(b.decide(t + limit, &later), Decision::Wait);
+            assert_eq!(b.decide(t + limit, &later), Decision::Admit);
+            b.forwarded(next);
+            assert_eq!(b.decide(t + limit, &wave(8, 16, 0, 0)), Decision::Admit);
+        }
+    }
+
+    #[test]
+    fn deep_followup_hands_off_kv_and_does_not_restart_after_cancellation() {
+        let t = Instant::now();
+        let mut b = Burst::default();
+        b.admit(1024);
+        b.forwarded(2);
+        assert_eq!(
+            b.followup(t, &wave(3, 16, 2, 0), || panic!()),
+            Some(Decision::Handoff)
+        );
+        assert_eq!(b.followup(t, &wave(3, 16, 0, 2), || panic!()), None);
+        assert_eq!(b.decide(t, &wave(3, 16, 0, 0)), Decision::Wait);
+        assert_eq!(b.decide(t + DEEP_PROBE, &wave(3, 6, 0, 0)), Decision::Wait);
+        assert_eq!(b.decide(t + DEEP_PROBE, &wave(3, 6, 0, 0)), Decision::Admit);
+        b.forwarded(3);
+        assert_eq!(b.decide(t + DEEP_PROBE, &wave(1, 0, 0, 0)), Decision::Admit);
     }
 
     #[test]
