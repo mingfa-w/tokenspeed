@@ -160,24 +160,78 @@ fn decode_rows(bytes: &[u8]) -> Option<Vec<Vec<i32>>> {
 const IDLE_WAIT: Duration = Duration::from_millis(10);
 
 // A rank waiting for KV cannot wake peers sleeping on their own frontend.
-// Use the previous DP vote so all idle peers poll promptly until the last
-// request drains. This does not change the idle/stop convergence predicates.
-fn decode_idle_wait(enabled: bool, idle: bool, rows: &[Vec<i64>]) -> Duration {
-    if enabled && idle && rows.iter().any(|row| row[5] != 0) {
-        Duration::from_millis(1)
-    } else {
-        IDLE_WAIT
+// All replicas choose the same timeout from the previous DP vote. No extra
+// collective or per-request timer is needed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum DecodePoll {
+    Disabled,
+    Pending,
+    Sparse,
+}
+
+impl DecodePoll {
+    fn from_setting(setting: Option<&str>) -> Self {
+        match setting {
+            Some("1") => Self::Pending,
+            Some("sparse") => Self::Sparse,
+            _ => Self::Disabled,
+        }
+    }
+
+    fn idle_wait(self, idle: bool, rows: &[Vec<i64>]) -> Duration {
+        if !idle || self == Self::Disabled {
+            return IDLE_WAIT;
+        }
+        match self {
+            Self::Pending if rows.iter().any(|row| row[5] != 0) => Duration::from_millis(1),
+            // Count ranks with work, not requests. Each idle peer can hold
+            // up the next DP round when a small burst is waiting for KV.
+            Self::Sparse => {
+                let live = rows.iter().filter(|row| row[5] != 0).count();
+                if (1..=(rows.len() / 4).max(1)).contains(&live) {
+                    Duration::from_millis(2)
+                } else {
+                    IDLE_WAIT
+                }
+            }
+            _ => IDLE_WAIT,
+        }
     }
 }
 
 #[test]
 fn only_a_pending_decode_shortens_idle_polling() {
     let mut rows = vec![vec![0; 6]; 32];
-    assert_eq!(decode_idle_wait(true, true, &rows), IDLE_WAIT);
+    for poll in [DecodePoll::Pending, DecodePoll::Sparse] {
+        assert_eq!(poll.idle_wait(true, &rows), IDLE_WAIT);
+    }
     rows[13][5] = 1;
-    assert_eq!(decode_idle_wait(true, true, &rows).as_millis(), 1);
-    assert_eq!(decode_idle_wait(false, true, &rows), IDLE_WAIT);
-    assert_eq!(decode_idle_wait(true, false, &rows), IDLE_WAIT);
+    assert_eq!(DecodePoll::Pending.idle_wait(true, &rows).as_millis(), 1);
+    assert_eq!(DecodePoll::Sparse.idle_wait(true, &rows).as_millis(), 2);
+    assert_eq!(DecodePoll::Disabled.idle_wait(true, &rows), IDLE_WAIT);
+    for poll in [DecodePoll::Pending, DecodePoll::Sparse] {
+        assert_eq!(poll.idle_wait(false, &rows), IDLE_WAIT);
+    }
+}
+
+#[test]
+fn sparse_poll_tracks_the_last_dp_vote_and_stops_at_high_load() {
+    let sparse = DecodePoll::from_setting(Some("sparse"));
+    let pending = DecodePoll::from_setting(Some("1"));
+    for setting in [None, Some("0"), Some("invalid")] {
+        assert_eq!(DecodePoll::from_setting(setting), DecodePoll::Disabled);
+    }
+    for world in [2, 4, 8, 16, 32] {
+        let mut rows = vec![vec![0; 6]; world];
+        for k in 1..=world {
+            rows[world - k][5] = 1;
+            let expected = if k <= (world / 4).max(1) { 2 } else { 10 };
+            assert_eq!(sparse.idle_wait(true, &rows).as_millis(), expected);
+            assert_eq!(pending.idle_wait(true, &rows).as_millis(), 1);
+        }
+        rows.iter_mut().for_each(|row| row[5] = 0);
+        assert_eq!(sparse.idle_wait(true, &rows), IDLE_WAIT);
+    }
 }
 
 /// How long the scheduler's active page count is reused before it is taken
@@ -897,7 +951,7 @@ pub struct EventLoop<D: DataPlane, F: Frontend> {
     /// No attention-DP rank had a batch last round, so an idle rank may wait
     /// for requests without holding the others' collectives back.
     dp_idle: bool,
-    decode_poll: bool,
+    decode_poll: DecodePoll,
     frontend_wait: Duration,
     /// Without L3, the forward permission the scheduler last received; it
     /// starts allowed. With L3 every round's tick carries it.
@@ -996,11 +1050,17 @@ impl<D: DataPlane, F: Frontend> EventLoop<D, F> {
             startup_origin: false,
             stopping: false,
             replay_fences_required,
-            decode_poll: outputs.role() == crate::output::Role::Decode
+            decode_poll: if outputs.role() == crate::output::Role::Decode
                 && ranks.dp.is_some()
                 && ranks.pp.is_none()
                 && config.prefill_delay.is_none()
-                && std::env::var("TS_DEEPSEEK_V41_DECODE_POLL").as_deref() == Ok("1"),
+            {
+                DecodePoll::from_setting(
+                    std::env::var("TS_DEEPSEEK_V41_DECODE_POLL").ok().as_deref(),
+                )
+            } else {
+                DecodePoll::Disabled
+            },
             frontend_wait: IDLE_WAIT,
             burst_checked: false,
             receive_on_launch: false,
@@ -4870,7 +4930,10 @@ impl<D: DataPlane, F: Frontend> EventLoop<D, F> {
             let probe = self.scheduler.probe_prefill_gate();
             (probe.wants_prefill, probe.has_decode_work)
         } else {
-            (false, self.decode_poll && self.outputs.num_running() != 0)
+            (
+                false,
+                self.decode_poll != DecodePoll::Disabled && self.outputs.num_running() != 0,
+            )
         };
         let Some(world) = &self.ranks.dp else {
             self.dp_wants_prefill = vec![wants_prefill];
@@ -4907,11 +4970,11 @@ impl<D: DataPlane, F: Frontend> EventLoop<D, F> {
         }
         let any_work = rows.iter().any(|row| row[0] > 0);
         self.dp_idle = !any_work;
-        self.frontend_wait = decode_idle_wait(self.decode_poll, self.dp_idle, &rows);
+        self.frontend_wait = self.decode_poll.idle_wait(self.dp_idle, &rows);
         self.dp_wants_prefill = rows.iter().map(|row| row[4] != 0).collect();
         self.dp_has_decode_work = rows
             .iter()
-            .map(|row| !self.decode_poll && row[5] != 0)
+            .map(|row| self.decode_poll == DecodePoll::Disabled && row[5] != 0)
             .collect();
         // The counter is rank-identical: it reads only the gathered rows.
         self.rounds_since_prefill =

@@ -270,7 +270,13 @@ change low-precision reduction order even at temperature zero.
 Set `TS_DEEPSEEK_V41_DECODE_POLL=1` on every Decode worker to shorten the
 receive timeout of idle DP peers while another rank has a live request
 and the last round had no forward. The timeout changes from 10 ms to
-1 ms. A fully idle group goes back to 10 ms. This is opt-in and
+1 ms. Set `TS_DEEPSEEK_V41_DECODE_POLL=sparse` to use 2 ms only when
+one to a quarter of the ranks have outstanding requests (up to eight
+ranks on DP32, at least one on smaller groups). A single rank contributes
+one vote even if it holds several requests. A busier group uses 10 ms
+in this mode. Both modes restore 10 ms when all requests drain.
+
+Short polling is opt-in and
 requires DP, no PP and no prefill delay gate. All workers use the
 existing six-column DP gather. The otherwise unused last column carries
 a live-request bit in this mode. Stop votes, cache policy, idle forwards
