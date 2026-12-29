@@ -164,7 +164,13 @@ impl Burst {
             // Keep accepting manifests during a partial launch instead of
             // repeatedly blocking on completion with the next batch empty.
             // Never open another window with a full successor already ready.
-            if !self.deep_queue(sizes)
+            // A partial dispatch leaves all its pending peers behind.
+            // A single outstanding block is enough to overlap reception
+            // with that forward, even before the queue reaches two blocks.
+            let partial = self.cohort == Some(Cohort::Block1024)
+                && (1..BLOCK_BATCH).contains(&sizes.waiting)
+                && sizes.bootstrapping >= BLOCK_BATCH;
+            if !(partial || self.deep_queue(sizes))
                 || !(1..2 * BLOCK_BATCH).contains(&sizes.waiting)
                 || sizes.allocated_request_slots != 0
                 || sizes.free_request_slots < BLOCK_BATCH
@@ -380,9 +386,12 @@ impl Burst {
             let elapsed = now.duration_since(since);
             let limit = if self.deep_queue(sizes) || self.deep_initial_ready.is_some() {
                 let initial = *self.deep_initial_ready.get_or_insert(ready);
-                // Permit one more probe if the group has grown or is
-                // nearly complete. Both windows use the original start.
-                if ready > initial || ready >= BLOCK_BATCH - 2 {
+                // With a whole block pending, a singleton rarely amortizes a
+                // forward. Give it the sparse refill budget only until the
+                // second peer arrives. Never restart the clock on growth.
+                if ready == 1 && pending >= BLOCK_BATCH {
+                    REFILL_LIMIT
+                } else if ready > initial || ready >= BLOCK_BATCH - 2 {
                     DEEP_LIMIT
                 } else {
                     DEEP_PROBE
@@ -991,7 +1000,10 @@ mod tests {
     fn deep_partial_receives_only_until_the_next_block_is_ready() {
         let mut b = Burst::default();
         b.admit(1024);
-        assert!(!b.reserve_tail(&wave(2, 13, 0, 0), || panic!()));
+        assert!(!b.reserve_tail(&wave(2, 7, 0, 0), || panic!()));
+        assert!(b.reserve_tail(&wave(1, 8, 0, 0), || panic!()));
+        assert!(!b.tail_ready(7));
+        assert!(b.tail_ready(8));
         assert!(!b.reserve_tail(&wave(2, 20, 1, 0), || panic!()));
         assert!(b.reserve_tail(&wave(2, 14, 0, 0), || panic!()));
         b.forwarded(2);
@@ -1008,7 +1020,13 @@ mod tests {
     #[test]
     fn deep_refill_polls_once_and_reuses_the_original_deadline() {
         let t = Instant::now();
-        for (initial, next, limit) in [(1, 1, DEEP_PROBE), (2, 3, DEEP_LIMIT), (6, 6, DEEP_LIMIT)] {
+        for (initial, next, limit) in [
+            (1, 1, REFILL_LIMIT),
+            (1, 2, DEEP_LIMIT),
+            (2, 2, DEEP_PROBE),
+            (2, 3, DEEP_LIMIT),
+            (6, 6, DEEP_LIMIT),
+        ] {
             let mut b = Burst::default();
             b.admit(1024);
             b.forwarded(2);
@@ -1024,6 +1042,28 @@ mod tests {
             assert_eq!(b.decide(t + limit, &later), Decision::Admit);
             b.forwarded(next);
             assert_eq!(b.decide(t + limit, &wave(8, 16, 0, 0)), Decision::Admit);
+        }
+    }
+
+    #[test]
+    fn deep_singleton_releases_on_growth_or_loss_of_backlog() {
+        let t = Instant::now();
+        for (ready, pending) in [(2, 18), (1, 7)] {
+            let mut b = Burst::default();
+            b.admit(1024);
+            b.forwarded(BLOCK_BATCH);
+            let sparse = wave(1, 19, 0, 0);
+            let later = wave(ready, pending, 0, 0);
+            assert_eq!(b.decide(t, &sparse), Decision::Wait);
+            assert_eq!(b.decide(t + DEEP_PROBE, &sparse), Decision::Wait);
+            assert_eq!(b.decide(t + DEEP_LIMIT, &sparse), Decision::Wait);
+            assert_eq!(b.decide(t + PRESSURE_CHECK, &later), Decision::Wait);
+            assert_eq!(b.decide(t + PRESSURE_CHECK, &later), Decision::Admit);
+            b.forwarded(ready);
+            assert_eq!(
+                b.decide(t + PRESSURE_CHECK, &wave(1, 0, 0, 0)),
+                Decision::Admit
+            );
         }
     }
 
