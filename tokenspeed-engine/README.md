@@ -406,3 +406,6 @@ without waiting for the preceding host commit. All ranks vote on the
 same action. KV publication still requires the result, and the source
 row stays pinned through transfer acknowledgement. A short queue drains
 the pending result without waiting for future traffic.
+If a full group's requests have arrived but only some bootstraps are
+ready at a completed KV handoff, send that KV and poll transfers before
+admitting a partial batch. The existing refill deadline still applies.

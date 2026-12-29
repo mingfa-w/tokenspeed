@@ -166,12 +166,23 @@ impl Burst {
                 2 * BLOCK_BATCH
             };
         if self.cohort == Some(Cohort::Block1024)
-            && ready
-            && sizes.free_request_slots >= BLOCK_BATCH
             && sizes.free_request_slots + sizes.allocated_request_slots >= 3 * BLOCK_BATCH
             && sizes.retracted == 0
         {
-            return Some(Decision::Pipeline);
+            if ready && sizes.free_request_slots >= BLOCK_BATCH {
+                return Some(Decision::Pipeline);
+            }
+            // Extra rows must not turn a pending handoff into a split
+            // forward. Send the completed KV and poll the admitted peers
+            // first. With no PrefillDone left the normal refill budget
+            // applies, so a missing peer cannot hold the source slot.
+            if sizes.prefilling > 0
+                && sizes.prefill_inflight == sizes.prefilling + sizes.decoding
+                && (1..BLOCK_BATCH).contains(&sizes.waiting)
+                && sizes.waiting + sizes.bootstrapping >= BLOCK_BATCH
+            {
+                return Some(Decision::Handoff);
+            }
         }
         holding.then_some(Decision::Handoff)
     }
@@ -1099,6 +1110,29 @@ mod tests {
         b.admit(512);
         assert_eq!(b.pipeline_decision(&s, false), None);
         assert_eq!(b.pipeline_decision(&s, true), Some(Decision::Handoff));
+    }
+
+    #[test]
+    fn pipeline_extra_slots_do_not_split_an_admitted_refill_at_handoff() {
+        let mut burst = Burst::default();
+        burst.admit(1024);
+        for ready in 1..BLOCK_BATCH {
+            let mut s = wave(ready, BLOCK_BATCH - ready, BLOCK_BATCH, 0);
+            s.free_request_slots = 2 * BLOCK_BATCH;
+            assert_eq!(burst.pipeline_decision(&s, false), Some(Decision::Handoff));
+            s.bootstrapping -= 1;
+            assert_eq!(burst.pipeline_decision(&s, false), None);
+            s.bootstrapping += 1;
+            s.prefill_inflight -= 1;
+            assert_eq!(burst.pipeline_decision(&s, false), None);
+            s.prefill_inflight += 1;
+            s.prefilling = 0;
+            s.decoding = BLOCK_BATCH;
+            assert_eq!(burst.pipeline_decision(&s, false), None);
+            s.waiting = BLOCK_BATCH;
+            s.bootstrapping = 0;
+            assert_eq!(burst.pipeline_decision(&s, false), None);
+        }
     }
 
     #[test]
