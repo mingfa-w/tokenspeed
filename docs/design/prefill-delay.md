@@ -214,8 +214,13 @@ than 100 ms snapshots leave the ordinary policy in place.
 
 With eight free slots and 8–15 active requests, the first batch can
 wait up to 36 ms. At that point the owner checks demand once more.
-At least 16 active requests on either sample, or eight already in the
-scheduler at the recheck, allow up to 96 ms from the original start.
+At least 16 active requests on the initial sample allow up to 96 ms.
+For an initial count of 8–15 the recheck can extend the budget to
+96 ms from the original start if the new count exceeds eight or the
+scheduler already has eight. A Decode peer with the optional
+`TS_DEEPSEEK_V41_PRESSURE_OVER_BATCH=1` setting on both sidecars
+can report a lower bound of nine for 9–15 outstanding posts. A stale
+or missing recheck alone never extends this window.
 This replaces the ordinary 12 ms window for that decision. Eight ready
 requests end the wait immediately. New arrivals cannot extend it.
 A singleton keeps the ordinary policy. For a hint of two to seven,

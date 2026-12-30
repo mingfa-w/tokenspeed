@@ -380,7 +380,10 @@ impl Burst {
             // partial wave one more sample, without moving its start time.
             let current = snapshot().unwrap_or(0);
             let admitted = sizes.waiting + sizes.bootstrapping;
-            if current >= 2 * BLOCK_BATCH as u64 || admitted >= BLOCK_BATCH {
+            // A fresh lower bound above one block means at least one
+            // request will remain after a full launch. A hint of eight
+            // alone must not extend a small burst. Do not add the counts.
+            if current > BLOCK_BATCH as u64 || admitted >= BLOCK_BATCH {
                 self.opening = Some(Opening {
                     start,
                     active,
@@ -806,7 +809,7 @@ mod tests {
 
     #[test]
     fn opening_rechecks_once_and_still_uses_the_first_deadline() {
-        for (pressure, pending) in [(Some(24), 0), (None, 7)] {
+        for (pressure, pending) in [(Some(9), 0), (Some(15), 1), (Some(24), 0), (None, 7)] {
             let mut b = Burst::default();
             b.admit(1024);
             let t = Instant::now();
@@ -828,6 +831,30 @@ mod tests {
                 b.opening_decision(t + FIRST_BATCH_LIMIT, &next, || panic!()),
                 Some(Decision::Admit)
             );
+        }
+    }
+
+    #[test]
+    fn opening_excess_requires_fresh_demand_and_never_holds_a_full_block() {
+        for current in [None, Some(0), Some(7), Some(8), Some(9), Some(15)] {
+            let mut b = Burst::default();
+            b.admit(1024);
+            let t = Instant::now();
+            let first = wave(1, 0, 0, 0);
+            assert_eq!(
+                b.opening_decision(t, &first, || Some(9)),
+                Some(Decision::Wait)
+            );
+            let result = b.opening_decision(t + PRESSURE_CHECK, &first, || current);
+            if current.unwrap_or(0) <= 8 {
+                assert_eq!(result, Some(Decision::Admit));
+            } else {
+                assert_eq!(result, Some(Decision::Wait));
+                assert_eq!(
+                    b.opening_decision(t + PRESSURE_CHECK, &wave(8, 0, 0, 0), || panic!()),
+                    Some(Decision::Admit)
+                );
+            }
         }
     }
 
