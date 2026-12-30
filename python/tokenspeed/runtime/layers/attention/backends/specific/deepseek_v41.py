@@ -144,6 +144,18 @@ def _indexer_query_chunk_size(rows: int) -> int:
     return min(V41_INDEXER_MAX_QUERY_CHUNK, max(1, rows))
 
 
+def _uniform_prefill_rows(
+    bs: int, width: int, device: torch.device | str
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Build contiguous request-major rows for a uniform prefix-free QCP batch."""
+    # RepeatInterleaveInt on 910B walks the long inner span serially.
+    # Tile the singleton dimension instead. Keep independent storage because
+    # multiple forwards can still have device work in flight.
+    requests = torch.arange(bs, device=device).view(bs, 1).repeat(1, width)
+    positions = torch.arange(width, device=device).repeat(bs)
+    return requests.view(-1), positions
+
+
 class V41CompressorPlan(NamedTuple):
     """Current-forward pair indices and addresses shared by all ratio-2 owners.
 
@@ -1058,8 +1070,7 @@ class DeepseekV41AttentionBackend(AttentionBackend):
         ):
             # Uniform, prefix-free batches need no device lengths, cumsum
             # or gather. Use the actual prefix below for all other layouts.
-            requests = torch.arange(bs, device=self.device).repeat_interleave(counts[0])
-            positions = torch.arange(counts[0], device=self.device).repeat(bs)
+            requests, positions = _uniform_prefill_rows(bs, counts[0], self.device)
             seq_lens = seq_lens[:bs].clone()
         else:
             lengths = self._upload_int64(counts)
