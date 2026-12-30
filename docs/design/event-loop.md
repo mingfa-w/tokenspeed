@@ -59,6 +59,12 @@ every rank stops after the same round; a frontend that is gone (its input
 socket closed, which does not reconnect) stops the engine the same way. One
 rank is the same path with groups of one.
 
+For a TCP collective payload of up to 64 bytes, the sender writes the
+21-byte frame header and payload together. This includes a six-value
+64-bit DP vote. Larger frames keep a separate payload buffer. Receivers
+still read exactly one header followed by the advertised number of
+bytes, even when the network splits a write or combines adjacent frames.
+
 The launcher (`entrypoints/engine.py`) starts the ranks through
 `start_rust_host`, whatever the deployment: `ts serve` (SMG's gateway on its
 direct ZMQ lane, which binds the frontend sockets) and `ts serve --headless`

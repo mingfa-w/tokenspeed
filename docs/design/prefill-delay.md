@@ -274,6 +274,29 @@ Check real batch sizes, first-token latency including its tail, and
 answer quality after changing scheduling. A change in batch shape can
 change low-precision reduction order even at temperature zero.
 
+### Overlapping full Prefill batches on 910B
+
+With the burst gate enabled, set `TS_DEEPSEEK_V41_PREFILL_PIPELINE=1`
+on Prefill to let the forward queue hold one result while the next
+independent batch launches. A batch fills 8,192 tokens with either
+eight 1,024-token requests or two 4,096-token requests. The 4K case
+adds no batching timer.
+
+The frontend owner proposes a width when two complete batches are
+ready. While a result is held, one full successor suffices. The rank
+needs free slots for the new batch and total capacity for three batches
+so a transfer can keep its source slots until the acknowledgment.
+The existing replica vote carries the proposed width. Every rank checks
+the actual plan again before deferring commit.
+
+A short plan, prefix hit, replay or pending copy dependency drains
+the queue. A mixed cohort, retraction or missing full successor also
+releases a held result. KV submission still follows commit in FIFO
+order. To measure the overlap, count `ts_prefill_pipeline` decisions
+and compare the interval between successive KV submissions. Waiting
+for a successor can increase the time from a batch's own launch to
+its submission even as the queue drains faster.
+
 ### Decode polling for disaggregated 910B service
 
 Set `TS_DEEPSEEK_V41_DECODE_POLL=1` on every Decode worker to shorten the
