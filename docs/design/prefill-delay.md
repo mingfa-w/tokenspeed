@@ -227,7 +227,14 @@ A lone request with a hint of one runs immediately. A local count of
 two to seven can include requests still being parsed. Give that group
 up to 12 ms to reach the scheduler. Once the whole group is present,
 allow up to 24 ms from the original start for existing handshakes.
-Release as soon as the group is ready, shrinks or exceeds the hint.
+If the group shrinks or eight requests are ready, release immediately.
+Otherwise, just before releasing a small group that has already waited,
+sample pressure once if less than 36 ms has elapsed. A fresh count of at
+least eight moves this group into the full-batch policy above. Its first
+poll still sets every deadline. Smaller counts and missing samples release
+the group immediately. The optional paired sidecar setting
+TS_DEEPSEEK_V41_PRESSURE_SMALL=1 lets the scheduler observe a group of two
+to seven while some of its posts are still in transit.
 Neither a new arrival nor a completed handshake resets either deadline.
 Inputs of mixed lengths, active forwards and outgoing KV handoffs cannot
 start an extended window. The hint conveys no allocation or completion

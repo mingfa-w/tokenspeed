@@ -375,8 +375,7 @@ impl Burst {
         let elapsed = now.duration_since(start);
         if active < BLOCK_BATCH as u64 {
             let present = sizes.waiting + sizes.bootstrapping;
-            // Stop if the group shrinks or outgrows the hint. Neither
-            // admissions nor handshakes restart the original deadline.
+            // Neither admissions nor handshakes restart the deadline.
             if present >= admitted && present <= active as usize {
                 let waiting_for_input =
                     present < active as usize && elapsed < SMALL_ADMISSION_LIMIT;
@@ -388,6 +387,26 @@ impl Burst {
                         admitted: present,
                         ..opening
                     });
+                    return Some(Decision::Wait);
+                }
+            }
+            // A small opening can be the leading edge of a larger wave.
+            // Sample once at release, never while polling the same group.
+            // A cancellation or a full ready batch needs no extra read.
+            if !elapsed.is_zero()
+                && elapsed < PRESSURE_CHECK
+                && present >= admitted
+                && sizes.waiting < BLOCK_BATCH
+            {
+                let current = snapshot().unwrap_or(0);
+                if current >= BLOCK_BATCH as u64 {
+                    self.opening = Some(Opening {
+                        start,
+                        active: current,
+                        admitted: present,
+                        extended: current >= 2 * BLOCK_BATCH as u64,
+                    });
+                    tracing::info!(active = current, present, "event=ts_prefill_opening_growth");
                     return Some(Decision::Wait);
                 }
             }
@@ -820,6 +839,95 @@ mod tests {
                 Decision::Admit
             );
         }
+    }
+
+    #[test]
+    fn small_opening_growth_uses_the_original_deadline() {
+        let t = Instant::now();
+        for (current, limit) in [(8, PRESSURE_CHECK), (16, FIRST_BATCH_LIMIT)] {
+            for arriving in [wave(1, 0, 0, 0), wave(3, 0, 0, 0), wave(5, 0, 0, 0)] {
+                let mut b = Burst::default();
+                b.admit(1024);
+                let first = wave(1, 0, 0, 0);
+                assert_eq!(
+                    b.opening_decision(t, &first, || Some(3)),
+                    Some(Decision::Wait)
+                );
+                assert_eq!(
+                    b.opening_decision(t + Duration::from_millis(1), &first, || panic!()),
+                    Some(Decision::Wait)
+                );
+                assert_eq!(
+                    b.opening_decision(t + SMALL_ADMISSION_LIMIT, &arriving, || Some(current)),
+                    Some(Decision::Wait)
+                );
+                assert_eq!(
+                    b.opening_decision(
+                        t + limit - Duration::from_millis(1),
+                        &arriving,
+                        || panic!()
+                    ),
+                    Some(Decision::Wait)
+                );
+                assert_eq!(
+                    b.opening_decision(t + limit, &arriving, || None),
+                    Some(Decision::Admit)
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn small_opening_growth_needs_a_fresh_full_block() {
+        let t = Instant::now();
+        let first = wave(2, 0, 0, 0);
+        for current in [None, Some(0), Some(3), Some(7)] {
+            let mut b = Burst::default();
+            b.admit(1024);
+            assert_eq!(
+                b.opening_decision(t, &first, || Some(4)),
+                Some(Decision::Wait)
+            );
+            assert_eq!(
+                b.opening_decision(t + SMALL_ADMISSION_LIMIT, &first, || current),
+                Some(Decision::Admit)
+            );
+        }
+        for (elapsed, next) in [
+            (PRESSURE_CHECK, wave(2, 0, 0, 0)),
+            (SMALL_ADMISSION_LIMIT, wave(1, 0, 0, 0)),
+            (SMALL_ADMISSION_LIMIT, wave(8, 0, 0, 0)),
+        ] {
+            let mut b = Burst::default();
+            b.admit(1024);
+            assert_eq!(
+                b.opening_decision(t, &first, || Some(4)),
+                Some(Decision::Wait)
+            );
+            assert_eq!(
+                b.opening_decision(t + elapsed, &next, || panic!()),
+                Some(Decision::Admit)
+            );
+        }
+    }
+
+    #[test]
+    fn small_opening_growth_releases_the_first_full_ready_batch() {
+        let t = Instant::now();
+        let mut b = Burst::default();
+        b.admit(1024);
+        assert_eq!(
+            b.opening_decision(t, &wave(1, 0, 0, 0), || Some(2)),
+            Some(Decision::Wait)
+        );
+        assert_eq!(
+            b.opening_decision(t + Duration::from_millis(2), &wave(2, 0, 0, 0), || Some(16)),
+            Some(Decision::Wait)
+        );
+        assert_eq!(
+            b.opening_decision(t + Duration::from_millis(3), &wave(8, 0, 0, 0), || panic!()),
+            Some(Decision::Admit)
+        );
     }
 
     #[test]
