@@ -56,7 +56,7 @@ const MAX_HINT_AGE_NS: u64 = 100_000_000;
 // Sample only on the frontend owner, at bounded admission transitions.
 // The local sidecar publishes CLOCK_MONOTONIC ns and its active count
 // in one pwrite. Missing, short or stale snapshots convey no pressure.
-fn read_active(path: &Path, now_ns: u64) -> Option<u64> {
+fn read_active(path: &Path, now_ns: impl FnOnce() -> u64) -> Option<u64> {
     let mut bytes = [0; 16];
     let meta = path.symlink_metadata().ok()?;
     if !meta.is_file() || meta.len() != 16 {
@@ -68,16 +68,17 @@ fn read_active(path: &Path, now_ns: u64) -> Option<u64> {
         .ok()?;
     let timestamp = u64::from_le_bytes(bytes[..8].try_into().unwrap());
     let active = u64::from_le_bytes(bytes[8..].try_into().unwrap());
-    (now_ns.checked_sub(timestamp)? <= MAX_HINT_AGE_NS).then_some(active)
+    // A peer can publish between metadata(), open() and read_exact().
+    // Sampling before those calls can discard a fresh hint as future-dated.
+    (now_ns().checked_sub(timestamp)? <= MAX_HINT_AGE_NS).then_some(active)
 }
 
 fn ingress_active() -> Option<u64> {
     let dir = std::env::var_os("TS_DEEPSEEK_V41_INGRESS_DIR")?;
-    let time = rustix::time::clock_gettime(rustix::time::ClockId::Monotonic);
-    read_active(
-        &Path::new(&dir).join("prefill.active"),
-        time.tv_sec as u64 * 1_000_000_000 + time.tv_nsec as u64,
-    )
+    read_active(&Path::new(&dir).join("prefill.active"), || {
+        let time = rustix::time::clock_gettime(rustix::time::ClockId::Monotonic);
+        time.tv_sec as u64 * 1_000_000_000 + time.tv_nsec as u64
+    })
 }
 
 #[derive(Clone, Copy)]
@@ -827,13 +828,33 @@ mod tests {
         let mut data = Vec::from((MAX_HINT_AGE_NS + 1).to_le_bytes());
         data.extend_from_slice(&32u64.to_le_bytes());
         std::fs::write(&path, &data).unwrap();
-        assert_eq!(read_active(&path, MAX_HINT_AGE_NS + 2), Some(32));
-        assert_eq!(read_active(&path, MAX_HINT_AGE_NS), None);
-        assert_eq!(read_active(&path, 2 * MAX_HINT_AGE_NS + 2), None);
+        assert_eq!(read_active(&path, || MAX_HINT_AGE_NS + 2), Some(32));
+        assert_eq!(read_active(&path, || MAX_HINT_AGE_NS), None);
+        assert_eq!(read_active(&path, || 2 * MAX_HINT_AGE_NS + 2), None);
         std::fs::write(&path, &data[..10]).unwrap();
-        assert_eq!(read_active(&path, MAX_HINT_AGE_NS + 2), None);
+        assert_eq!(read_active(&path, || MAX_HINT_AGE_NS + 2), None);
         std::fs::remove_file(&path).unwrap();
-        assert_eq!(read_active(&path, MAX_HINT_AGE_NS + 2), None);
+        assert_eq!(read_active(&path, || MAX_HINT_AGE_NS + 2), None);
+    }
+
+    #[test]
+    fn freshness_clock_follows_the_pressure_read() {
+        let path = std::env::temp_dir().join(format!("ts-burst-{}.active", std::process::id()));
+        let snapshot =
+            |timestamp: u64, active: u64| [timestamp.to_le_bytes(), active.to_le_bytes()].concat();
+        std::fs::write(&path, snapshot(100, 8)).unwrap();
+        let first = read_active(&path, || {
+            // This concurrent update belongs to the next sample. Reading
+            // the clock too soon would instead see a timestamp of 102.
+            std::fs::write(&path, snapshot(102, 16)).unwrap();
+            101
+        });
+        assert_eq!(first, Some(8));
+        assert_eq!(read_active(&path, || 101), None);
+        assert_eq!(read_active(&path, || 102), Some(16));
+        assert_eq!(read_active(&path, || 102 + MAX_HINT_AGE_NS), Some(16));
+        assert_eq!(read_active(&path, || 103 + MAX_HINT_AGE_NS), None);
+        std::fs::remove_file(&path).unwrap();
     }
 
     #[test]

@@ -205,7 +205,10 @@ on both processes to a private per-instance tmpfs directory. With short
 batching enabled, the owner samples `prefill.active` when the first
 1–7 requests are ready after idle. The sidecar publishes two little-endian
 u64 values in one write, CLOCK_MONOTONIC nanoseconds and the active
-generation count including requests still in preprocessing. Use this only
+generation count including requests still in preprocessing. The owner
+reads the record before sampling its clock so that a publication during
+the file lookup is eligible for the same decision. A timestamp later
+than that clock reading cannot authorize a wait. Use this only
 when all of that traffic goes to this replica. Missing, malformed or older
 than 100 ms snapshots leave the ordinary policy in place.
 
