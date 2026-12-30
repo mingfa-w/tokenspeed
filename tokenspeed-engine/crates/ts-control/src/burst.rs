@@ -25,18 +25,42 @@ use std::io::Read;
 use std::path::Path;
 use std::time::{Duration, Instant};
 
-use ts_scheduler::SchedulerSizes;
+use ts_scheduler::{ForwardBatchView, SchedulerSizes};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Decision {
     Admit,
     AdmitAndReceive,
-    Pipeline,
+    Pipeline(usize),
     Handoff,
     Wait,
 }
 
-const BLOCK_BATCH: usize = 8;
+const PREFILL_TOKENS: usize = 8192;
+const BLOCK_BATCH: usize = PREFILL_TOKENS / 1024;
+
+impl Decision {
+    // An owner proposes one homogeneous full batch to its replica. Recheck
+    // the actual plan before holding a result. A cancellation, split or
+    // prefix hit can change its shape after the vote.
+    pub(super) fn holds(self, batch: &ForwardBatchView) -> bool {
+        let Self::Pipeline(rows) = self else {
+            return false;
+        };
+        let full = |column: &[i32], expected: i32| {
+            column.len() == rows && column.iter().all(|&value| value == expected)
+        };
+        if !matches!(rows, 2 | BLOCK_BATCH) || batch.num_extends != rows {
+            return false;
+        }
+        let length = (PREFILL_TOKENS / rows) as i32;
+        full(&batch.input_lengths, length)
+            && full(&batch.prefill_lengths, length)
+            && full(&batch.extend_prefix_lens, 0)
+            && full(&batch.extend_replay_lens, 0)
+    }
+}
+
 const SLOT_BUDGET: Duration = Duration::from_millis(4);
 const FULL_SLOT_BUDGET: Duration = Duration::from_millis(12);
 const FULL_BATCH: usize = 32;
@@ -108,7 +132,7 @@ pub(super) struct Burst {
 enum Cohort {
     Short256,
     Short,
-    Block1024,
+    Block(usize),
     Bypass,
 }
 
@@ -119,7 +143,7 @@ impl Burst {
         let incoming = match tokens {
             256 => Cohort::Short256,
             0..=512 => Cohort::Short,
-            1024 => Cohort::Block1024,
+            1024 | 4096 => Cohort::Block(tokens),
             _ => Cohort::Bypass,
         };
         self.cohort = Some(match self.cohort {
@@ -139,13 +163,13 @@ impl Burst {
     // Count admitted requests only. A sidecar hint can include the current
     // batch and cannot establish that another whole batch is bootstrapping.
     fn deep_queue(&self, sizes: &SchedulerSizes) -> bool {
-        self.cohort == Some(Cohort::Block1024)
+        self.cohort == Some(Cohort::Block(1024))
             && sizes.bootstrapping >= BLOCK_BATCH
             && sizes.waiting + sizes.bootstrapping >= 2 * BLOCK_BATCH
     }
 
     pub(super) fn opening_has_tail(&self, sizes: &SchedulerSizes) -> bool {
-        self.cohort == Some(Cohort::Block1024)
+        self.cohort == Some(Cohort::Block(1024))
             && sizes.allocated_request_slots == 0
             && sizes.free_request_slots >= BLOCK_BATCH
             && sizes.prefilling + sizes.decoding + sizes.prefill_inflight == 0
@@ -160,24 +184,25 @@ impl Burst {
         sizes: &SchedulerSizes,
         holding: bool,
     ) -> Option<Decision> {
-        let ready = sizes.waiting
-            >= if holding {
-                BLOCK_BATCH
-            } else {
-                2 * BLOCK_BATCH
-            };
-        if self.cohort == Some(Cohort::Block1024)
-            && sizes.free_request_slots + sizes.allocated_request_slots >= 3 * BLOCK_BATCH
+        // A pair of 4K prompts fills the budget without a batching timer.
+        let Some(Cohort::Block(tokens)) = self.cohort else {
+            return holding.then_some(Decision::Handoff);
+        };
+        let rows = PREFILL_TOKENS / tokens;
+        let ready = sizes.waiting >= if holding { rows } else { 2 * rows };
+        // Leave slots for a sending batch, a held result and its successor.
+        if sizes.free_request_slots + sizes.allocated_request_slots >= 3 * rows
             && sizes.retracted == 0
         {
-            if ready && sizes.free_request_slots >= BLOCK_BATCH {
-                return Some(Decision::Pipeline);
+            if ready && sizes.free_request_slots >= rows {
+                return Some(Decision::Pipeline(rows));
             }
             // Extra rows must not turn a pending handoff into a split
             // forward. Send the completed KV and poll the admitted peers
             // first. With no PrefillDone left the normal refill budget
             // applies, so a missing peer cannot hold the source slot.
-            if sizes.prefilling > 0
+            if rows == BLOCK_BATCH
+                && sizes.prefilling > 0
                 && sizes.prefill_inflight == sizes.prefilling + sizes.decoding
                 && (1..BLOCK_BATCH).contains(&sizes.waiting)
                 && sizes.waiting + sizes.bootstrapping >= BLOCK_BATCH
@@ -204,7 +229,7 @@ impl Burst {
             // A partial dispatch leaves all its pending peers behind.
             // A single outstanding block is enough to overlap reception
             // with that forward, even before the queue reaches two blocks.
-            let partial = self.cohort == Some(Cohort::Block1024)
+            let partial = self.cohort == Some(Cohort::Block(1024))
                 && (1..BLOCK_BATCH).contains(&sizes.waiting)
                 && sizes.bootstrapping >= BLOCK_BATCH;
             if !(partial || self.deep_queue(sizes))
@@ -234,7 +259,7 @@ impl Burst {
         self.refill_polled = false;
         self.deep_initial_ready = None;
         self.since = None;
-        self.followup_probe = rows < BLOCK_BATCH && self.cohort == Some(Cohort::Block1024);
+        self.followup_probe = rows < BLOCK_BATCH && self.cohort == Some(Cohort::Block(1024));
         self.followup_start = None;
         // A timeout can admit a partial forward without ever seeing an
         // empty pool. Its eventual handoff must get its own deadline.
@@ -252,7 +277,7 @@ impl Burst {
         sizes: &SchedulerSizes,
         snapshot: impl FnOnce() -> Option<u64>,
     ) -> Option<Decision> {
-        if self.cohort != Some(Cohort::Block1024)
+        if self.cohort != Some(Cohort::Block(1024))
             || sizes.waiting >= BLOCK_BATCH
             || sizes.prefilling + sizes.decoding != sizes.prefill_inflight
         {
@@ -312,7 +337,7 @@ impl Burst {
         sizes: &SchedulerSizes,
         snapshot: impl Fn() -> Option<u64>,
     ) -> Option<Decision> {
-        if self.cohort != Some(Cohort::Block1024)
+        if self.cohort != Some(Cohort::Block(1024))
             || sizes.allocated_request_slots != 0
             || sizes.free_request_slots < BLOCK_BATCH
             || sizes.prefilling + sizes.decoding + sizes.prefill_inflight != 0
@@ -386,7 +411,7 @@ impl Burst {
         // PrefillDone and Decoding still own slots until the KV ack. If
         // those slots would split this wave, send now, then poll through
         // partial acknowledgments under one non-sliding deadline.
-        if self.cohort == Some(Cohort::Block1024)
+        if self.cohort == Some(Cohort::Block(1024))
             && target >= 2
             && target > sizes.free_request_slots
             && sizes.prefill_inflight > 0
@@ -412,7 +437,7 @@ impl Burst {
         // Wait still executes poll_transfers and scheduler.advance. At the
         // deadline spend exactly one round polling before committing a split:
         // planning first could hide a newly ready peer behind a whole forward.
-        if self.cohort == Some(Cohort::Block1024)
+        if self.cohort == Some(Cohort::Block(1024))
             && sizes.allocated_request_slots == 0
             && sizes.free_request_slots >= BLOCK_BATCH
             && sizes.prefilling + sizes.decoding + sizes.prefill_inflight == 0
@@ -495,7 +520,7 @@ impl Burst {
         // PrefillInflightSize on P counts PrefillDone plus Decoding.
         if prefilling == FULL_BATCH
             && prefill_inflight == prefilling + decoding
-            && !matches!(self.cohort, Some(Cohort::Block1024 | Cohort::Bypass))
+            && !matches!(self.cohort, Some(Cohort::Block(_) | Cohort::Bypass))
             && (1..FULL_BATCH).contains(&ready)
             && now.duration_since(*self.since.get_or_insert(now)) < HANDOFF_BUDGET
         {
@@ -525,14 +550,14 @@ impl Burst {
         } else {
             Duration::from_millis(12)
         };
-        if self.cohort == Some(Cohort::Block1024)
+        if self.cohort == Some(Cohort::Block(1024))
             && count >= 2
             && (1..BLOCK_BATCH).contains(&ready)
             && now.duration_since(*self.since.get_or_insert(now)) < budget
         {
             return true;
         }
-        if matches!(self.cohort, Some(Cohort::Block1024 | Cohort::Bypass)) || ready >= FULL_BATCH {
+        if matches!(self.cohort, Some(Cohort::Block(_) | Cohort::Bypass)) || ready >= FULL_BATCH {
             self.since = None;
             self.last_change = None;
             return false;
@@ -1103,19 +1128,88 @@ mod tests {
     }
 
     #[test]
+    fn pipeline_holds_only_a_complete_uncached_plan_of_the_voted_width() {
+        for rows in [2, 8] {
+            let length = (PREFILL_TOKENS / rows) as i32;
+            let vote = Decision::Pipeline(rows);
+            let mut batch = ForwardBatchView {
+                request_ids: (0..rows).map(|i| i.to_string()).collect(),
+                request_pool_indices: (0..rows as i32).collect(),
+                input_lengths: vec![length; rows],
+                prefill_lengths: vec![length; rows],
+                extend_prefix_lens: vec![0; rows],
+                extend_replay_lens: vec![0; rows],
+                num_extends: rows,
+            };
+            assert!(vote.holds(&batch));
+            assert!(!Decision::Admit.holds(&batch));
+            let other = if rows == 2 { 8 } else { 2 };
+            assert!(!Decision::Pipeline(other).holds(&batch));
+            batch.extend_replay_lens[0] = 1;
+            assert!(!vote.holds(&batch));
+            batch.extend_replay_lens[0] = 0;
+            batch.extend_prefix_lens[1] = 64;
+            assert!(!vote.holds(&batch));
+            batch.extend_prefix_lens[1] = 0;
+            batch.prefill_lengths[0] += 1;
+            assert!(!vote.holds(&batch));
+            batch.prefill_lengths[0] = length;
+            batch.input_lengths[1] -= 1;
+            assert!(!vote.holds(&batch));
+            batch.input_lengths[1] = length;
+            batch.num_extends -= 1;
+            assert!(!vote.holds(&batch));
+        }
+    }
+
+    #[test]
+    fn pipeline_4k_requires_two_full_pairs_and_never_delays_a_partial() {
+        let mut b = Burst::default();
+        b.admit(4096);
+        let mut s = wave(3, 5, 0, 0);
+        assert_eq!(b.pipeline_decision(&s, false), None);
+        assert_eq!(b.decide(Instant::now(), &s), Decision::Admit);
+        s.waiting = 4;
+        s.free_request_slots = 5;
+        assert_eq!(b.pipeline_decision(&s, false), None);
+        s.free_request_slots = 6;
+        assert_eq!(b.pipeline_decision(&s, false), Some(Decision::Pipeline(2)));
+        s = wave(2, 0, 2, 2);
+        s.free_request_slots = 2;
+        assert_eq!(b.pipeline_decision(&s, true), Some(Decision::Pipeline(2)));
+        s.free_request_slots = 1;
+        assert_eq!(b.pipeline_decision(&s, true), Some(Decision::Handoff));
+        s = wave(1, 5, 2, 0);
+        assert_eq!(b.pipeline_decision(&s, true), Some(Decision::Handoff));
+        assert_eq!(b.pipeline_decision(&s, false), None);
+        assert_eq!(b.decide(Instant::now(), &s), Decision::Admit);
+        s = wave(16, 0, 0, 0);
+        s.free_request_slots = 24;
+        s.retracted = 1;
+        assert_eq!(b.pipeline_decision(&s, true), Some(Decision::Handoff));
+        s.retracted = 0;
+        b.admit(1024);
+        assert_eq!(b.pipeline_decision(&s, false), None);
+        assert_eq!(b.pipeline_decision(&s, true), Some(Decision::Handoff));
+        b.hold(Instant::now(), 0, 0);
+        b.admit(1024);
+        assert_eq!(b.pipeline_decision(&s, false), Some(Decision::Pipeline(8)));
+    }
+
+    #[test]
     fn pipeline_uses_disjoint_slots_and_drains_without_a_successor() {
         let mut b = Burst::default();
         b.admit(1024);
         let mut s = wave(16, 0, 0, 0);
         assert_eq!(b.pipeline_decision(&s, false), None);
         s.free_request_slots = 24;
-        assert_eq!(b.pipeline_decision(&s, false), Some(Decision::Pipeline));
+        assert_eq!(b.pipeline_decision(&s, false), Some(Decision::Pipeline(8)));
         s.waiting = 15;
         assert_eq!(b.pipeline_decision(&s, false), None);
         s.waiting = 8;
         s.allocated_request_slots = 16;
         s.free_request_slots = 8;
-        assert_eq!(b.pipeline_decision(&s, true), Some(Decision::Pipeline));
+        assert_eq!(b.pipeline_decision(&s, true), Some(Decision::Pipeline(8)));
         s.waiting = 7;
         s.bootstrapping = 20;
         assert_eq!(b.pipeline_decision(&s, true), Some(Decision::Handoff));

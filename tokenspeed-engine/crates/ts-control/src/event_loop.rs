@@ -2346,12 +2346,12 @@ impl<D: DataPlane, F: Frontend> EventLoop<D, F> {
         // Queue one independent successor on the existing forward FIFO.
         // Commit the oldest result before its KV handoff can be planned.
         // Cache hits, chunk splits and copy dependencies drain immediately.
-        let pipeline = decision == burst::Decision::Pipeline
-            && queued
+        let pipeline = queued
             && self.copies_confirmed_at.is_none()
-            && self.in_flight.back().is_some_and(|f| {
-                f.batch.num_extends == 8 && f.batch.input_lengths.as_slice() == [1024; 8]
-            });
+            && self
+                .in_flight
+                .back()
+                .is_some_and(|f| decision.holds(&f.batch));
         let depth = if pipeline {
             if self.owns_frontend() {
                 tracing::info!(pending = self.in_flight.len(), "event=ts_prefill_pipeline");
@@ -5145,7 +5145,10 @@ impl<D: DataPlane, F: Frontend> EventLoop<D, F> {
                 i64::from(local == Decision::Wait),
                 i64::from(local == Decision::Handoff),
                 i64::from(local == Decision::AdmitAndReceive),
-                i64::from(local == Decision::Pipeline),
+                match local {
+                    Decision::Pipeline(rows) => rows as i64,
+                    _ => 0,
+                },
             ],
             Reduce::Max,
         )?;
@@ -5156,7 +5159,7 @@ impl<D: DataPlane, F: Frontend> EventLoop<D, F> {
         } else if vote[2] != 0 {
             Decision::AdmitAndReceive
         } else if vote[3] != 0 {
-            Decision::Pipeline
+            Decision::Pipeline(vote[3] as usize)
         } else {
             Decision::Admit
         })
