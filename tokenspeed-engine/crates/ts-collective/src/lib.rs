@@ -218,36 +218,44 @@ fn read_u32(stream: &mut impl Read) -> io::Result<u32> {
     Ok(u32::from_le_bytes(bytes))
 }
 
-fn read_u64(stream: &mut impl Read) -> io::Result<u64> {
-    let mut bytes = [0; 8];
-    stream.read_exact(&mut bytes)?;
-    Ok(u64::from_le_bytes(bytes))
-}
+const FRAME_HEADER_BYTES: usize = 21;
+// Fits a six-i64 DP vote. Larger payloads stay in their original buffer.
+const INLINE_PAYLOAD_BYTES: usize = 64;
 
 fn read_frame(stream: &mut impl Read) -> io::Result<Frame> {
-    let mut kind = [0; 1];
-    stream.read_exact(&mut kind)?;
-    let group = read_u32(stream)?;
-    let sequence = read_u64(stream)?;
-    let len = usize::try_from(read_u64(stream)?)
+    // A peer can send multiple frames at once. Read exactly one fixed
+    // header, without consuming any of the next frame or its payload.
+    let mut header = [0; FRAME_HEADER_BYTES];
+    stream.read_exact(&mut header)?;
+    let tag = Tag {
+        kind: header[0],
+        group: u32::from_le_bytes(header[1..5].try_into().expect("four bytes")),
+        sequence: u64::from_le_bytes(header[5..13].try_into().expect("eight bytes")),
+    };
+    let len = u64::from_le_bytes(header[13..21].try_into().expect("eight bytes"));
+    let len = usize::try_from(len)
         .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "frame too long"))?;
     let mut payload = vec![0; len];
     stream.read_exact(&mut payload)?;
-    let tag = Tag {
-        kind: kind[0],
-        group,
-        sequence,
-    };
     Ok((tag, payload))
 }
 
-fn frame_header(tag: Tag, len: usize) -> Vec<u8> {
-    let mut header = Vec::with_capacity(21);
-    header.push(tag.kind);
-    write_u32(&mut header, tag.group);
-    header.extend_from_slice(&tag.sequence.to_le_bytes());
-    header.extend_from_slice(&(len as u64).to_le_bytes());
-    header
+fn write_frame(stream: &mut impl Write, tag: Tag, payload: &[u8]) -> io::Result<()> {
+    // TCP_NODELAY is needed for collectives. Submit the header and a
+    // short vote together so each peer can wake with the whole frame.
+    let mut frame = [0; FRAME_HEADER_BYTES + INLINE_PAYLOAD_BYTES];
+    frame[0] = tag.kind;
+    frame[1..5].copy_from_slice(&tag.group.to_le_bytes());
+    frame[5..13].copy_from_slice(&tag.sequence.to_le_bytes());
+    frame[13..21].copy_from_slice(&(payload.len() as u64).to_le_bytes());
+    if payload.len() <= INLINE_PAYLOAD_BYTES {
+        let end = FRAME_HEADER_BYTES + payload.len();
+        frame[FRAME_HEADER_BYTES..end].copy_from_slice(payload);
+        stream.write_all(&frame[..end])
+    } else {
+        stream.write_all(&frame[..FRAME_HEADER_BYTES])?;
+        stream.write_all(payload)
+    }
 }
 
 fn hello(rank: usize, world: usize) -> Vec<u8> {
@@ -449,17 +457,10 @@ impl Mesh {
     }
 
     fn send(&mut self, rank: usize, tag: Tag, payload: &[u8]) -> Result<(), Error> {
-        let header = frame_header(tag, payload.len());
-        let stream = &mut self.peer(rank).stream;
-        stream
-            .write_all(&header)
-            .and_then(|()| stream.write_all(payload))
-            .map_err(|error| match error.kind() {
-                io::ErrorKind::BrokenPipe | io::ErrorKind::ConnectionReset => {
-                    Error::PeerClosed(rank)
-                }
-                _ => Error::Io(error),
-            })
+        write_frame(&mut self.peer(rank).stream, tag, payload).map_err(|error| match error.kind() {
+            io::ErrorKind::BrokenPipe | io::ErrorKind::ConnectionReset => Error::PeerClosed(rank),
+            _ => Error::Io(error),
+        })
     }
 
     fn receive(&mut self, rank: usize, expected: Tag) -> Result<Vec<u8>, Error> {
@@ -590,6 +591,101 @@ impl Drop for Mesh {
             if let Some(reader) = peer.reader.take() {
                 let _ = reader.join();
             }
+        }
+    }
+}
+
+#[cfg(test)]
+mod frame_tests {
+    use super::*;
+
+    struct Chunked {
+        bytes: io::Cursor<Vec<u8>>,
+        limit: usize,
+        calls: usize,
+    }
+
+    impl Read for Chunked {
+        fn read(&mut self, out: &mut [u8]) -> io::Result<usize> {
+            self.calls += 1;
+            let n = self.limit.min(out.len());
+            self.bytes.read(&mut out[..n])
+        }
+    }
+
+    impl Write for Chunked {
+        fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+            self.calls += 1;
+            self.bytes.write(&bytes[..self.limit.min(bytes.len())])
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    const VOTE: Tag = Tag {
+        kind: ALL_GATHER,
+        group: 0x04030201,
+        sequence: 0x8c0b0a0908070605,
+    };
+
+    #[test]
+    fn a_dp_vote_uses_one_write_and_one_header_read() {
+        let mut stream = Chunked {
+            bytes: io::Cursor::default(),
+            limit: usize::MAX,
+            calls: 0,
+        };
+        let payload = [0x3a; 6 * size_of::<i64>()];
+        write_frame(&mut stream, VOTE, &payload).unwrap();
+        assert_eq!(stream.calls, 1);
+        let expected = [
+            ALL_GATHER, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 0x8c, 48, 0, 0, 0, 0, 0, 0, 0,
+        ];
+        let bytes = stream.bytes.get_ref();
+        assert_eq!(&bytes[..21], expected);
+        assert_eq!(&bytes[21..], payload);
+
+        stream.calls = 0;
+        stream.bytes.set_position(0);
+        assert_eq!(read_frame(&mut stream).unwrap(), (VOTE, payload.to_vec()));
+        assert_eq!(stream.calls, 2);
+    }
+
+    #[test]
+    fn short_io_keeps_back_to_back_frames_aligned() {
+        let mut stream = Chunked {
+            bytes: io::Cursor::default(),
+            limit: 3,
+            calls: 0,
+        };
+        let mut frames = Vec::new();
+        for n in [0, 1, INLINE_PAYLOAD_BYTES, INLINE_PAYLOAD_BYTES + 1, 4096] {
+            let tag = Tag {
+                sequence: n as u64,
+                ..VOTE
+            };
+            let payload = vec![n as u8; n];
+            write_frame(&mut stream, tag, &payload).unwrap();
+            frames.push((tag, payload));
+        }
+        stream.bytes.set_position(0);
+        for expected in frames {
+            assert_eq!(read_frame(&mut stream).unwrap(), expected);
+        }
+        assert_eq!(stream.bytes.position(), stream.bytes.get_ref().len() as u64);
+    }
+
+    #[test]
+    fn a_closed_peer_never_delivers_a_partial_header_or_payload() {
+        let mut bytes = Vec::new();
+        write_frame(&mut bytes, VOTE, &[0xff; 48]).unwrap();
+        for end in 0..bytes.len() {
+            assert_eq!(
+                read_frame(&mut &bytes[..end]).unwrap_err().kind(),
+                io::ErrorKind::UnexpectedEof
+            );
         }
     }
 }
