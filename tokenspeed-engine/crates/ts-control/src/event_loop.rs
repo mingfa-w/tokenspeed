@@ -166,35 +166,54 @@ const IDLE_WAIT: Duration = Duration::from_millis(10);
 enum DecodePoll {
     Disabled,
     Pending,
-    Sparse,
+    Sparse { coarse_left: u8 },
 }
 
 impl DecodePoll {
+    // Limit the 2 ms wakeups to the start of a new, sparse KV wait. A
+    // long prefill can cover several polls before a transfer completes.
+    const COARSE_ROUNDS: u8 = 16;
+
     fn from_setting(setting: Option<&str>) -> Self {
         match setting {
             Some("1") => Self::Pending,
-            Some("sparse") => Self::Sparse,
+            Some("sparse") => Self::Sparse {
+                coarse_left: Self::COARSE_ROUNDS,
+            },
             _ => Self::Disabled,
         }
     }
 
-    fn idle_wait(self, idle: bool, rows: &[Vec<i64>]) -> Duration {
-        if !idle || self == Self::Disabled {
-            return IDLE_WAIT;
-        }
+    fn idle_wait(&mut self, idle: bool, rows: &[Vec<i64>]) -> Duration {
         match self {
-            Self::Pending if rows.iter().any(|row| row[5] != 0) => Duration::from_millis(1),
-            // Count ranks with work, not requests. Each idle peer can hold
-            // up the next DP round when a small burst is waiting for KV.
-            Self::Sparse => {
-                let live = rows.iter().filter(|row| row[5] != 0).count();
-                if (1..=(rows.len() / 4).max(1)).contains(&live) {
-                    Duration::from_millis(2)
+            Self::Disabled => IDLE_WAIT,
+            Self::Pending => {
+                if idle && rows.iter().any(|row| row[5] != 0) {
+                    Duration::from_millis(1)
                 } else {
                     IDLE_WAIT
                 }
             }
-            _ => IDLE_WAIT,
+            Self::Sparse { coarse_left } => {
+                // A forward or a dense vote can leave other ranks waiting
+                // on an almost finished transfer. Only a fully drained DP
+                // group can start another coarse interval.
+                if !idle {
+                    *coarse_left = 0;
+                    return IDLE_WAIT;
+                }
+                let live = rows.iter().filter(|row| row[5] != 0).count();
+                if live == 0 {
+                    *coarse_left = Self::COARSE_ROUNDS;
+                    IDLE_WAIT
+                } else if *coarse_left > 0 && live <= (rows.len() / 4).max(1) {
+                    *coarse_left -= 1;
+                    Duration::from_millis(2)
+                } else {
+                    *coarse_left = 0;
+                    Duration::from_millis(1)
+                }
+            }
         }
     }
 }
@@ -202,36 +221,61 @@ impl DecodePoll {
 #[test]
 fn only_a_pending_decode_shortens_idle_polling() {
     let mut rows = vec![vec![0; 6]; 32];
-    for poll in [DecodePoll::Pending, DecodePoll::Sparse] {
-        assert_eq!(poll.idle_wait(true, &rows), IDLE_WAIT);
-    }
+    let mut pending = DecodePoll::from_setting(Some("1"));
+    let mut sparse = DecodePoll::from_setting(Some("sparse"));
+    assert_eq!(pending.idle_wait(true, &rows), IDLE_WAIT);
+    assert_eq!(sparse.idle_wait(true, &rows), IDLE_WAIT);
     rows[13][5] = 1;
-    assert_eq!(DecodePoll::Pending.idle_wait(true, &rows).as_millis(), 1);
-    assert_eq!(DecodePoll::Sparse.idle_wait(true, &rows).as_millis(), 2);
+    assert_eq!(pending.idle_wait(true, &rows).as_millis(), 1);
+    assert_eq!(sparse.idle_wait(true, &rows).as_millis(), 2);
     assert_eq!(DecodePoll::Disabled.idle_wait(true, &rows), IDLE_WAIT);
-    for poll in [DecodePoll::Pending, DecodePoll::Sparse] {
-        assert_eq!(poll.idle_wait(false, &rows), IDLE_WAIT);
+    assert_eq!(pending.idle_wait(false, &rows), IDLE_WAIT);
+    assert_eq!(sparse.idle_wait(false, &rows), IDLE_WAIT);
+    for setting in [None, Some("0"), Some("invalid")] {
+        assert_eq!(DecodePoll::from_setting(setting), DecodePoll::Disabled);
     }
 }
 
 #[test]
-fn sparse_poll_tracks_the_last_dp_vote_and_stops_at_high_load() {
-    let sparse = DecodePoll::from_setting(Some("sparse"));
-    let pending = DecodePoll::from_setting(Some("1"));
-    for setting in [None, Some("0"), Some("invalid")] {
-        assert_eq!(DecodePoll::from_setting(setting), DecodePoll::Disabled);
-    }
+fn sparse_poll_tracks_the_last_dp_vote_and_speeds_up_at_high_load() {
     for world in [2, 4, 8, 16, 32] {
         let mut rows = vec![vec![0; 6]; world];
+        let mut sparse = DecodePoll::from_setting(Some("sparse"));
+        let mut pending = DecodePoll::Pending;
         for k in 1..=world {
             rows[world - k][5] = 1;
-            let expected = if k <= (world / 4).max(1) { 2 } else { 10 };
+            let expected = if k <= (world / 4).max(1) { 2 } else { 1 };
             assert_eq!(sparse.idle_wait(true, &rows).as_millis(), expected);
             assert_eq!(pending.idle_wait(true, &rows).as_millis(), 1);
         }
-        rows.iter_mut().for_each(|row| row[5] = 0);
+        rows[1..].iter_mut().for_each(|row| row[5] = 0);
+        assert_eq!(sparse.idle_wait(true, &rows).as_millis(), 1);
+        rows[0][5] = 0;
         assert_eq!(sparse.idle_wait(true, &rows), IDLE_WAIT);
+        rows[0][5] = 1;
+        assert_eq!(sparse.idle_wait(true, &rows).as_millis(), 2);
     }
+}
+
+#[test]
+fn sparse_poll_bounds_slow_rounds_until_every_peer_drains() {
+    let mut rows = vec![vec![0; 6]; 32];
+    let mut poll = DecodePoll::from_setting(Some("sparse"));
+    for step in 0..DecodePoll::COARSE_ROUNDS {
+        // Ranks can change within a burst without resetting its budget.
+        rows[usize::from(step)][5] = 0;
+        rows[usize::from(step) + 1][5] = 1;
+        assert_eq!(poll.idle_wait(true, &rows).as_millis(), 2);
+    }
+    for _ in 0..512 {
+        assert_eq!(poll.idle_wait(true, &rows).as_millis(), 1);
+    }
+    rows.iter_mut().for_each(|row| row[5] = 0);
+    assert_eq!(poll.idle_wait(true, &rows), IDLE_WAIT);
+    rows[7][5] = 1;
+    assert_eq!(poll.idle_wait(true, &rows).as_millis(), 2);
+    assert_eq!(poll.idle_wait(false, &rows), IDLE_WAIT);
+    assert_eq!(poll.idle_wait(true, &rows).as_millis(), 1);
 }
 
 /// How long the scheduler's active page count is reused before it is taken

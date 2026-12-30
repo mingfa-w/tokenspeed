@@ -278,11 +278,17 @@ change low-precision reduction order even at temperature zero.
 Set `TS_DEEPSEEK_V41_DECODE_POLL=1` on every Decode worker to shorten the
 receive timeout of idle DP peers while another rank has a live request
 and the last round had no forward. The timeout changes from 10 ms to
-1 ms. Set `TS_DEEPSEEK_V41_DECODE_POLL=sparse` to use 2 ms only when
-one to a quarter of the ranks have outstanding requests (up to eight
-ranks on DP32, at least one on smaller groups). A single rank contributes
-one vote even if it holds several requests. A busier group uses 10 ms
-in this mode. Both modes restore 10 ms when all requests drain.
+1 ms. With `TS_DEEPSEEK_V41_DECODE_POLL=sparse`, a new burst can start
+with a 2 ms timeout for at most 16 idle votes. This saves wakeups while
+Prefill is still computing. The budget applies when at most a quarter of
+the ranks report outstanding requests (eight ranks on DP32, at least one
+on smaller groups). Each rank contributes one vote regardless of how many
+requests it holds.
+
+A forward or a larger burst ends the coarse interval. Subsequent idle
+votes use 1 ms while any request remains, including when only one peer
+is waiting for its last transfer. After the whole group drains, the
+timeout returns to 10 ms and the next burst gets a fresh budget.
 
 Short polling is opt-in and
 requires DP, no PP and no prefill delay gate. All workers use the
