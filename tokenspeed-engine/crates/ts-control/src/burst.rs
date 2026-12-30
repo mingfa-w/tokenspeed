@@ -66,6 +66,7 @@ const FULL_SLOT_BUDGET: Duration = Duration::from_millis(12);
 const FULL_BATCH: usize = 32;
 const HANDOFF_BUDGET: Duration = Duration::from_millis(8);
 
+const SMALL_ADMISSION_LIMIT: Duration = Duration::from_millis(12);
 const SMALL_BOOTSTRAP_LIMIT: Duration = Duration::from_millis(24);
 const FOLLOWUP_LIMIT: Duration = Duration::from_millis(48);
 const PRESSURE_CHECK: Duration = Duration::from_millis(36);
@@ -109,6 +110,7 @@ fn ingress_active() -> Option<u64> {
 struct Opening {
     start: Instant,
     active: u64,
+    admitted: usize,
     extended: bool,
 }
 
@@ -350,27 +352,44 @@ impl Burst {
             self.opening_checked = true;
             let active = snapshot()?;
             tracing::info!(active, ready = sizes.waiting, "event=ts_prefill_opening");
-            // A small group already present in its entirety only needs
-            // its own bootstraps. Do not wait for speculative arrivals.
-            let all_present = active >= 2 && active == (sizes.waiting + sizes.bootstrapping) as u64;
-            if active >= BLOCK_BATCH as u64 || all_present {
+            // A small local group can still be crossing the frontend
+            // when its first bootstrap completes. Count each request once.
+            let admitted = sizes.waiting + sizes.bootstrapping;
+            let small = (2..BLOCK_BATCH as u64).contains(&active) && active >= admitted as u64;
+            if active >= BLOCK_BATCH as u64 || small {
                 self.opening = Some(Opening {
                     start: now,
                     active,
+                    admitted,
                     extended: active >= 2 * BLOCK_BATCH as u64,
                 });
             }
         }
+        let opening = self.opening?;
         let Opening {
             start,
             active,
+            admitted,
             extended,
-        } = self.opening?;
+        } = opening;
         let elapsed = now.duration_since(start);
         if active < BLOCK_BATCH as u64 {
-            let present = (sizes.waiting + sizes.bootstrapping) as u64;
-            if present == active && sizes.bootstrapping != 0 && elapsed < SMALL_BOOTSTRAP_LIMIT {
-                return Some(Decision::Wait);
+            let present = sizes.waiting + sizes.bootstrapping;
+            // Stop if the group shrinks or outgrows the hint. Neither
+            // admissions nor handshakes restart the original deadline.
+            if present >= admitted && present <= active as usize {
+                let waiting_for_input =
+                    present < active as usize && elapsed < SMALL_ADMISSION_LIMIT;
+                let waiting_for_bootstrap = present == active as usize
+                    && sizes.bootstrapping != 0
+                    && elapsed < SMALL_BOOTSTRAP_LIMIT;
+                if waiting_for_input || waiting_for_bootstrap {
+                    self.opening = Some(Opening {
+                        admitted: present,
+                        ..opening
+                    });
+                    return Some(Decision::Wait);
+                }
             }
         } else if sizes.waiting < BLOCK_BATCH && elapsed < FIRST_BATCH_LIMIT {
             if elapsed < PRESSURE_CHECK || extended {
@@ -385,9 +404,8 @@ impl Burst {
             // alone must not extend a small burst. Do not add the counts.
             if current > BLOCK_BATCH as u64 || admitted >= BLOCK_BATCH {
                 self.opening = Some(Opening {
-                    start,
-                    active,
                     extended: true,
+                    ..opening
                 });
                 tracing::info!(active = current, admitted, "event=ts_prefill_recheck");
                 return Some(Decision::Wait);
@@ -719,8 +737,8 @@ mod tests {
     }
 
     #[test]
-    fn one_snapshot_per_idle_wave_and_no_extra_wait_at_low_load() {
-        for active in [None, Some(0), Some(1), Some(2), Some(4), Some(7)] {
+    fn one_snapshot_per_idle_wave_and_no_extra_wait_for_a_singleton() {
+        for active in [None, Some(0), Some(1)] {
             let mut b = Burst::default();
             b.admit(1024);
             let t = Instant::now();
@@ -730,6 +748,75 @@ mod tests {
             assert_eq!(b.decide(t, &wave(2, 0, 0, 0)), Decision::Wait);
             assert_eq!(
                 b.decide(t + Duration::from_millis(12), &wave(2, 0, 0, 0)),
+                Decision::Admit
+            );
+        }
+    }
+
+    #[test]
+    fn small_hint_below_admission_count_does_not_start_a_window() {
+        for active in 2..BLOCK_BATCH {
+            let mut b = Burst::default();
+            b.admit(1024);
+            let sizes = wave(1, active, 0, 0);
+            assert_eq!(
+                b.opening_decision(Instant::now(), &sizes, || Some(active as u64)),
+                None
+            );
+        }
+    }
+
+    #[test]
+    fn small_arrivals_and_bootstraps_share_the_original_start() {
+        let t = Instant::now();
+        for active in 2..BLOCK_BATCH {
+            for ready in 1..active {
+                let mut b = Burst::default();
+                b.admit(1024);
+                let first = wave(ready, 0, 0, 0);
+                assert_eq!(
+                    b.opening_decision(t, &first, || Some(active as u64)),
+                    Some(Decision::Wait)
+                );
+                let pending = wave(ready, active - ready, 0, 0);
+                assert_eq!(
+                    b.opening_decision(t + Duration::from_millis(11), &pending, || panic!()),
+                    Some(Decision::Wait)
+                );
+                assert_eq!(
+                    b.decide(t + Duration::from_millis(23), &pending),
+                    Decision::Wait
+                );
+                assert_eq!(
+                    b.decide(t + SMALL_BOOTSTRAP_LIMIT, &pending),
+                    Decision::Admit
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn small_arrivals_release_on_timeout_progress_or_cancellation() {
+        for (next, ms) in [
+            (wave(2, 0, 0, 0), 12),
+            (wave(1, 0, 0, 0), 2),
+            (wave(4, 0, 0, 0), 2),
+            (wave(4, 1, 0, 0), 2),
+            (wave(8, 0, 0, 0), 2),
+        ] {
+            let t = Instant::now();
+            let mut b = Burst::default();
+            b.admit(1024);
+            assert_eq!(
+                b.opening_decision(t, &wave(1, 0, 0, 0), || Some(4)),
+                Some(Decision::Wait)
+            );
+            assert_eq!(
+                b.decide(t + Duration::from_millis(1), &wave(2, 0, 0, 0)),
+                Decision::Wait
+            );
+            assert_eq!(
+                b.decide(t + Duration::from_millis(ms), &next),
                 Decision::Admit
             );
         }

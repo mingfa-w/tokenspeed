@@ -223,11 +223,12 @@ can report a lower bound of nine for 9–15 outstanding posts. A stale
 or missing recheck alone never extends this window.
 This replaces the ordinary 12 ms window for that decision. Eight ready
 requests end the wait immediately. New arrivals cannot extend it.
-A singleton keeps the ordinary policy. For a hint of two to seven,
-only when that exact number is already waiting or bootstrapping,
-release immediately once all are ready. Allow up to 24 ms for those
-existing handshakes. A change in group size ends that wait. A partial
-arrival without matching pressure keeps the ordinary policy.
+A lone request with a hint of one runs immediately. A local count of
+two to seven can include requests still being parsed. Give that group
+up to 12 ms to reach the scheduler. Once the whole group is present,
+allow up to 24 ms from the original start for existing handshakes.
+Release as soon as the group is ready, shrinks or exceeds the hint.
+Neither a new arrival nor a completed handshake resets either deadline.
 Inputs of mixed lengths, active forwards and outgoing KV handoffs cannot
 start an extended window. The hint conveys no allocation or completion
 authority. Only scheduler state selects requests for the actual forward.
