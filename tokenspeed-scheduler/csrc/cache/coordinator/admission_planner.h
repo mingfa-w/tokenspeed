@@ -1035,25 +1035,23 @@ protected:
             });
     }
 
-    // The candidates the walk in fitWithEviction would select up to the
-    // demand's first fit, less those that cannot change what it keeps; or
-    // nullopt where that is not shown here, and the walk runs instead.
+    // A subsequence of the policy walk that gives the same first fit and
+    // minimized victims, or nullopt if the full walk is needed.
     //
-    // A demand some uncached group (a replayable window, say) cannot place in
-    // its holes needs empty parents, and a parent of a cached group empties
-    // only once the walk reaches its newest entry: with the epochs mixed in
-    // every parent, that is most of the cache. Each tracked parent's newest
-    // epoch gives that point directly (EmptiableParents). The
-    // walk's fit holds first at the event F where the demand fits with every
-    // cached group's own holes taken as enough -- a parent emptying, or a
-    // request reclaim -- once each cached group's oldest candidates outside
-    // the parents emptied by F (Q) give it the holes it lacks, all before F.
-    // Then the walk selects exactly what this returns plus cached entries
-    // outside those parents and newer than Q, which only add holes no group
-    // still needs: no fit and no Minimize decision changes with them, and
-    // Minimize restores every one. Without segments every candidate leaves
-    // alone; State groups rank by checkpoint aging, which a parent's epoch
-    // does not give, so either keeps the walk.
+    // F is the first point when the uncached groups can fit, possibly
+    // the start. Only a request release or a parent emptying can get us
+    // there. A cached parent empties at its newest eligible child
+    // (EmptiableParents). Take all those children and, outside those
+    // parents, each cached group's oldest candidates until its holes
+    // suffice. Stop the shortcut if another cached parent would empty.
+    //
+    // Any skipped candidate can only add a surplus hole in its own group.
+    // Earlier candidates still supply that group's holes, even with every
+    // parent emptied by F counted as contributing zero holes. This remains
+    // true as Minimize restores in reverse order: the skipped location
+    // would be restored before any of those earlier candidates. With
+    // segments a candidate can take others with it, and State aging changes
+    // the order, so keep the full walk for either.
     //
     // Virtual so that a test can compare the selection with the walk; an
     // override returns nullopt or this function's result.
@@ -1091,8 +1089,11 @@ protected:
         }
         ShadowOccupancy shadow{pool_, groups_};
         if (shadow.Fits(uncached_demands)) {
-            // Only cached holes are short: the walk ends within the oldest entries.
-            return std::nullopt;
+            // A single cached group cannot make us traverse another
+            // group's surplus. Keep the ordinary walk for fully cached
+            // layouts too: a small growth need not scan every parent.
+            const auto count = static_cast<std::size_t>(std::ranges::count(cached, true));
+            if (count < 2 || count == groups_.size()) return std::nullopt;
         }
 
         // Events in walk order until the demand fits on the uncached groups.
@@ -1102,7 +1103,7 @@ protected:
         CacheEvictionCandidates::EmptiableParents parents{groups_, cached, pool_, constraints.protected_locations};
         std::size_t next_reclaim = 0;
         std::optional<VictimCandidate> fit;
-        while (!fit) {
+        while (!shadow.Fits(uncached_demands)) {
             const std::span<const VictimCandidate> children = parents.Earliest();
             const VictimCandidate* reclaim = next_reclaim < constraints.request_reclaim_candidates.size()
                                                  ? &constraints.request_reclaim_candidates[next_reclaim]
@@ -1114,62 +1115,63 @@ protected:
                     through_fit.push_back(child);
                 }
                 emptied[static_cast<std::size_t>(children.back().location.lcm_block_id)] = true;
-                if (shadow.Fits(uncached_demands)) {
-                    fit = children.back();
-                }
+                fit = children.back();
                 parents.PopEarliest();
             } else if (reclaim != nullptr) {
                 shadow.Remove(reclaim->group_id, reclaim->location);
                 through_fit.push_back(*reclaim);
                 ++next_reclaim;
-                if (shadow.Fits(uncached_demands)) {
-                    fit = *reclaim;
-                }
+                fit = *reclaim;
             } else {
                 return std::nullopt;
             }
         }
 
         // Q: each cached group's oldest candidates outside the emptied
-        // parents, until its holes are enough; all must precede the fit.
+        // parents, until its holes are enough. Each group has its own
+        // order, so no need to read one group's surplus while waiting
+        // for a hole in another.
         std::vector<std::int64_t> pair_scratch;
         const auto short_of_holes = [&](std::uint32_t i) {
             const std::span<const std::int64_t> holes = shadow.HolesByBucket(i);
             pair_scratch.assign(holes.size(), 0);
             return ParentsNeededForBucketsAndPairs(block_demands[i], holes, pool_.Packing(i), pair_scratch) > 0;
         };
-        std::size_t num_short = 0;
+        CacheEvictionCandidates oldest{groups_, pool_, device_aging_};
+        std::optional<VictimCandidate> last = fit;
         for (std::uint32_t i = 0; i < groups_.size(); ++i) {
-            if (cached[i] && short_of_holes(i)) {
-                ++num_short;
+            if (!cached[i]) continue;
+            while (short_of_holes(i)) {
+                const auto candidate =
+                    oldest.NextInGroup(i, constraints.protected_locations, constraints.request_reclaim_locations);
+                if (!candidate) return std::nullopt;
+                if (emptied[static_cast<std::size_t>(candidate->location.lcm_block_id)]) continue;
+                if (!last || CacheEvictionCandidates::Before(*last, *candidate)) {
+                    // Another parent emptying would take its holes out
+                    // of the group. That case needs the merged walk.
+                    const auto next = parents.Earliest();
+                    if (!next.empty() && !CacheEvictionCandidates::Before(*candidate, next.back())) {
+                        return std::nullopt;
+                    }
+                    last = *candidate;
+                }
+                shadow.Remove(i, candidate->location);
+                through_fit.push_back(*candidate);
             }
         }
-        CacheEvictionCandidates oldest{groups_, pool_, device_aging_};
-        // Selection only matters to checkpoint aging, which needs a State group.
-        const auto not_selected = [](CacheBlockLocation) { return false; };
-        while (num_short > 0) {
-            const std::optional<VictimCandidate> candidate =
-                oldest.Next(std::span<const VictimCandidate>{}, constraints.protected_locations,
-                            constraints.request_reclaim_locations, not_selected);
-            if (!candidate || !CacheEvictionCandidates::Before(*candidate, *fit)) {
-                return std::nullopt;
-            }
-            if (emptied[static_cast<std::size_t>(candidate->location.lcm_block_id)] ||
-                !short_of_holes(candidate->group_id)) {
-                continue;
-            }
-            shadow.Remove(candidate->group_id, candidate->location);
-            through_fit.push_back(*candidate);
-            if (!short_of_holes(candidate->group_id)) {
-                --num_short;
-            }
+        // A release in an uncached group may fund the remaining demand
+        // before all the holes are needed. Include it in policy order.
+        while (last && next_reclaim < constraints.request_reclaim_candidates.size()) {
+            const auto& release = constraints.request_reclaim_candidates[next_reclaim++];
+            if (!CacheEvictionCandidates::Before(release, *last)) break;
+            through_fit.push_back(release);
         }
         CacheEvictionCandidates::Sort(through_fit);
         return through_fit;
     }
 
-    // Selects `candidates`, each alone as the walk takes it; the demand first
-    // fits after the last (candidatesThroughParentFit).
+    // Take candidates in walk order. Empty parents may fund some of
+    // the demand before every cached group has enough holes of its own.
     void selectThroughParentFit(std::span<const VictimCandidate> candidates,
                                 std::span<const BlockPlacementDemand> block_demands,
                                 const AdmissionCandidateConstraints& constraints,
@@ -1189,7 +1191,7 @@ protected:
             takeVictimSet(std::move(*expanded), candidate.location, selection);
             return true;
         });
-        _assert(fits && next == candidates.size(), "the demand first fits after the last candidate through the fit");
+        _assert(fits, "the candidates through the parent fit must cover the demand");
     }
 
     // The store planned on, read through its public views (NodeEntries,

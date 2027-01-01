@@ -376,22 +376,29 @@ plans, so every plan starts with fresh tables and occupancy state. No array
 proportional to a sparse Host pool's theoretical slot count is initialized for
 planning.
 
-Emptying parents is where eviction gets expensive. A demand an uncached group
-(a replayable window) cannot place in its holes needs empty parents, and a
-parent of a cached group empties only once the walk reaches its newest entry:
-when placement has mixed access epochs inside parents, that is most of the
-cache, and `Minimize` hands nearly all of it back. In a model without State
-groups, each cached group's Device index therefore keeps, per LCM parent, its
-entry count and newest access epoch (`PrefixCacheIndex::ParentEntries`), and
-the planner first builds the walk's
-selection through the demand's first fit from those parents
-(`AdmissionPlanner::candidatesThroughParentFit`), leaving out the cached
-entries that only add holes no group still needs. This is not a second
-policy: it selects and keeps exactly what the walk would, in the same order,
-and it applies only where that holds by construction -- without segment
-eviction, without State groups, and when the holes the cached groups lack
-come from entries older than the fit. Anywhere else the walk runs.
-`test_parent_fit_eviction.cpp` holds the two to the same plans.
+An uncached group such as a replayable window needs empty parents once it
+outgrows its holes. A cached parent can empty only when the walk reaches
+its newest entry. With access epochs mixed inside each parent, the walk
+can take most of the cache and `Minimize` can return nearly all of it.
+For models without State groups the Device index tracks each LCM parent's
+entry count and newest access epoch (`PrefixCacheIndex::ParentEntries`).
+
+`AdmissionPlanner::candidatesThroughParentFit` uses that index to find
+the first point where the uncached groups fit. This can be the start of
+the walk. It keeps the children of every parent emptied through that point.
+Outside those parents it reads each cached group's oldest candidates
+until that group has enough holes, accounting for ownership buckets and
+pairs. For example, if one group needs a single hole and another needs
+newer entries, the first group's surplus can be skipped. The reverse
+pass would restore those entries before it reached the older hole.
+
+The planner merges these candidates with intervening request releases in
+policy order. A release can fund a different group's growth, so selection
+stops at the first actual fit. If finding the holes would cross another
+parent emptying, the full walk decides. Segment eviction, State groups
+and releases in cached groups also use the full walk.
+`test_parent_fit_eviction.cpp` compares the ordered victims and copy-in
+reservations with that walk.
 
 Replicated groups have one ownership bucket: every Host hit needs a Device
 destination in that bucket, without looking up or temporarily owning the Host

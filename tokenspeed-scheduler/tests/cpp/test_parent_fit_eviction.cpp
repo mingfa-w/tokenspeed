@@ -227,6 +227,98 @@ protected:
     Scheduler scheduler_;
 };
 
+TEST_P(ParentFitEvictionTest, FinishesAtALaterHoleAfterTheWindowReleases) {
+    // Leave the two history parents full. The first two releases can
+    // fund both SWA parents but neither history group's growth. While we
+    // wait for the first block of group 1, group 2 offers four extra
+    // blocks the walk would return in Minimize.
+    auto& store = Coordinator().Store();
+    auto& pool = store.DevicePool();
+    const auto owners = pool.AcquireBlocks(0, 37);
+    auto newer = pool.AcquireBlocks(1, 4);
+    auto older = pool.AcquireBlocks(2, 6);
+    const auto tail = pool.AcquireBlocks(3, 2);
+    ASSERT_EQ(pool.NumEmptyLcmBlocks(), 0);
+    ASSERT_EQ(owners.size(), 37u);
+    ASSERT_EQ(tail.size(), 2u);
+    auto cache = [&](std::uint32_t g, std::vector<CacheBlockRef>& blocks, std::uint64_t epoch) {
+        for (std::size_t i = 0; i < blocks.size(); ++i) {
+            const CacheKey key{.group_id = g, .content_hash = ContentHash{std::to_string(i)}};
+            Coordinator().GroupPrefixIndex(g).Register(pool, blocks[i], key, epoch + i, static_cast<std::int32_t>(i),
+                                                       CacheBoundaryKind::kChunk, nullptr, nullptr);
+        }
+        blocks.clear();
+    };
+    ASSERT_EQ(newer.size(), 4u);
+    ASSERT_EQ(older.size(), 6u);
+    const auto needed = newer.front()->Location();
+    const auto first = older.front()->Location();
+    CacheBlockRef pin = older.back();
+    cache(1, newer, 20);
+    cache(2, older, 1);
+
+    AdmissionCandidateConstraints constraints{std::pmr::get_default_resource()};
+    const auto release = [&](std::uint32_t g, const CacheBlockRef& block) {
+        constraints.request_reclaim_locations.insert(block->Location());
+        constraints.request_reclaim_candidates.push_back(
+            CacheEvictionCandidates::MakeCandidate(store.Groups()[g], block->Location(), std::nullopt));
+    };
+    release(0, owners[0]);
+    release(0, owners[1]);
+    release(3, tail.front());
+    CacheEvictionCandidates::Sort(constraints.request_reclaim_candidates);
+    std::vector<BlockPlacementDemand> demands(4);
+    for (std::uint32_t g = 0; g < 4; ++g) {
+        demands[g].blocks_by_bucket.resize(store.Groups()[g].Allocator().ShardCount());
+        demands[g].any_bucket_blocks = g == 0 ? 2 : 1;
+    }
+    struct Probe : AdmissionPlanner {
+        using AdmissionPlanner::AdmissionPlanner;
+        using AdmissionPlanner::candidatesThroughParentFit;
+        using AdmissionPlanner::selectThroughParentFit;
+    };
+    const PrefixProbe prefix{};
+    const Probe probe{store, {}, {}, std::nullopt, std::nullopt, prefix, {}, {}, false, nullptr};
+    const auto selected = probe.candidatesThroughParentFit(demands, constraints);
+    ASSERT_TRUE(selected);
+    ASSERT_EQ(selected->size(), 5u);
+    EXPECT_EQ((*selected)[3].location, first);
+    EXPECT_EQ(selected->back().location, needed);
+    EXPECT_TRUE(std::ranges::is_sorted(*selected, CacheEvictionCandidates::Before));
+
+    // Only the two groups that cache need space on first admission.
+    // There are no releases before the holes, and the older group's
+    // surplus should still be skipped.
+    auto history = demands;
+    history[0].any_bucket_blocks = 0;
+    history[3].any_bucket_blocks = 0;
+    const AdmissionCandidateConstraints none{std::pmr::get_default_resource()};
+    const auto initial = probe.candidatesThroughParentFit(history, none);
+    ASSERT_TRUE(initial);
+    ASSERT_EQ(initial->size(), 2u);
+    EXPECT_EQ(initial->front().location, first);
+    EXPECT_EQ(initial->back().location, needed);
+
+    // A third window release supplies the last history parent. Stop
+    // at the first group 2 hole, before the group 1 hole in the list.
+    release(0, owners[2]);
+    CacheEvictionCandidates::Sort(constraints.request_reclaim_candidates);
+    const auto extra = probe.candidatesThroughParentFit(demands, constraints);
+    ASSERT_TRUE(extra);
+    ASSERT_EQ(extra->size(), 6u);
+    ASSERT_EQ(extra->back().location, needed);
+    AdmissionSelectionState selection{store, std::pmr::get_default_resource()};
+    probe.selectThroughParentFit(*extra, demands, constraints, selection);
+    ASSERT_EQ(selection.eviction.victims.size(), 5u);
+    ASSERT_EQ(selection.eviction.victims.back().members.size(), 1u);
+    EXPECT_EQ(selection.eviction.victims.back().members.front().location, first);
+
+    // Without the pin the older parent would empty first. Its capacity
+    // can fund the other group's growth, so the merged walk must decide.
+    pin = {};
+    EXPECT_FALSE(probe.candidatesThroughParentFit(demands, constraints));
+}
+
 TEST_P(ParentFitEvictionTest, SelectsWhatTheWalkSelects) {
     std::mt19937 random(20261118 + GetParam());
     std::vector<std::vector<std::int32_t>> histories;

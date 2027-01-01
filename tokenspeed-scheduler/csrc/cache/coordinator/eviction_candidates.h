@@ -102,6 +102,22 @@ public:
 
     static bool Before(const Candidate& lhs, const Candidate& rhs) { return evictionKey(lhs) < evictionKey(rhs); }
 
+    // For the parent fit, read a single independent group's share of
+    // the walk. Stop once its holes suffice, even if the next group
+    // needs much newer entries. State aging and request releases need
+    // the merged traversal in Next.
+    std::optional<Candidate> NextInGroup(std::uint32_t id, const LocationSet& protected_locations,
+                                         const LocationSet& request_reclaim_locations) {
+        _assert(!isState(id), "a State group needs the merged traversal");
+        GroupCursor& group = cursors_[id];
+        while (group.next_candidate == group.candidates.size()) {
+            const auto epoch = peekEpoch(group);
+            if (!epoch) return std::nullopt;
+            loadEpoch(group, *epoch, protected_locations, request_reclaim_locations);
+        }
+        return group.candidates[group.next_candidate++];
+    }
+
     // Every Candidate field is part of evictionKey, so candidates with equal
     // keys are identical and the sorted sequence is unique: each way below
     // reaches the same one. An epoch loaded in physical order is often
