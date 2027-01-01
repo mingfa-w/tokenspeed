@@ -1043,7 +1043,9 @@ protected:
     // there. A cached parent empties at its newest eligible child
     // (EmptiableParents). Take all those children and, outside those
     // parents, each cached group's oldest candidates until its holes
-    // suffice. Stop the shortcut if another cached parent would empty.
+    // suffice. We can include one more parent if its group has not yet
+    // been scanned. In that case stop at its newest child, and require a
+    // fit by then. No prefix we consider empties an unaccounted parent.
     //
     // Any skipped candidate can only add a surplus hole in its own group.
     // Earlier candidates still supply that group's holes, even with every
@@ -1101,6 +1103,13 @@ protected:
         // By LCM block id: the parents the events emptied.
         std::vector<bool> emptied(static_cast<std::size_t>(pool_.NumLcmBlocks()) + 1, false);
         CacheEvictionCandidates::EmptiableParents parents{groups_, cached, pool_, constraints.protected_locations};
+        const auto empty_parent = [&](std::span<const VictimCandidate> children) {
+            for (const VictimCandidate& child : children) {
+                shadow.Remove(child.group_id, child.location);
+                through_fit.push_back(child);
+            }
+            emptied[static_cast<std::size_t>(children.back().location.lcm_block_id)] = true;
+        };
         std::size_t next_reclaim = 0;
         std::optional<VictimCandidate> fit;
         while (!shadow.Fits(uncached_demands)) {
@@ -1110,11 +1119,7 @@ protected:
             const auto children = reclaim ? parents.Earliest(reclaim->rank_epoch) : parents.Earliest();
             if (!children.empty() &&
                 (reclaim == nullptr || CacheEvictionCandidates::Before(children.back(), *reclaim))) {
-                for (const VictimCandidate& child : children) {
-                    shadow.Remove(child.group_id, child.location);
-                    through_fit.push_back(child);
-                }
-                emptied[static_cast<std::size_t>(children.back().location.lcm_block_id)] = true;
+                empty_parent(children);
                 fit = children.back();
                 parents.PopEarliest();
             } else if (reclaim != nullptr) {
@@ -1139,19 +1144,31 @@ protected:
         };
         CacheEvictionCandidates oldest{groups_, pool_, device_aging_};
         std::optional<VictimCandidate> last = fit;
+        bool stop_at_parent = false;
         for (std::uint32_t i = 0; i < groups_.size(); ++i) {
             if (!cached[i]) continue;
             while (short_of_holes(i)) {
                 const auto candidate =
                     oldest.NextInGroup(i, constraints.protected_locations, constraints.request_reclaim_locations);
-                if (!candidate) return std::nullopt;
+                if (!candidate) {
+                    if (stop_at_parent) break;
+                    return std::nullopt;
+                }
                 if (emptied[static_cast<std::size_t>(candidate->location.lcm_block_id)]) continue;
                 if (!last || CacheEvictionCandidates::Before(*last, *candidate)) {
-                    // Another parent emptying would take its holes out
-                    // of the group. That case needs the merged walk.
+                    if (stop_at_parent) break;
                     const auto next = parents.Earliest(candidate->rank_epoch);
                     if (!next.empty() && !CacheEvictionCandidates::Before(*candidate, next.back())) {
-                        return std::nullopt;
+                        // An earlier group may have stopped once this parent's
+                        // holes sufficed. Only take a parent from a later group:
+                        // none of its children have been taken or skipped yet.
+                        // Include them all, then take the remaining groups'
+                        // holes only through this parent's newest child.
+                        if (next.back().group_id <= i) return std::nullopt;
+                        empty_parent(next);
+                        last = next.back();
+                        stop_at_parent = true;
+                        break;
                     }
                     last = *candidate;
                 }
@@ -1164,8 +1181,12 @@ protected:
         while (last && next_reclaim < constraints.request_reclaim_candidates.size()) {
             const auto& release = constraints.request_reclaim_candidates[next_reclaim++];
             if (!CacheEvictionCandidates::Before(release, *last)) break;
+            if (stop_at_parent) shadow.Remove(release.group_id, release.location);
             through_fit.push_back(release);
         }
+        // At the cutoff some groups may still need parents. Only the full
+        // walk can decide which later candidates should fund that growth.
+        if (stop_at_parent && !shadow.Fits(block_demands)) return std::nullopt;
         CacheEvictionCandidates::Sort(through_fit);
         return through_fit;
     }

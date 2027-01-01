@@ -313,9 +313,51 @@ TEST_P(ParentFitEvictionTest, FinishesAtALaterHoleAfterTheWindowReleases) {
     ASSERT_EQ(selection.eviction.victims.back().members.size(), 1u);
     EXPECT_EQ(selection.eviction.victims.back().members.front().location, first);
 
-    // Without the pin the older parent would empty first. Its capacity
-    // can fund the other group's growth, so the merged walk must decide.
+    // Without the pin the other parent would empty before the group 1
+    // hole. Include the whole parent, but still stop at its first child:
+    // the third window release made the other five children unnecessary.
     pin = {};
+    const auto cutoff = probe.candidatesThroughParentFit(demands, constraints);
+    ASSERT_TRUE(cutoff);
+    ASSERT_EQ(cutoff->size(), 10u);
+    EXPECT_TRUE(std::ranges::is_sorted(*cutoff, CacheEvictionCandidates::Before));
+    AdmissionSelectionState through_release{store, std::pmr::get_default_resource()};
+    probe.selectThroughParentFit(*cutoff, demands, constraints, through_release);
+    ASSERT_EQ(through_release.eviction.victims.size(), 5u);
+    EXPECT_EQ(through_release.eviction.victims.back().members.front().location, first);
+
+    // Without releases both groups would need parents by the cutoff.
+    // Emptying group 2 alone won't cover both, so keep the full walk.
+    EXPECT_FALSE(probe.candidatesThroughParentFit(history, none));
+    history[2].any_bucket_blocks = 0;
+    const auto funded = probe.candidatesThroughParentFit(history, none);
+    ASSERT_TRUE(funded);
+    ASSERT_EQ(funded->size(), 6u);
+    AdmissionSelectionState through_parent{store, std::pmr::get_default_resource()};
+    probe.selectThroughParentFit(*funded, history, none, through_parent);
+    ASSERT_EQ(through_parent.eviction.victims.size(), 6u);
+    for (const auto& set : through_parent.eviction.victims) {
+        ASSERT_EQ(set.members.size(), 1u);
+        EXPECT_EQ(set.members.front().group_id, 2u);
+    }
+
+    // In its own group the last child would also be the candidate
+    // supplying the final hole. Never count it a second time.
+    history[1].any_bucket_blocks = 0;
+    history[2].any_bucket_blocks = 6;
+    EXPECT_FALSE(probe.candidatesThroughParentFit(history, none));
+
+    // Nor may a later group borrow from a group already scanned. Touch
+    // group 2 so group 1 now has the earlier parent. Its first hole has
+    // already been counted when group 2 asks for a hole of its own.
+    for (std::size_t i = 0; i < 6; ++i) {
+        const CacheKey key{.group_id = 2, .content_hash = ContentHash{std::to_string(i)}};
+        auto& index = Coordinator().GroupPrefixIndex(2);
+        auto block = index.Find(pool, key);
+        ASSERT_TRUE(block);
+        index.Register(pool, block, key, 40 + i, static_cast<std::int32_t>(i), CacheBoundaryKind::kChunk, nullptr,
+                       nullptr);
+    }
     EXPECT_FALSE(probe.candidatesThroughParentFit(demands, constraints));
 }
 

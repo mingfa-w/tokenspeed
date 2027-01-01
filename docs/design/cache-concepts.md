@@ -399,9 +399,13 @@ pass would restore those entries before it reached the older hole.
 
 The planner merges these candidates with intervening request releases in
 policy order. A release can fund a different group's growth, so selection
-stops at the first actual fit. If finding the holes would cross another
-parent emptying, the full walk decides. Segment eviction, State groups
-and releases in cached groups also use the full walk.
+stops at the first actual fit. If finding holes reaches another parent
+emptying in a group yet to be scanned, all its children can be included
+before scanning that group. Stop at its newest child. Candidates outside
+these parents still supply their groups' oldest holes up to this cutoff.
+Use the full walk if the demand still does not fit or if the parent
+belongs to a group already being scanned or passed. Segment eviction,
+State groups and releases in cached groups also use the full walk.
 `test_parent_fit_eviction.cpp` compares the ordered victims and copy-in
 reservations with that walk.
 
