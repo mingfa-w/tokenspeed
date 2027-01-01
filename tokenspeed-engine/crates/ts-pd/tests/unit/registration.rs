@@ -1005,8 +1005,8 @@ fn sent_prompt(peer: &mut PrefillPeer, rid: &str, id: u64) {
     state.rooms.update(id, TransferPoll::Success);
 }
 
-#[test]
-fn early_prefill_completion_needs_every_writer_and_only_fires_once() {
+fn two_prefill_ranks(run: impl Fn(usize, Mesh, Group) + Sync) {
+    let run = &run;
     let listeners: Vec<_> = (0..2)
         .map(|_| ts_collective::Listener::bind("127.0.0.1").unwrap())
         .collect();
@@ -1018,45 +1018,73 @@ fn early_prefill_completion_needs_every_writer_and_only_fires_once() {
         for (rank, listener) in listeners.into_iter().enumerate() {
             let addresses = &addresses;
             scope.spawn(move || {
-                let native = NativeLibrary::new();
-                let (mut peer, _outbox, _, _) = allocation_peer_for_protocol(
-                    &native,
-                    Duration::from_secs(60),
-                    false,
-                    "ascend_direct",
-                );
-                let mut mesh =
+                let mesh =
                     Mesh::connect(rank, listener, addresses, Duration::from_secs(5)).unwrap();
                 let group = Group::new(0, vec![0, 1], rank).unwrap();
-                sent_prompt(&mut peer, "slow", 7);
-                sent_prompt(&mut peer, "fast", 8);
-                // One rank still holds source pages even though it has
-                // published success. Other rooms may retire independently.
-                let pending = (rank == 1).then(|| {
-                    let mut state = peer.shared.state();
-                    state.pending_chunks.insert(7, 1);
-                    let _ = state.transfer_load.reserve(4, 1);
-                    PendingChunk {
-                        shared: peer.shared.clone(),
-                        room: 7,
-                        affinity: Some(4),
-                    }
-                });
-                assert_eq!(
-                    peer.completed_prefills(&mut mesh, &group).unwrap(),
-                    ["fast"]
-                );
-                assert!(peer.has_room(7));
-                assert!(!peer.has_room(8));
-                drop(pending);
-                assert_eq!(
-                    peer.completed_prefills(&mut mesh, &group).unwrap(),
-                    ["slow"]
-                );
-                assert!(peer.poll(&mut mesh, &group).unwrap().is_empty());
-                assert!(!peer.has_in_flight());
+                run(rank, mesh, group);
             });
         }
+    });
+}
+
+#[test]
+fn one_deferred_owners_timeout_retires_the_room_on_every_rank() {
+    two_prefill_ranks(|rank, mut mesh, group| {
+        let native = NativeLibrary::new();
+        let (mut peer, outbox, _, _) = deferred_allocation_peer(&native, Duration::ZERO);
+        peer.register("prompt", &room(7)).unwrap();
+        // Even a zero budget cannot expire before the final chunk. Only
+        // the follower has dispatched it by the second collective.
+        assert_eq!(peer.poll(&mut mesh, &group).unwrap(), []);
+        if rank == 1 {
+            outbox.mark_pages_held(&["prompt".to_owned()]);
+        }
+        assert_eq!(
+            peer.poll(&mut mesh, &group).unwrap(),
+            [
+                PdEvent::Failed("prompt".to_owned()),
+                PdEvent::Stopped("prompt".to_owned())
+            ]
+        );
+        assert!(!peer.has_in_flight());
+        outbox.mark_pages_held(&["prompt".to_owned()]);
+        assert_eq!(peer.poll(&mut mesh, &group).unwrap(), []);
+    });
+}
+
+#[test]
+fn early_prefill_completion_needs_every_writer_and_only_fires_once() {
+    two_prefill_ranks(|rank, mut mesh, group| {
+        let native = NativeLibrary::new();
+        let (mut peer, _outbox, _, _) =
+            allocation_peer_for_protocol(&native, Duration::from_secs(60), false, "ascend_direct");
+        sent_prompt(&mut peer, "slow", 7);
+        sent_prompt(&mut peer, "fast", 8);
+        // One rank still holds source pages even though it has
+        // published success. Other rooms may retire independently.
+        let pending = (rank == 1).then(|| {
+            let mut state = peer.shared.state();
+            state.pending_chunks.insert(7, 1);
+            let _ = state.transfer_load.reserve(4, 1);
+            PendingChunk {
+                shared: peer.shared.clone(),
+                room: 7,
+                affinity: Some(4),
+            }
+        });
+        assert_eq!(
+            peer.completed_prefills(&mut mesh, &group).unwrap(),
+            ["fast"]
+        );
+        assert!(peer.has_room(7));
+        assert!(!peer.has_room(8));
+        drop(pending);
+        assert_eq!(
+            peer.completed_prefills(&mut mesh, &group).unwrap(),
+            ["slow"]
+        );
+        assert!(peer.poll(&mut mesh, &group).unwrap().is_empty());
+        assert!(!peer.has_in_flight());
     });
 }
 

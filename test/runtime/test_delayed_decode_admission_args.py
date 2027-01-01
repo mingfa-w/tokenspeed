@@ -131,6 +131,57 @@ def test_deferred_allocation_refuses_unsupported_layouts(layout, refused):
     assert args.disaggregation_decode_allocation_policy == "early"
 
 
+@pytest.mark.parametrize("size", [2, 8])
+def test_deferred_allocation_accepts_one_full_query_and_page_shard_group(size):
+    args = prepare_server_args(
+        [
+            "--model",
+            "unused",
+            "--disaggregation-mode",
+            "prefill",
+            "--disaggregation-decode-allocation-policy",
+            "deferred",
+            "--disaggregation-layerwise-interval",
+            "0",
+            "--attn-tp-size",
+            str(size),
+            "--kv-parallel-size",
+            str(size),
+            "--query-context-parallel-size",
+            str(size),
+            "--attention-backend",
+            "dsa",
+        ]
+    )
+    assert args.disaggregation_decode_allocation_policy == "deferred"
+    attn = args.mapping.attn
+    assert attn.tp_size == attn.kvp_size == attn.qcp_size == size
+    assert attn.dp_size == 1
+
+
+@pytest.mark.parametrize(
+    "world, qcp, kvp",
+    [
+        (2, 2, 1),
+        (2, 1, 2),
+        (4, 2, 2),
+    ],
+)
+def test_deferred_allocation_refuses_partial_or_multiple_owner_groups(world, qcp, kvp):
+    expected = "requires attention DP 1" if world > 2 else "attention TP > 1"
+    with pytest.raises(ValueError, match=expected):
+        ServerArgs(
+            **DEFERRED,
+            disaggregation_layerwise_interval=0,
+            world_size=world,
+            attn_tp_size=2,
+            data_parallel_size=world // 2,
+            query_context_parallel_size=qcp,
+            kv_parallel_size=kvp,
+            attention_backend="dsa",
+        )
+
+
 def test_deferred_allocation_names_every_unsupported_setting():
     with pytest.raises(ValueError) as refusal:
         ServerArgs(**DEFERRED, world_size=2, attn_tp_size=2)

@@ -169,8 +169,10 @@ following policies are available:
 
 The `deferred` policy requires all of the following conditions:
 
-- Attention TP is `1`.
-- You set `--kv-parallel-size 1`.
+- Attention TP and KVP are both 1, or the prefill server has one attention
+  replica with equal TP, query context parallelism (QCP) and KV parallelism
+  (KVP) sizes. In the sharded case a transferred cache group must span
+  every page owner. Replicated state may accompany the sharded group.
 - You set `--pipeline-parallel-size 1`.
 - You omit `--enable-external-encoder`.
 - You explicitly set `--disaggregation-layerwise-interval 0`.
@@ -190,6 +192,11 @@ destination, so neither holds pages the other waits for. The Decode server
 announces each request independently of prefill admission. The prefill server
 can compute before that announcement and tells the Decode server when the
 request's last chunk is admitted; only then may the Decode server allocate.
+On a sharded prefill replica, each rank sends its own notice. Decode waits
+for all the page owners, including ranks with no page of a short prompt.
+The destination can be allocated while the last prefill chunk executes.
+For a small final chunk, allocation can outlast the forward, delaying the
+KV send. Measure both queue time and time to first token for that workload.
 An announcement arriving later receives this notice immediately. The Decode
 server's scheduler sees every request whose notice arrived and chooses among
 them as it chooses among the requests of `early` prefill servers. Every Decode

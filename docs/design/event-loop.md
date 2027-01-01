@@ -1812,9 +1812,14 @@ room's prefill ranks once connected, again with every heartbeat until each
 answered (at most 256 per endpoint and beat; a beat resumes in room order at
 the first room the previous one left out, whichever endpoint's). Prefill
 requests are schedulable on submission, without waiting for an announcement.
-The pages-held marks and the clocks that start at them are local to a rank and
-time-based; the members of a replica would have to agree on them, and
-`deferred` requires single-member replicas. When the plan carrying a
+For a sharded replica, the query group and the page owners span the whole
+attention replica. A sharded field in the transfer plan makes every owner
+an expected sender. All members admit the same last chunk. Their marks
+and bootstrap clocks are local. Decode collects all notices before it
+allocates, and the prefill poll reduces statuses across the replica
+before reporting a destination. A timeout on one member fails the whole
+room. The existing retirement vote still fences source reuse.
+When the plan carrying a
 request's last chunk goes to the device (`ExecutionPlan::completed_prompts`,
 the scheduler's `ForwardBatch::CompletesPrompt`) the host marks it
 (`PrefillOutbox::mark_pages_held`) and the announcing ranks get the room's

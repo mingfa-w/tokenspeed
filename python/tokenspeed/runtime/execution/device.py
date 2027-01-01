@@ -544,6 +544,12 @@ class DeviceHandle:
         # cache registration lifecycle.
         self._kv_transfer = kv_transfer
         self._role = _resolve_role(kv_transfer)
+        self._publish_remote_decode = (
+            kv_transfer.publish_remote_decode
+            if self._role is DeviceRole.PD_PREFILL
+            and isinstance(kv_transfer, StagedPrefillPeer)
+            else None
+        )
         # With peer prefix sharing, where the host learns that a plan's
         # landings may be read (``PeerOutbox.reads_ready``); None without.
         self._peer_outbox = peer_outbox
@@ -712,10 +718,11 @@ class DeviceHandle:
         }
         fence = execution_plan.state_commit_fence
         peer = self._kv_transfer
-        remote_decode = execution_plan.remote_decode
-        publish_decode = (
-            getattr(peer, "execute", None) if remote_decode is not None else None
-        )
+        # Only older hosts stage a Prefill send on this thread. A native
+        # control-thread send requires neither a Python plan view nor settle().
+        publish_decode = self._publish_remote_decode
+        if publish_decode is not None and execution_plan.remote_decode is None:
+            publish_decode = None
         remote_prefill = execution_plan.remote_prefill
         local_decode_initializations = getattr(
             execution_plan, "local_decode_initializations", ()
@@ -811,7 +818,7 @@ class DeviceHandle:
         # A staged send reads the completed prompt, whose draft is settled
         # above. Let the transfer workers run during the next eager prefill.
         if publish_decode is not None:
-            publish_decode(remote_decode)
+            publish_decode()
 
         # A peer prefill needs destination slots even on a DP-idle round.
         if remote_prefill is not None:
@@ -2853,6 +2860,13 @@ class TransferPeer(Protocol):
     """
 
     mode: str
+
+
+@runtime_checkable
+class StagedPrefillPeer(TransferPeer, Protocol):
+    """A Prefill peer with an optional hand-off for older host outboxes."""
+
+    publish_remote_decode: Callable[[], None] | None
 
 
 @runtime_checkable

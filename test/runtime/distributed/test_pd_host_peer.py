@@ -248,6 +248,30 @@ class _Outbox:
         self.calls.append("restore_registration")
 
 
+def test_deferred_replica_requires_a_transferred_field_on_all_page_owners():
+    args = _server_args(8998)
+    args.disaggregation_decode_allocation_policy = "deferred"
+    for rank in range(2):
+        kv = _kv_args(rank, schedule=False)
+        # A replicated state group may coexist with a sharded history, but
+        # it cannot by itself make Decode wait for notices from both owners.
+        with pytest.raises(ValueError, match="page owners"):
+            _prefill_settings(args, kv, _topology(rank), "127.0.0.1")
+        layout = kv.cache_layout
+        history, state = layout.group_specs
+        kv.cache_layout = replace(
+            layout, group_specs=(replace(history, shard_count=2), state)
+        )
+        settings = _prefill_settings(args, kv, _topology(rank), "127.0.0.1")
+        payload = json.loads(settings.bootstrap_payload)
+        assert settings.status_rank == rank
+        assert payload["decode_allocation_policy"] == "deferred"
+        assert json.loads(payload["cache_layout"])["group_specs"][0]["shard_count"] == 2
+        partial = replace(kv, cache_fields_by_stage=(("layer.1.state",),))
+        with pytest.raises(ValueError, match="page owners"):
+            _prefill_settings(args, partial, _topology(rank), "127.0.0.1")
+
+
 def test_prefill_settings_publish_the_logical_layout_and_keep_the_landing_one():
     server = BootstrapServer(0, cache_layouts=True)
     try:
@@ -335,6 +359,24 @@ def test_a_peer_hands_its_streams_and_sleeps_to_the_host():
         "restore_registration",
         ("remote_stream_ready", []),
     ]
+
+
+def test_only_a_legacy_outbox_needs_a_prefill_forward_thread_callback():
+    kv_args = _kv_args(0)
+    role = _prefill_settings(_server_args(8998), kv_args, _topology(0), "127.0.0.1")
+    current = HostPrefillPeer(_Outbox(), _settings(), role)
+    assert current.publish_remote_decode is None
+
+    class Legacy(_Outbox):
+        def remote_stream_ready(self):
+            self.calls.append("published")
+
+        remote_stream_ready.__text_signature__ = "($self)"
+
+    outbox = Legacy()
+    old = HostPrefillPeer(outbox, _settings(), role)
+    old.publish_remote_decode()
+    assert outbox.calls == ["published"]
 
 
 def test_layerwise_streaming_registers_its_step_counter():

@@ -397,20 +397,19 @@ def _dsa_attn_config(**overrides):
     return AttnConfig(**kwargs)
 
 
-def test_the_attention_config_pins_query_sharding_to_a_bf16_native_cache():
-    """The sharded KV write stores gathered rows with ``latent_store``, which
-    writes native rows only: an FP8 / MXFP8 / per-token-head cache is refused
-    where the config is built -- the one place that sees the resolved cache
-    dtype -- not at the first write."""
+def test_query_sharding_accepts_native_bf16_and_packed_mxfp8():
+    """Query sharding accepts the layouts that the gathered KV write supports."""
     import torch
 
     assert _dsa_attn_config().qcp_size == 2
+    packed = _dsa_attn_config(kv_cache_dtype=torch.uint8, kv_cache_mxfp8=True)
+    assert packed.qcp_size == 2 and packed.kv_cache_mxfp8
     for overrides in (
         {"kv_cache_dtype": torch.float8_e4m3fn},
         {"kv_cache_dtype": torch.float8_e4m3fn, "kv_cache_mxfp8": True},
         {"kv_cache_quant_method": "per_token_head"},
     ):
-        with pytest.raises(ValueError, match="bf16 KV cache"):
+        with pytest.raises(ValueError, match="bf16 or packed MXFP8 KV cache"):
             _dsa_attn_config(**overrides)
     # Off, the same caches are allowed.
     _dsa_attn_config(

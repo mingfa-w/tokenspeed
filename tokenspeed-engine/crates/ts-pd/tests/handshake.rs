@@ -463,3 +463,153 @@ fn a_conflicting_registration_rejects_its_session() {
     expect_cancelled(&mut pair.prefill, rid, &mut mesh, &group);
     expect_cancelled(&mut pair.decode, rid, &mut mesh, &group);
 }
+
+/// Exercise the page-owner notices over real control sockets. The two
+/// rooms meet in opposite orders. One missing mark must not let Decode
+/// allocate the first room, or hold up the other room.
+fn deferred_page_owners(shards: usize, protocol: &str) {
+    use ts_collective::{Group, Listener, Mesh};
+    use ts_pd::{BootstrapServer, DecodeConfig, DecodePeer, PrefillPeer, Registry};
+
+    let library = native::NativeLibrary::new();
+    let server = BootstrapServer::start(0, Registry::CacheLayouts).unwrap();
+    let timeout = Duration::from_secs(60);
+    let sources: Vec<_> = (0..shards)
+        .map(|rank| {
+            pattern()
+                .into_iter()
+                .map(|v| v.wrapping_add(rank as u8))
+                .collect::<Vec<_>>()
+        })
+        .collect();
+    let destination = vec![0u8; BYTES];
+    let mut owners = Vec::new();
+    for (rank, source) in sources.iter().enumerate() {
+        let mut peer = peer_config(library.path().to_owned(), source);
+        peer.engine_rank = rank as i64;
+        peer.protocol = protocol.to_owned();
+        let config = prefill_config(
+            peer,
+            shards as i64,
+            server.port(),
+            timeout,
+            None,
+            "deferred",
+            false,
+        );
+        owners.push(PrefillPeer::start(config).unwrap());
+    }
+    let base = destination.as_ptr() as u64;
+    let (mut decode, receiver) = DecodePeer::start(DecodeConfig {
+        peer: ts_pd::PeerConfig {
+            protocol: protocol.to_owned(),
+            ..peer_config(library.path().to_owned(), &destination)
+        },
+        arena_base: base,
+        layout: layout(Some(base)).into_bytes(),
+        tp_size: 1,
+        tp_rank: 0,
+        waiting_timeout: timeout,
+        retirement_timeout: None,
+        heartbeat_interval: Duration::from_secs(2),
+        heartbeat_max_failures: 2,
+    })
+    .unwrap();
+    let (mut mesh, group) = single_rank();
+    for (room, id) in [(71, "slow"), (72, "ready")] {
+        let route = BootstrapInfo {
+            host: "127.0.0.1".to_owned(),
+            port: server.port(),
+            room,
+        };
+        for (rank, (sender, outbox)) in owners.iter_mut().enumerate() {
+            sender.register(id, &route).unwrap();
+            if id == "ready" || rank != shards - 1 {
+                outbox.mark_pages_held(&[id.to_owned()]);
+            }
+        }
+        decode.register(id, &route).unwrap();
+    }
+    assert_eq!(
+        next_event(&mut decode, &mut mesh, &group),
+        PdEvent::Bootstrapped("ready".to_owned())
+    );
+    receiver.stage_remote_prefill(admission("ready")).unwrap();
+    receiver.hand_over_remote_prefill().unwrap();
+
+    let listeners: Vec<_> = (0..shards)
+        .map(|_| Listener::bind("127.0.0.1").unwrap())
+        .collect();
+    let addresses: Vec<_> = listeners
+        .iter()
+        .map(|l| format!("127.0.0.1:{}", l.port().unwrap()))
+        .collect();
+    thread::scope(|scope| {
+        for (rank, ((sender, _), listener)) in owners.iter_mut().zip(listeners).enumerate() {
+            let addresses = &addresses;
+            scope.spawn(move || {
+                let mut mesh =
+                    Mesh::connect(rank, listener, addresses, Duration::from_secs(5)).unwrap();
+                let group = Group::new(0, (0..shards).collect(), rank).unwrap();
+                assert_eq!(
+                    next_event(sender, &mut mesh, &group),
+                    PdEvent::DestinationReady("ready".to_owned())
+                );
+                sender
+                    .send_remote_decode(remote_decode("ready", 777, vec![]))
+                    .unwrap();
+                assert_eq!(
+                    next_event(sender, &mut mesh, &group),
+                    PdEvent::Succeeded("ready".to_owned())
+                );
+                // Only one member observes cancellation before the final
+                // mark. All members must retire the same room exactly once.
+                if rank == shards - 1 {
+                    sender.cancel("slow");
+                }
+                expect_cancelled(sender, "slow", &mut mesh, &group);
+            });
+        }
+    });
+    let mut events = Vec::new();
+    let deadline = Instant::now() + Duration::from_secs(15);
+    while decode.has_in_flight() {
+        events.extend(decode.poll(&mut mesh, &group).unwrap());
+        assert!(Instant::now() < deadline, "decode events: {events:?}");
+        thread::sleep(Duration::from_millis(5));
+    }
+    let mut completed = Vec::new();
+    events.retain(|event| {
+        if let PdEvent::RemotePrefillDone(result) = event {
+            completed.push((result.rid.clone(), result.bootstrap_token));
+            false
+        } else {
+            true
+        }
+    });
+    assert_eq!(completed, [("ready".to_owned(), 777)]);
+    assert_eq!(
+        events,
+        [
+            PdEvent::Failed("slow".to_owned()),
+            PdEvent::Stopped("slow".to_owned())
+        ]
+    );
+    // Three pages, cyclically distributed, in each of two planes. No
+    // rank may write another rank's page or the null page.
+    for (index, data) in destination.chunks_exact(2048).enumerate() {
+        assert_eq!(&data[..512], &[0; 512]);
+        for (block, bytes) in data[512..].chunks_exact(512).enumerate() {
+            let source = &sources[block % shards];
+            let offset = 2048 * index + 512 * (block / shards + 1);
+            assert_eq!(bytes, &source[offset..offset + 512]);
+        }
+    }
+}
+
+#[test]
+fn deferred_admission_waits_for_every_page_owner() {
+    deferred_page_owners(2, "rdma");
+    // A short prompt also needs the notices of ranks owning no pages.
+    deferred_page_owners(8, "ascend_direct");
+}

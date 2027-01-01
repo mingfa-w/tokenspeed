@@ -1289,6 +1289,37 @@ def test_remote_decode_does_not_publish_through_device_handle():
     assert trace == ["forward"]
 
 
+def test_control_thread_prefill_never_materializes_remote_decode():
+    class Plan:
+        @property
+        def remote_decode(self):
+            pytest.fail("the native host already owns the send")
+
+        def __getattr__(self, name):
+            return getattr(plan, name)
+
+    plan = _plan()
+    trace = []
+    peer = SimpleNamespace(mode="prefill", publish_remote_decode=None)
+    handle = _handle(trace, kv_transfer=peer, fence_l2_transfers_before_forward=False)
+    handle._executor.complete_pending_drafting = lambda: trace.append("settle")
+    _execute(handle, Plan(), None)
+    assert trace == []
+
+
+def test_staged_prefill_publication_is_ordered_after_settle_only_for_a_legacy_peer():
+    trace = []
+    peer = SimpleNamespace(
+        mode="prefill", publish_remote_decode=lambda: trace.append("publish")
+    )
+    handle = _handle(trace, kv_transfer=peer, fence_l2_transfers_before_forward=False)
+    handle._executor.complete_pending_drafting = lambda: trace.append("settle")
+    _execute(handle, _plan(), None)
+    assert trace == []
+    _execute(handle, _plan(remote_decode=SimpleNamespace(request_ids=["done"])), None)
+    assert trace == ["settle", "publish"]
+
+
 def _decode_peer(trace, *, captured_fences=None):
     """Build a D-role transfer peer that records pulls and landing fences."""
 

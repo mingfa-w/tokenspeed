@@ -48,6 +48,10 @@ pub(crate) const PAGES: [std::ops::Range<usize>; 2] = [512..2048, 2560..4096];
 /// the null page, a 512-byte field per plane; with the fields' landing
 /// addresses for an arena at `base`.
 pub(crate) fn layout(base: Option<u64>) -> String {
+    sharded_layout(base, 1)
+}
+
+fn sharded_layout(base: Option<u64>, shards: i64) -> String {
     let addresses = base.map_or(
         Value::Null,
         |base| json!({"layer.0.kv": base, "layer.1.kv": base + 2048}),
@@ -74,7 +78,7 @@ pub(crate) fn layout(base: Option<u64>) -> String {
         },
         "group_specs": [{"group_id": "history", "attn_kind": "full_history", "rows_per_page": 16,
                          "entry_stride_tokens": 1, "sliding_window_tokens": null,
-                         "replayable": false, "transfer_policy": "full_suffix", "shard_count": 1}],
+                         "replayable": false, "transfer_policy": "full_suffix", "shard_count": shards}],
         "transfer_schema": {"fields": []},
         "field_addresses": addresses
     })
@@ -175,6 +179,57 @@ pub(crate) fn peer_config(library: PathBuf, region: &[u8]) -> PeerConfig {
         regions: vec![(region.as_ptr() as usize, region.len())],
         engine_rank: 0,
         metrics: None,
+    }
+}
+
+/// One page owner of a single-stage Prefill replica.
+pub(crate) fn prefill_config(
+    peer: PeerConfig,
+    shards: i64,
+    port: u16,
+    bootstrap_timeout: Duration,
+    step_address: Option<usize>,
+    decode_allocation_policy: &str,
+    epd_admission: bool,
+) -> PrefillConfig {
+    let rank = peer.engine_rank;
+    let source_base = peer.regions[0].0 as u64;
+    let wire = sharded_layout(None, shards);
+    let local = sharded_layout(Some(source_base), shards);
+    let parse = |wire: &str| Contract::from_wire(wire.as_bytes()).unwrap();
+    PrefillConfig {
+        peer,
+        layout: PrefillLayout {
+            local: parse(&local),
+            wire: parse(&wire),
+            arena_base: source_base,
+            tp_size: shards,
+            tp_rank: rank,
+            pp_rank: 0,
+            fields_by_stage: vec![FIELDS.map(str::to_owned).to_vec()],
+        },
+        status_rank: rank,
+        bootstrap_url: format!("http://127.0.0.1:{port}/route"),
+        bootstrap_payload: json!({
+            "role": "Prefill",
+            "world_size": shards,
+            "dp_size": 1,
+            "pp_size": 1,
+            "rank_ip": "127.0.0.1",
+            "engine_rank": rank,
+            "cache_layout": wire,
+            "cache_fields_by_stage": [FIELDS],
+            "decode_allocation_policy": decode_allocation_policy,
+            "epd_admission": epd_admission,
+        }),
+        bootstrap_timeout,
+        failed_session_ttl: Duration::from_secs(30),
+        transfer_workers: 2,
+        layerwise: step_address.map(|step_address| Layerwise {
+            step_address,
+            fields_by_step: FIELDS.map(|field| vec![field.to_owned()]).to_vec(),
+            interval: 1,
+        }),
     }
 }
 
@@ -298,45 +353,18 @@ pub(crate) fn pair_configured(
 ) -> Pair {
     let server = BootstrapServer::start(port, Registry::CacheLayouts).unwrap();
     let port = server.port();
-    let source_base = source.as_ptr() as u64;
-    let parse = |wire: String| Contract::from_wire(wire.as_bytes()).unwrap();
-    let (prefill, prefill_outbox) = PrefillPeer::start(PrefillConfig {
-        peer: PeerConfig {
+    let (prefill, prefill_outbox) = PrefillPeer::start(prefill_config(
+        PeerConfig {
             metrics: metrics.clone(),
             ..peer_config(library.clone(), source)
         },
-        layout: PrefillLayout {
-            local: parse(layout(Some(source_base))),
-            wire: parse(layout(None)),
-            arena_base: source_base,
-            tp_size: 1,
-            tp_rank: 0,
-            pp_rank: 0,
-            fields_by_stage: vec![FIELDS.map(str::to_owned).to_vec()],
-        },
-        status_rank: 0,
-        bootstrap_url: format!("http://127.0.0.1:{port}/route"),
-        bootstrap_payload: json!({
-            "role": "Prefill",
-            "world_size": 1,
-            "dp_size": 1,
-            "pp_size": 1,
-            "rank_ip": "127.0.0.1",
-            "engine_rank": 0,
-            "cache_layout": layout(None),
-            "cache_fields_by_stage": [FIELDS],
-            "decode_allocation_policy": decode_allocation_policy,
-            "epd_admission": epd_admission,
-        }),
+        1,
+        port,
         bootstrap_timeout,
-        failed_session_ttl: Duration::from_secs(30),
-        transfer_workers: 2,
-        layerwise: step_address.map(|step_address| Layerwise {
-            step_address,
-            fields_by_step: FIELDS.map(|field| vec![field.to_owned()]).to_vec(),
-            interval: 1,
-        }),
-    })
+        step_address,
+        decode_allocation_policy,
+        epd_admission,
+    ))
     .unwrap();
     let destination_base = destination.as_ptr() as u64;
     let (decode, decode_outbox) = DecodePeer::start(DecodeConfig {

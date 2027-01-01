@@ -363,10 +363,9 @@ struct State {
     /// each room. Together they are the request's destination.
     announced: HashMap<u64, BTreeSet<String>>,
     /// Deferred: the rooms whose request holds every page of its prompt
-    /// (its last chunk went to the device), since when. The marks are local
-    /// to this rank and time-based: the members of a replica would have to
-    /// agree on them, and deferred allocation requires single-member
-    /// replicas today.
+    /// (its last chunk went to the device), since when. Each owner starts
+    /// its own clock. Decode needs all owners' notices, and a timeout here
+    /// fails the room on every member through the replica poll.
     pages_held: HashMap<u64, Instant>,
     /// When a Decode rank last reported that it still holds the room's
     /// request and will allocate its destination

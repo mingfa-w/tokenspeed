@@ -1852,8 +1852,9 @@ takes no block. Were it ever not admitted under `deferred`, the scheduler
 logs an error once for that request and leaves the prompt as it is; the
 Decode node's waiting timeout ends it.
 `deferred` requires `--disaggregation-layerwise-interval 0` (no KV streams
-during the forward), attention TP 1, KVP 1, PP 1, no external encoder and a
-model without multimodal input.
+during the forward), PP 1, no external encoder and a model without multimodal
+input. It accepts either one attention rank per request or one full QCP/KVP
+replica with a transferred field sharded across all its ranks.
 
 The peers' side of that order is in `event-loop.md` (PD): the Decode rank
 announces the room independently of prefill admission. The prefill peer

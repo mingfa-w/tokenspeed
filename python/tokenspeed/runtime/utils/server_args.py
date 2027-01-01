@@ -3052,16 +3052,25 @@ class ServerArgs:
                 "--disaggregation-mode prefill"
             )
         if self.disaggregation_decode_allocation_policy == "deferred":
-            # Experimental: one attention rank per prompt, no external
-            # encoder, and the KV sent from the computed prompt rather than
-            # streamed during its forward. Refused, never rewritten; a
-            # multimodal model is refused by the rank, which reads the model
-            # (HostBootstrap).
+            # A full QCP/KVP replica admits the same last chunk on every
+            # rank. The wire layout must also include every page owner
+            # (checked when building the Prefill peer). HostBootstrap
+            # checks the resolved model for multimodal input.
+            attn = self.mapping.attn
+            full_shard = (
+                attn.dp_size == 1 and attn.tp_size == attn.kvp_size == attn.qcp_size
+            )
             unsupported = [
                 setting
                 for setting, refused in (
-                    ("attention TP > 1", self.mapping.attn.tp_size > 1),
-                    ("--kv-parallel-size > 1", self.mapping.attn.kvp_size > 1),
+                    (
+                        "attention TP > 1 without full QCP and KVP",
+                        attn.tp_size > 1 and not full_shard,
+                    ),
+                    (
+                        "--kv-parallel-size > 1 without full QCP and KVP",
+                        attn.kvp_size > 1 and not full_shard,
+                    ),
                     ("--pipeline-parallel-size > 1", self.mapping.has_pp),
                     ("--enable-external-encoder", self.enable_external_encoder),
                     (
@@ -6808,12 +6817,14 @@ class ServerArgs:
             "'deferred' (experimental) starts the prefill without waiting for "
             "the allocation, which the Decode server makes once the prefill "
             "server holds every page of the prompt, and holds only its KV "
-            "transfer until then. deferred requires attention TP 1, "
-            "--kv-parallel-size 1, --pipeline-parallel-size 1, no "
+            "transfer until then. Requires attention TP and KVP both 1, or "
+            "a single replica with equal attention TP, QCP and KVP sizes "
+            "and a cache group sharded across all ranks. Requires "
+            "--pipeline-parallel-size 1, no "
             "--enable-external-encoder, --disaggregation-layerwise-interval 0 "
             "and a model without multimodal input (or --language-model-only). "
             "Refused with any other --disaggregation-mode; see "
-            "docs/configuration/server.md.",
+            "docs/configuration/pd-transport.md.",
         )
         parser.add_argument(
             "--comm-fusion-max-num-tokens",

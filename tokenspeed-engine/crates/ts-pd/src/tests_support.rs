@@ -205,7 +205,8 @@ const NATIVE: &str = r#"
 #include <stdio.h>
 #include <unistd.h>
 
-#define ENGINES 8
+/* Eight page owners and one Decode destination. */
+#define ENGINES 9
 #define REGIONS 8
 #define PORT_BASE 41000
 

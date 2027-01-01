@@ -211,6 +211,11 @@ class _HostPeer:
         self.settings = settings
         self.role_settings = role_settings
         self._outbox = outbox
+        # Older hosts stage both roles on the forward thread. Resolve the
+        # calling convention once, outside the request path.
+        self._legacy_outbox = (
+            getattr(outbox.remote_stream_ready, "__text_signature__", "") == "($self)"
+        )
 
     def release_cache_registration(self) -> None:
         """A sleep releases the cache: the host deregisters it from its
@@ -233,6 +238,9 @@ class HostPrefillPeer(_HostPeer):
         self, outbox, settings: PeerSettings, role_settings: PrefillSettings
     ) -> None:
         super().__init__(outbox, settings, role_settings)
+        self.publish_remote_decode = (
+            outbox.remote_stream_ready if self._legacy_outbox else None
+        )
         # Layerwise streaming (``register_layerwise_step_counter``): the
         # counter the attention backends tick as each producer step's KV
         # lands, and the steps per transfer interval.
@@ -261,15 +269,6 @@ class HostPrefillPeer(_HostPeer):
         """Producer steps per layerwise transfer interval; 0 without
         layerwise streaming."""
         return self._layerwise_interval
-
-    def execute(self, op: Any) -> None:
-        """Publish staged remote_decode streams when running on a legacy 0-arg Outbox."""
-        del op
-        if (
-            getattr(self._outbox.remote_stream_ready, "__text_signature__", "")
-            == "($self)"
-        ):
-            self._outbox.remote_stream_ready()
 
 
 class HostDecodePeer(_HostPeer):
@@ -303,10 +302,7 @@ class HostDecodePeer(_HostPeer):
         """
         del op  # The host reads the stream off the plan itself.
         fences = list(landing_fences)
-        if (
-            getattr(self._outbox.remote_stream_ready, "__text_signature__", "")
-            == "($self)"
-        ):
+        if self._legacy_outbox:
             for fence in fences:
                 fence.synchronize()
             self._outbox.remote_stream_ready()
@@ -424,7 +420,28 @@ def _prefill_settings(
 ) -> PrefillSettings:
     """A Prefill rank's settings and bootstrap registration."""
     bootstrap_ip, bootstrap_port = kv_bootstrap_address(server_args)
-    wire_layout = kv_args.wire_layout.to_wire_bytes()
+    contract = kv_args.wire_layout
+    if (
+        server_args.disaggregation_decode_allocation_policy == "deferred"
+        and topology.tp_size > 1
+    ):
+        # Decode gates allocation on the notices from the ranks in its
+        # transfer plan. A replicated-only layout can leave a rank out.
+        owners = {
+            spec.group_id
+            for spec in contract.group_specs
+            if spec.shard_count == topology.tp_size
+        }
+        transferred = set(kv_args.cache_fields_by_stage[topology.pp_rank])
+        if not any(
+            field.group_id in owners and field.field_id in transferred
+            for field in contract.plan.fields
+        ):
+            raise ValueError(
+                "deferred allocation requires a transferred cache group "
+                "spanning all Prefill page owners"
+            )
+    wire_layout = contract.to_wire_bytes()
     payload = {
         "role": "Prefill",
         "world_size": topology.world_size,
