@@ -88,6 +88,9 @@ CacheStore::GroupMetadata CacheStore::buildGroupMetadata(std::span<const CacheGr
             metadata.checkpoint_granularity = spec.checkpoint_granularity;
         }
         if (spec.retained_window_stride > 0) {
+            _assert(!metadata.retained_window_stride || metadata.retained_window_stride == spec.retained_window_stride,
+                    "sparse windows must share a stride");
+            metadata.retained_window_stride = spec.retained_window_stride;
             metadata.retained_window_tokens = std::max(metadata.retained_window_tokens, spec.sliding_window);
         }
         metadata.geometry.emplace_back(spec.block_granularity);
@@ -267,7 +270,19 @@ std::vector<CacheStore::PublishedRange> CacheStore::CompletedBlockRanges(std::si
     if (groups_[group_index].Matcher().IsPrefixClosed()) {
         // The new full pages and the tail's blocks are one contiguous run.
         const std::int32_t first_block = completed.first_new_prefix_page * blocks_per_boundary;
-        const std::int32_t past_end_block = hashed_prefix_pages * blocks_per_boundary + tail_blocks;
+        std::int32_t past_end_block = hashed_prefix_pages * blocks_per_boundary + tail_blocks;
+        // A later match needs a retained sliding window together with its
+        // complete history. Suffix pages after the last possible window
+        // only belong to the current owner. Leave them pinned for transfer
+        // and keep them out of the shared prefix index.
+        if (const auto stride = metadata_.retained_window_stride; stride > 0) {
+            const auto tokens = static_cast<std::int64_t>(completed.tokens.size()) + completed.remaining_prompt_tokens;
+            const auto last = std::max<std::int64_t>(0, tokens - metadata_.retained_window_tokens) / stride * stride;
+            const auto blocks = last / prefix_granularity_ * blocks_per_boundary;
+            if (blocks < past_end_block) {
+                past_end_block = static_cast<std::int32_t>(blocks);
+            }
+        }
         if (past_end_block > first_block) {
             ranges.push_back(history_range(first_block, past_end_block));
         }

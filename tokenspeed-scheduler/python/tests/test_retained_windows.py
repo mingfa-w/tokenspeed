@@ -175,6 +175,44 @@ def test_hit_reuses_same_window_and_keeps_cold_suffix(prior, deferred):
         assert restored[cut] == saved[cut]
 
 
+@pytest.mark.parametrize("deferred", [False, True])
+@pytest.mark.parametrize(
+    "length",
+    [
+        256,
+        CHUNK,
+        CHUNK + WINDOW - 1,
+        CHUNK + WINDOW,
+        2 * CHUNK,
+        2 * CHUNK + WINDOW - 1,
+        2 * CHUNK + WINDOW,
+        63997,
+    ],
+)
+def test_history_index_ends_at_last_resumable_window(length, deferred):
+    cfg = _config(deferred)
+    cfg.enable_kv_cache_events = True
+    scheduler = ts.Scheduler(cfg)
+    initial = scheduler.empty_lcm_blocks()
+    words = list(range(length))
+    cut = max(0, length - WINDOW) // CHUNK * CHUNK
+
+    # _run checks every page of the actual handoff, including the private tail.
+    _run(scheduler, "source", words, deferred)
+    pages = scheduler.drain_kv_events()
+    assert all(event.kind == "BlockStored" for event in pages)
+    assert sorted(list(event.token_ids) for event in pages) == [
+        words[i : i + cfg.prefix_granularity]
+        for i in range(0, cut, cfg.prefix_granularity)
+    ]
+    if not cut:
+        assert scheduler.empty_lcm_blocks() == initial
+
+    resumed, _ = _run(scheduler, "extension", words + [7] * WINDOW, deferred)
+    assert resumed[0][0] == cut
+    _released(scheduler)
+
+
 def test_excludes_earlier_boundaries_and_incomplete_windows():
     scheduler = ts.Scheduler(_config(False))
     _run(scheduler, "source", [7] * 39733, False)

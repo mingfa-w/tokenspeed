@@ -1087,6 +1087,13 @@ At a hit the scheduler sets replay length to zero. It uses
 `prefix_replay_tokens = W` to bound the match and leaves at least `W`
 fresh rows in the final step of a chunked request for the PD handoff.
 
+Full-history groups index pages only through `Q`. No later prefix of
+this prompt can pair its history with a saved window. When the prompt
+cannot reach a checkpoint, the scheduler indexes no pages. The request
+still owns every source page required for the transfer until the peer
+acknowledges it. Clearing the private suffix from the publication range
+reduces eviction pressure without changing the handoff.
+
 A batch may have only one token left for the first step after a hit.
 Admission accounts for the matched pages before the allocator installs
 them. If the next window starts in or adjacent to that region, grow the

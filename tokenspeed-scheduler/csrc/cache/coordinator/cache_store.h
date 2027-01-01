@@ -360,6 +360,7 @@ private:
         std::int32_t checkpoint_granularity{1};
         std::int32_t replay_window_tokens{0};
         std::int32_t retained_window_tokens{0};
+        std::int32_t retained_window_stride{0};
         std::int32_t num_state_groups{0};
     };
     static GroupMetadata buildGroupMetadata(std::span<const CacheGroup> groups, std::int32_t prefix_granularity);
