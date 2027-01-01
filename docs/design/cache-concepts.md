@@ -382,6 +382,11 @@ its newest entry. With access epochs mixed inside each parent, the walk
 can take most of the cache and `Minimize` can return nearly all of it.
 For models without State groups the Device index tracks each LCM parent's
 entry count and newest access epoch (`PrefixCacheIndex::ParentEntries`).
+When comparing a pending release or candidate with the next parent to
+empty, a strictly later newest epoch rules out that parent and every
+parent behind it in the heap. The planner leaves them in place for the
+next lookup. At the same epoch it still reads the children to break ties
+in policy order.
 
 `AdmissionPlanner::candidatesThroughParentFit` uses that index to find
 the first point where the uncached groups fit. This can be the start of

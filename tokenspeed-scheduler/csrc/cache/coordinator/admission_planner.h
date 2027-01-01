@@ -1104,10 +1104,10 @@ protected:
         std::size_t next_reclaim = 0;
         std::optional<VictimCandidate> fit;
         while (!shadow.Fits(uncached_demands)) {
-            const std::span<const VictimCandidate> children = parents.Earliest();
             const VictimCandidate* reclaim = next_reclaim < constraints.request_reclaim_candidates.size()
                                                  ? &constraints.request_reclaim_candidates[next_reclaim]
                                                  : nullptr;
+            const auto children = reclaim ? parents.Earliest(reclaim->rank_epoch) : parents.Earliest();
             if (!children.empty() &&
                 (reclaim == nullptr || CacheEvictionCandidates::Before(children.back(), *reclaim))) {
                 for (const VictimCandidate& child : children) {
@@ -1149,7 +1149,7 @@ protected:
                 if (!last || CacheEvictionCandidates::Before(*last, *candidate)) {
                     // Another parent emptying would take its holes out
                     // of the group. That case needs the merged walk.
-                    const auto next = parents.Earliest();
+                    const auto next = parents.Earliest(candidate->rank_epoch);
                     if (!next.empty() && !CacheEvictionCandidates::Before(*candidate, next.back())) {
                         return std::nullopt;
                     }

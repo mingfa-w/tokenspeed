@@ -212,10 +212,14 @@ public:
             std::ranges::make_heap(heap_, EmptiesLater{children_});
         }
 
-        // The earliest parent's children in candidate order; empty once no
-        // parent is left.
-        std::span<const Candidate> Earliest() {
-            while (!heap_.empty() && !heap_.front().read) {
+        // Only read children when this parent can empty by through_epoch.
+        // A later parent stays in the heap for the next lookup. Equal
+        // epochs still require the full ordering of the newest children.
+        std::span<const Candidate> Earliest(std::uint64_t through_epoch = std::numeric_limits<std::uint64_t>::max()) {
+            while (!heap_.empty()) {
+                const Parent& first = heap_.front();
+                if (first.newest_access_epoch > through_epoch) return {};
+                if (first.read) return children_[first.children];
                 Parent parent = pop();
                 const CacheGroup& group = groups_[parent.group_id];
                 std::vector<Candidate> children;
@@ -243,7 +247,7 @@ public:
                 heap_.push_back(parent);
                 std::ranges::push_heap(heap_, EmptiesLater{children_});
             }
-            return heap_.empty() ? std::span<const Candidate>{} : children_[heap_.front().children];
+            return {};
         }
 
         // Takes the parent Earliest returned out of the order.

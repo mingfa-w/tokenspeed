@@ -319,6 +319,40 @@ TEST_P(ParentFitEvictionTest, FinishesAtALaterHoleAfterTheWindowReleases) {
     EXPECT_FALSE(probe.candidatesThroughParentFit(demands, constraints));
 }
 
+TEST_P(ParentFitEvictionTest, EpochBoundLeavesLaterParentsForTheNextLookup) {
+    auto& store = Coordinator().Store();
+    auto& pool = store.DevicePool();
+    auto blocks = pool.AcquireBlocks(1, 8);
+    ASSERT_EQ(blocks.size(), 8u);
+    const auto older = blocks.front()->Location().lcm_block_id;
+    const auto newer = blocks.back()->Location().lcm_block_id;
+    ASSERT_NE(older, newer);
+    for (std::size_t i = 0; i < blocks.size(); ++i) {
+        const CacheKey key{.group_id = 1, .content_hash = ContentHash{std::to_string(i)}};
+        const auto epoch = blocks[i]->Location().lcm_block_id == older ? 10u : 20u;
+        Coordinator().GroupPrefixIndex(1).Register(pool, blocks[i], key, epoch, static_cast<std::int32_t>(i),
+                                                   CacheBoundaryKind::kChunk, nullptr, nullptr);
+    }
+    blocks.clear();
+    const AdmissionCandidateConstraints none{std::pmr::get_default_resource()};
+    CacheEvictionCandidates::EmptiableParents parents{
+        store.Groups(), {false, true, false, false}, pool, none.protected_locations};
+    EXPECT_TRUE(parents.Earliest(9).empty());
+    const auto first = parents.Earliest(10);
+    ASSERT_EQ(first.size(), 4u);
+    EXPECT_EQ(first.back().location.lcm_block_id, older);
+    // A read parent must respect a smaller bound as well.
+    EXPECT_TRUE(parents.Earliest(0).empty());
+    ASSERT_EQ(parents.Earliest(10).size(), 4u);
+    parents.PopEarliest();
+    EXPECT_TRUE(parents.Earliest(19).empty());
+    const auto second = parents.Earliest();
+    ASSERT_EQ(second.size(), 4u);
+    EXPECT_EQ(second.back().location.lcm_block_id, newer);
+    parents.PopEarliest();
+    EXPECT_TRUE(parents.Earliest().empty());
+}
+
 TEST_P(ParentFitEvictionTest, SelectsWhatTheWalkSelects) {
     std::mt19937 random(20261118 + GetParam());
     std::vector<std::vector<std::int32_t>> histories;
