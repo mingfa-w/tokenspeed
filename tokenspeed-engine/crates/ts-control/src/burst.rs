@@ -39,14 +39,70 @@ pub(super) enum Decision {
 const PREFILL_TOKENS: usize = 8192;
 const BLOCK_BATCH: usize = PREFILL_TOKENS / 1024;
 
+// A single cold prompt can fill many consecutive forwards. Only propose
+// the first one from an empty replica. Once launched, require a resident
+// continuation with unscheduled tokens. The plan checks below still apply.
+pub(super) fn single_prompt(s: &SchedulerSizes, held: Option<&ForwardBatchView>) -> bool {
+    if s.bootstrapping != 0 || s.retracted != 0 || s.decoding != 0 || s.prefill_inflight != 0 {
+        return false;
+    }
+    match held {
+        None => {
+            s.waiting == 1
+                && s.prefilling == 0
+                && s.allocated_request_slots == 0
+                && s.free_request_slots > 0
+                && s.pending_prefill_tokens > PREFILL_TOKENS as i64
+        }
+        Some(prev) => {
+            prev.request_ids.len() == 1
+                && s.waiting == 0
+                && s.prefilling == 1
+                && s.allocated_request_slots == 1
+                && s.pending_prefill_tokens > 0
+        }
+    }
+}
+
+fn full_nonfinal_chunk(batch: &ForwardBatchView, held: Option<&ForwardBatchView>) -> bool {
+    const CHUNK: i32 = PREFILL_TOKENS as i32;
+    let ([prefix], [length]) = (&batch.extend_prefix_lens[..], &batch.prefill_lengths[..]) else {
+        return false;
+    };
+    if batch.num_extends != 1
+        || batch.request_ids.len() != 1
+        || batch.request_pool_indices.len() != 1
+        || batch.input_lengths != [CHUNK]
+        || batch.extend_replay_lens != [0]
+        || *prefix < 0
+        || i64::from(*prefix) + i64::from(CHUNK) >= i64::from(*length)
+    {
+        return false;
+    }
+    match held {
+        None => *prefix == 0,
+        Some(prev) => {
+            *prefix >= CHUNK
+                && prev.request_ids == batch.request_ids
+                && prev.request_pool_indices == batch.request_pool_indices
+                && prev.prefill_lengths == batch.prefill_lengths
+                && prev.input_lengths == [CHUNK]
+                && prev.extend_prefix_lens == [*prefix - CHUNK]
+        }
+    }
+}
+
 impl Decision {
     // An owner proposes one homogeneous full batch to its replica. Recheck
     // the actual plan before holding a result. A cancellation, split or
     // prefix hit can change its shape after the vote.
-    pub(super) fn holds(self, batch: &ForwardBatchView) -> bool {
+    pub(super) fn holds(self, batch: &ForwardBatchView, held: Option<&ForwardBatchView>) -> bool {
         let Self::Pipeline(rows) = self else {
             return false;
         };
+        if rows == 1 {
+            return full_nonfinal_chunk(batch, held);
+        }
         let full = |column: &[i32], expected: i32| {
             column.len() == rows && column.iter().all(|&value| value == expected)
         };
@@ -1363,25 +1419,88 @@ mod tests {
                 extend_replay_lens: vec![0; rows],
                 num_extends: rows,
             };
-            assert!(vote.holds(&batch));
-            assert!(!Decision::Admit.holds(&batch));
+            assert!(vote.holds(&batch, None));
+            assert!(!Decision::Admit.holds(&batch, None));
             let other = if rows == 2 { 8 } else { 2 };
-            assert!(!Decision::Pipeline(other).holds(&batch));
+            assert!(!Decision::Pipeline(other).holds(&batch, None));
             batch.extend_replay_lens[0] = 1;
-            assert!(!vote.holds(&batch));
+            assert!(!vote.holds(&batch, None));
             batch.extend_replay_lens[0] = 0;
             batch.extend_prefix_lens[1] = 64;
-            assert!(!vote.holds(&batch));
+            assert!(!vote.holds(&batch, None));
             batch.extend_prefix_lens[1] = 0;
             batch.prefill_lengths[0] += 1;
-            assert!(!vote.holds(&batch));
+            assert!(!vote.holds(&batch, None));
             batch.prefill_lengths[0] = length;
             batch.input_lengths[1] -= 1;
-            assert!(!vote.holds(&batch));
+            assert!(!vote.holds(&batch, None));
             batch.input_lengths[1] = length;
             batch.num_extends -= 1;
-            assert!(!vote.holds(&batch));
+            assert!(!vote.holds(&batch, None));
         }
+    }
+
+    fn chunk(prefix: i32, total: i32) -> ForwardBatchView {
+        ForwardBatchView {
+            request_ids: vec!["chain".into()],
+            request_pool_indices: vec![2],
+            input_lengths: vec![8192],
+            prefill_lengths: vec![total],
+            extend_prefix_lens: vec![prefix],
+            extend_replay_lens: vec![0],
+            num_extends: 1,
+        }
+    }
+
+    #[test]
+    fn chunk_vote_needs_a_solo_prompt_and_a_real_successor() {
+        let mut s = wave(1, 0, 0, 0);
+        s.pending_prefill_tokens = 8192;
+        assert!(!single_prompt(&s, None));
+        s.pending_prefill_tokens += 1;
+        assert!(single_prompt(&s, None));
+        s.bootstrapping = 1;
+        assert!(!single_prompt(&s, None));
+        s.bootstrapping = 0;
+        s.waiting = 2;
+        assert!(!single_prompt(&s, None));
+        let first = chunk(0, 8193);
+        s.waiting = 0;
+        s.prefilling = 1;
+        s.allocated_request_slots = 1;
+        s.pending_prefill_tokens = 1;
+        assert!(single_prompt(&s, Some(&first)));
+        s.retracted = 1;
+        assert!(!single_prompt(&s, Some(&first)));
+        s.retracted = 0;
+        s.pending_prefill_tokens = 0;
+        assert!(!single_prompt(&s, Some(&first)));
+    }
+
+    #[test]
+    fn single_prompt_holds_only_consecutive_cold_nonfinal_chunks() {
+        let vote = Decision::Pipeline(1);
+        let first = chunk(0, 24576);
+        let mut second = chunk(8192, 24576);
+        let last = chunk(16384, 24576);
+        assert!(vote.holds(&first, None));
+        assert!(vote.holds(&second, Some(&first)));
+        assert!(!vote.holds(&second, None)); // cached prefix at admission
+        assert!(!vote.holds(&last, Some(&second)));
+        assert!(!vote.holds(&chunk(0, 8192), None));
+        assert!(!vote.holds(&chunk(16384, 32768), Some(&chunk(0, 32768))));
+        second.request_pool_indices[0] = 3;
+        assert!(!vote.holds(&second, Some(&first)));
+        second.request_pool_indices[0] = 2;
+        second.request_ids[0] = "replacement".into();
+        assert!(!vote.holds(&second, Some(&first)));
+        let mut replay = chunk(0, 16384);
+        replay.extend_replay_lens[0] = 128;
+        assert!(!vote.holds(&replay, None));
+        replay.extend_replay_lens[0] = 0;
+        replay.input_lengths[0] -= 1;
+        assert!(!vote.holds(&replay, None));
+        assert!(!vote.holds(&chunk(i32::MAX - 1, i32::MAX), None));
     }
 
     #[test]

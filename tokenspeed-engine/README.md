@@ -409,3 +409,8 @@ the pending result without waiting for future traffic.
 If a full group's requests have arrived but only some bootstraps are
 ready at a completed KV handoff, send that KV and poll transfers before
 admitting a partial batch. The existing refill deadline still applies.
+
+With both flags above, `TS_DEEPSEEK_V41_PREFILL_CHUNK_PIPELINE=1`
+also queues a single cold prompt's next chunk on the same forward FIFO.
+Only full nonfinal chunks can be held. See the [admission and drain
+rules](../docs/design/prefill-delay.md#pipelining-successive-chunks-of-a-single-cold-prompt).

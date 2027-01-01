@@ -944,6 +944,7 @@ pub struct EventLoop<D: DataPlane, F: Frontend> {
     burst_checked: bool,
     receive_on_launch: bool,
     prefill_pipeline: bool,
+    prefill_chunk_pipeline: bool,
     receive_started: Option<Instant>,
     /// Admissions waiting for their grammars to compile, in arrival order.
     grammar_queue: Vec<(Submission, GrammarKey, Instant)>,
@@ -1109,6 +1110,7 @@ impl<D: DataPlane, F: Frontend> EventLoop<D, F> {
             burst_checked: false,
             receive_on_launch: false,
             prefill_pipeline: false,
+            prefill_chunk_pipeline: false,
             receive_started: None,
             burst: (outputs.role() == crate::output::Role::Prefill
                 && ranks.dp.is_none()
@@ -2387,18 +2389,21 @@ impl<D: DataPlane, F: Frontend> EventLoop<D, F> {
 
         // Commit from the head once the queue exceeds the depth; a round with
         // no new work drains fully so results never wait on future traffic.
-        // Queue one independent successor on the existing forward FIFO.
-        // Commit the oldest result before its KV handoff can be planned.
-        // Cache hits, chunk splits and copy dependencies drain immediately.
+        // Overlap the host work for one successor on the same forward
+        // FIFO. The final chunk must commit before KV handoff is planned.
+        let mut flights = self.in_flight.iter().rev();
         let pipeline = queued
             && self.copies_confirmed_at.is_none()
-            && self
-                .in_flight
-                .back()
-                .is_some_and(|f| decision.holds(&f.batch));
+            && flights.next().is_some_and(|newest| {
+                decision.holds(&newest.batch, flights.next().map(|prev| &prev.batch))
+            });
         let depth = if pipeline {
             if self.owns_frontend() {
-                tracing::info!(pending = self.in_flight.len(), "event=ts_prefill_pipeline");
+                tracing::info!(
+                    pending = self.in_flight.len(),
+                    chunk = decision == burst::Decision::Pipeline(1),
+                    "event=ts_prefill_pipeline"
+                );
             }
             1
         } else if has_forward {
@@ -5139,8 +5144,11 @@ impl<D: DataPlane, F: Frontend> EventLoop<D, F> {
                 owner && std::env::var("TS_DEEPSEEK_V41_PREFILL_RECEIVE").as_deref() == Ok("1");
             self.prefill_pipeline =
                 owner && std::env::var("TS_DEEPSEEK_V41_PREFILL_PIPELINE").as_deref() == Ok("1");
+            self.prefill_chunk_pipeline = self.prefill_pipeline
+                && std::env::var("TS_DEEPSEEK_V41_PREFILL_CHUNK_PIPELINE").as_deref() == Ok("1");
             tracing::info!(
                 pipeline = self.prefill_pipeline,
+                chunks = self.prefill_chunk_pipeline,
                 "short prefill batching enabled"
             );
         }
@@ -5152,10 +5160,15 @@ impl<D: DataPlane, F: Frontend> EventLoop<D, F> {
                         .as_ref()
                         .is_none_or(|health| health.active.is_none()) =>
             {
-                let pipeline = self
-                    .prefill_pipeline
-                    .then(|| burst.pipeline_decision(&sizes, !self.in_flight.is_empty()))
-                    .flatten();
+                let held = self.in_flight.front().map(|f| &f.batch);
+                let pipeline = if self.prefill_chunk_pipeline && burst::single_prompt(&sizes, held)
+                {
+                    Some(Decision::Pipeline(1))
+                } else if self.prefill_pipeline {
+                    burst.pipeline_decision(&sizes, held.is_some())
+                } else {
+                    None
+                };
                 if let Some(decision) = pipeline {
                     decision
                 } else {

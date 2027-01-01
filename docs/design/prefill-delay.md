@@ -304,6 +304,34 @@ and compare the interval between successive KV submissions. Waiting
 for a successor can increase the time from a batch's own launch to
 its submission even as the queue drains faster.
 
+### Pipelining successive chunks of a single cold prompt
+
+For long prompts on the same 910B topology, also set
+`TS_DEEPSEEK_V41_PREFILL_CHUNK_PIPELINE=1` on Prefill. This opt-in
+extension requires both burst scheduling and the full Prefill pipeline.
+It uses width one in the existing replica vote and the same depth-one
+forward FIFO. The dependency between chunks is ordered on the execution
+stream. Only host submission runs ahead of commit.
+
+The first vote requires one waiting request, an empty replica, no
+other bootstrap and more than 8192 pending tokens. Each rank checks a
+full nonfinal extend starting at prefix zero, with no replay or pending
+copies. Further chunks must match the pending request, slot and prompt
+length and advance the prefix by exactly 8192. A final chunk, including
+an exact multiple of 8192, drains both results. Handoff still waits for
+commit. A new arrival, a transfer, a retraction or a health probe ends
+the chain without an admission timer. A cache hit cannot start a chain
+at an interior prefix.
+
+For example, a 39043-token cold request has four full chunks and a
+6275-token tail. The numbers of committed results at the five launches
+are 0, 0, 1, 2, 3. With this option off they are 0, 1, 2, 3, 4. In both
+cases the client receives one completed Prefill. Use
+`event=ts_prefill_pipeline` with `chunk=true` to count holds. Compare the
+gap between chunks on the same stream, total Prefill time and time to
+first visible output separately. Disable the chunk flag and restart to
+retain only the independent-batch optimization.
+
 ### Decode polling for disaggregated 910B service
 
 Set `TS_DEEPSEEK_V41_DECODE_POLL=1` on every Decode worker to shorten the

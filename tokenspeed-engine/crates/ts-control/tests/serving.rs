@@ -351,11 +351,15 @@ type ExecutedPlan = (usize, Vec<String>, Vec<CacheOpView>);
 /// prefix it started behind.
 type PrefillRow = (usize, String, i32);
 
+/// Rank and number of already committed results when launching a new forward.
+type LaunchTrace = Arc<Mutex<Vec<(usize, usize)>>>;
+
 /// Stands in for the device: results are ready when the forward returns,
 /// and a cache op is acknowledged once, on the first poll after it ran or
 /// `ack_polls` polls later, and never while `ack_gate` is closed.
 #[derive(Default)]
 struct FakeDevice {
+    commits_at_launch: Option<LaunchTrace>,
     completion_gate: Option<Arc<Gate>>,
     /// Hold result delivery after the device completion time was captured.
     completion_return_gate: Option<Arc<Gate>>,
@@ -710,8 +714,12 @@ impl TransferPeer for FakePeer {
                 .iter()
                 .flat_map(|(_, room, bootstrapped, _)| {
                     let room = wire.rooms.entry(*room).or_default();
-                    if let Some(observe) = room.on_poll.take() {
-                        observe();
+                    // Deferred allocation can be polled while the burst gate is
+                    // still gathering requests. Observe its grant only after launch.
+                    if !room.preallocated_once_dispatched || room.preallocated.is_some() {
+                        if let Some(observe) = room.on_poll.take() {
+                            observe();
+                        }
                     }
                     let poll = if room.fails
                         || room.cancel_pending
@@ -1166,6 +1174,12 @@ impl DataPlane for FakeDevice {
                 .zip(batch.input_lengths.iter().copied()),
         );
         thread::sleep(FORWARD_TIME);
+        if let Some(trace) = &self.commits_at_launch {
+            trace
+                .lock()
+                .unwrap()
+                .push((self.ep_rank, *self.commits.lock().unwrap()));
+        }
         let plan_index = self.plans.lock().unwrap().len() - 1;
         self.prefixes.lock().unwrap().extend(
             batch.request_ids[..batch.num_extends]
@@ -2136,6 +2150,7 @@ struct Setup {
     held_replay_retirement_rank: Option<usize>,
     eos_token_ids: Vec<i32>,
     health: Vec<Arc<Health>>,
+    commits_at_launch: Option<LaunchTrace>,
     completion_gate: Option<Arc<Gate>>,
     completion_return_gate: Option<Arc<Gate>>,
     release_gate: Option<Arc<Gate>>,
@@ -2149,6 +2164,7 @@ struct Setup {
     nccl_suspendable: bool,
     /// Override the ingress context limit to exercise native capacity errors.
     context_limit: Option<i64>,
+    input_limit: Option<i64>,
     /// Override the Device pool size for capacity-pressure scenarios.
     device_pages: Option<usize>,
     /// Batch prefill in windows, with pressure checks for fresh admissions.
@@ -2294,7 +2310,7 @@ fn loop_config(in_flight_depth: usize, pipeline: bool, setup: &Setup) -> LoopCon
             eos_token_ids: setup.eos_token_ids.clone(),
             top_k_exclusive_max: Some(ts_control::sampling::TOP_K_FUSED_MAX),
             max_model_len: setup.context_limit.unwrap_or(4096),
-            max_req_input_len: 4000,
+            max_req_input_len: setup.input_limit.unwrap_or(4000),
             enable_output_logprobs: setup.logprobs,
             requires_bootstrap: pd.is_some(),
             multimodal: setup.epd_receive_enabled || setup.epd_admission.is_some(),
@@ -2689,6 +2705,7 @@ fn run_rank<F: Frontend>(
 fn fake_device(layout: Layout, rank: usize, setup: &Setup) -> FakeDevice {
     let (world, _, _) = layout.sizes();
     FakeDevice {
+        commits_at_launch: setup.commits_at_launch.clone(),
         completion_gate: setup.completion_gate.clone(),
         completion_return_gate: setup.completion_return_gate.clone(),
         release_gate: setup.release_gate.clone(),
@@ -7688,28 +7705,25 @@ fn prefill_returns_completed_kv_before_the_next_forward_but_releases_at_round_ta
         ..Wire::default()
     }));
     let next = gate.clone();
+    let (send, input) = std::sync::mpsc::channel();
+    let (ack, delivered) = std::sync::mpsc::channel();
+    let prompt = |rid: &str, room| EngineRequest::Add(Box::new(disaggregated(rid, room, 40, 4)));
+    send.send((vec![prompt("sent", 7)], ack.clone())).unwrap();
     wire.lock().unwrap().rooms.insert(
         7,
         WireRoom {
             preallocated_once_dispatched: true,
             early_completion: true,
-            // After the first forward, hold the next one in complete().
+            // Submit the second request on the first grant, even when several
+            // admission polls preceded the first forward. Hold it in complete().
             on_poll: Some(Box::new(move || {
                 next.entered.store(false, Ordering::Release);
                 *next.open.lock().unwrap() = false;
+                send.send((vec![prompt("unrelated", 8)], ack)).unwrap();
             })),
             ..WireRoom::default()
         },
     );
-    let mut script = vec![Vec::new(); 8];
-    for (index, rid) in ["sent", "unrelated"].into_iter().enumerate() {
-        script[index].push(EngineRequest::Add(Box::new(disaggregated(
-            rid,
-            7 + index as u64,
-            40,
-            4,
-        ))));
-    }
     let rank = run_scripted_live(
         Layout::Single,
         0,
@@ -7723,11 +7737,11 @@ fn prefill_returns_completed_kv_before_the_next_forward_but_releases_at_round_ta
             completion_gate: Some(gate.clone()),
             ..Setup::default()
         },
-        vec![script],
+        vec![Vec::new()],
         no_reaction,
         LiveRun {
-            inputs: Vec::new(),
-            drive: |observed: &[LiveObservation], _: &AtomicBool| {
+            inputs: vec![input],
+            drive: |observed: &[LiveObservation], stop: &AtomicBool| {
                 let deadline = Instant::now() + Duration::from_secs(5);
                 while Instant::now() < deadline
                     && (*gate.open.lock().unwrap() || !gate.entered.load(Ordering::Acquire))
@@ -7737,8 +7751,10 @@ fn prefill_returns_completed_kv_before_the_next_forward_but_releases_at_round_ta
                 let blocked = !*gate.open.lock().unwrap() && gate.entered.load(Ordering::Acquire);
                 let response = observed[0].outputs.lock().unwrap().clone();
                 let released = observed[0].released.lock().unwrap().clone();
+                stop.store(true, Ordering::Relaxed);
                 gate.open();
                 assert!(blocked);
+                assert_eq!(delivered.try_iter().count(), 2);
                 assert_eq!(response.len(), 1);
                 assert_eq!(response[0].rid, "sent");
                 assert_eq!(response[0].finish_reason, Some("length"));
@@ -7752,6 +7768,121 @@ fn prefill_returns_completed_kv_before_the_next_forward_but_releases_at_round_ta
     assert_eq!(rank.finished, [("sent".to_owned(), "length".to_owned())]);
     assert_eq!(rank.released.len(), 1);
     assert_eq!(rank.released[0].0, "sent");
+}
+
+#[test]
+fn chunk_pipeline_overlaps_dispatch_without_publishing_partial_prefills() {
+    // Isolate process-wide serving options from all other engines in this suite.
+    const CHILD: &str = "TS_TEST_PREFILL_CHUNK_CHILD";
+    let Ok(enabled) = std::env::var(CHILD) else {
+        for value in ["0", "1"] {
+            let status = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "chunk_pipeline_overlaps_dispatch_without_publishing_partial_prefills",
+                    "--nocapture",
+                    "--test-threads=1",
+                ])
+                .env(CHILD, value)
+                .env("TS_DEEPSEEK_V41_PREFILL_BURST", "1")
+                .env("TS_DEEPSEEK_V41_PREFILL_PIPELINE", "1")
+                .env("TS_DEEPSEEK_V41_PREFILL_CHUNK_PIPELINE", value)
+                .status()
+                .unwrap();
+            assert!(status.success());
+        }
+        return;
+    };
+    for (length, deferred, cancel) in [
+        (8192, false, false),
+        (16384, false, false),
+        (39043, false, false),
+        (39043, true, false),
+        (39043, false, true),
+    ] {
+        let prefixes: Vec<_> = (0..length as i32).step_by(8192).collect();
+        let wire = Arc::new(Mutex::new(Wire {
+            prefill_ranks: 2,
+            ..Wire::default()
+        }));
+        wire.lock().unwrap().rooms.insert(
+            7,
+            WireRoom {
+                decode_registered: true,
+                preallocated: (!deferred).then_some(0),
+                preallocated_once_dispatched: deferred,
+                ..WireRoom::default()
+            },
+        );
+        let trace = Arc::new(Mutex::new(Vec::new()));
+        let mut script = vec![Vec::new(); 30];
+        script[0].push(EngineRequest::Add(Box::new(disaggregated(
+            "long", 7, length, 4,
+        ))));
+        if cancel {
+            script[3].push(EngineRequest::Control(Box::new(pause("abort"))));
+        }
+        let ranks = run_scripted(
+            Layout::Tp(2),
+            0,
+            Tiers::DeviceOnly,
+            Setup {
+                pd: Some(Pd {
+                    role: Role::Prefill,
+                    wire: wire.clone(),
+                }),
+                deferred_allocation: deferred,
+                max_scheduled_tokens: Some(8192),
+                context_limit: Some(65536),
+                input_limit: Some(65535),
+                resident_requests: Some(24),
+                device_pages: Some(4097),
+                commits_at_launch: Some(trace.clone()),
+                ..Setup::default()
+            },
+            vec![script],
+            no_reaction,
+        );
+        if cancel {
+            let rooms = &wire.lock().unwrap().rooms;
+            assert!(rooms[&7].cancel_pending);
+            assert!(rooms[&7].sent.is_none());
+            assert_eq!(ranks[0].finished, [("long".to_owned(), "abort".to_owned())]);
+            for result in ranks {
+                assert_eq!(result.outcome, Ok(()));
+                assert!((1..prefixes.len()).contains(&result.forwards));
+                assert_eq!(result.released.len(), 1);
+            }
+            continue;
+        }
+        let expected: Vec<_> = (0..prefixes.len())
+            .map(|i| i.saturating_sub(usize::from(enabled == "1")))
+            .collect();
+        for (rank, result) in ranks.iter().enumerate() {
+            assert_eq!(result.outcome, Ok(()));
+            let seen: Vec<_> = trace
+                .lock()
+                .unwrap()
+                .iter()
+                .filter_map(|&(r, n)| (r == rank).then_some(n))
+                .collect();
+            assert_eq!(seen, expected, "prompt {length} rank {rank}");
+            assert_eq!(
+                result
+                    .prefill_prefixes
+                    .iter()
+                    .map(|(_, n)| *n)
+                    .collect::<Vec<_>>(),
+                prefixes
+            );
+            assert_eq!(result.released.len(), 1);
+        }
+        assert_eq!(wire.lock().unwrap().rooms[&7].sent, Some(1000));
+        assert_eq!(
+            ranks[0].finished,
+            [("long".to_owned(), "length".to_owned())]
+        );
+    }
 }
 
 #[test]
