@@ -51,13 +51,13 @@ std::int32_t groupReserveTokens(const CacheGroupConfig& group, const PrefillRese
         return 0;
     }
     if (group.attn_kind == AttnKind::kSlidingWindow) {
-        // A replayable group holds no shared hit pages and shapes each local
-        // prefill chunk to its trailing retention window (SparseSuffix), so
+        // Sparse groups materialize only a local Prefill chunk's
+        // trailing retention window (SparseSuffix), so
         // prepaying slots immediately past chunk 1's boundary would leave dead
         // blocks whenever chunk 2 advances past the window. It holds only the
         // decode slot on its completing chunk; unfunded chunk-2 growth falls
         // back to empty-round retraction (docs/design/scheduler.md §1, §2).
-        if (group.replayable) {
+        if (group.UsesSparsePrefill()) {
             return reserve.DecodeTokens();
         }
         // Prepay the growth recycling cannot fund, at most the lookback a token
@@ -86,22 +86,32 @@ void ReservePrefillDemands(std::span<GroupDemand> demands, std::span<const Cache
     }
 }
 
-void ShapeReplayablePrefillDemands(std::span<GroupDemand> demands, std::span<const CacheGroupConfig> cache_groups,
-                                   std::int32_t extent_tokens) {
+void ShapeSparsePrefillDemands(std::span<GroupDemand> demands, std::span<const CacheGroupConfig> cache_groups,
+                               std::int32_t extent_tokens) {
     _assert(demands.size() == cache_groups.size(), "demands/cache groups size mismatch");
     _assert(extent_tokens > 0, "prefill extent must be positive");
     for (std::size_t i = 0; i < demands.size(); ++i) {
         const CacheGroupConfig& group = cache_groups[i];
-        if (!group.replayable) {
+        if (!group.UsesSparsePrefill()) {
             continue;
         }
         _assert(group.attn_kind == AttnKind::kSlidingWindow && group.sliding_window_tokens.has_value() &&
                     group.sink_tokens == 0 && group.block_granularity > 0,
-                "a replayable group is a sinkless sliding window");
+                "a sparse Prefill group is a sinkless sliding window");
         const std::int64_t retained_begin =
             std::max<std::int64_t>(0, std::int64_t{extent_tokens} - *group.sliding_window_tokens + 1);
         const std::int32_t first_block = static_cast<std::int32_t>(retained_begin / group.block_granularity);
-        if (first_block > demands[i].table->NumBlocks()) {
+        std::int32_t table_blocks = demands[i].table->NumBlocks();
+        if (group.retained_window_stride > 0) {
+            // On admission the hit has been matched but its blocks have
+            // not yet been installed. A small first step may still read
+            // from that window. Grow directly when they overlap.
+            const auto growth = std::get<DenseGrowth>(demands[i].extent).num_tokens;
+            _assert(growth > 0 && growth <= extent_tokens, "invalid Prefill growth");
+            const auto prior = CeilDiv(extent_tokens - growth, group.block_granularity);
+            table_blocks = std::max(table_blocks, prior);
+        }
+        if (first_block > table_blocks) {
             demands[i].extent = SparseSuffix{
                 .extent_tokens = extent_tokens,
                 .first_block = first_block,

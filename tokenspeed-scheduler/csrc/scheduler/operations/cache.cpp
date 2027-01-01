@@ -39,6 +39,7 @@ std::vector<CacheGroupSpec> MakeSpecsFromConfig(const SchedulerConfig& config) {
             .block_granularity = group.block_granularity,
             .shard_count = group.shard_count,
             .checkpoint_granularity = group.checkpoint_granularity,
+            .retained_window_stride = group.retained_window_stride,
         });
     }
     return specs;

@@ -135,6 +135,7 @@ public:
     // groups, so a hit regenerates every page such a group retains; 0 when
     // none is replayable.
     std::int32_t ReplayWindowTokens() const noexcept { return store_.ReplayWindowTokens(); }
+    std::int32_t FinalWindowTokens() const noexcept { return store_.FinalWindowTokens(); }
     // Tokens re-fed ahead of a prefix hit so every replayable group resumes
     // there: the window before the hit, or the whole hit when shorter.
     std::int32_t ReplayTokens(std::int32_t hit_tokens) const { return store_.ReplayTokens(hit_tokens); }

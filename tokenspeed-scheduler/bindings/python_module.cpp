@@ -228,7 +228,7 @@ NB_MODULE(tokenspeed_scheduler_ext, m) {
                std::int32_t total_pages, tokenspeed::AttnKind attn_kind,
                std::optional<std::int32_t> sliding_window_tokens, std::int32_t cache_blocks_per_lcm_block,
                tokenspeed::CacheTransferPolicy transfer_policy, std::int32_t shard_count, bool replayable,
-               std::int32_t checkpoint_granularity, std::int32_t sink_tokens) {
+               std::int32_t checkpoint_granularity, std::int32_t sink_tokens, std::int32_t retained_window_stride) {
                 new (self) tokenspeed::CacheGroupConfig{
                     .group_id = std::move(group_id),
                     .block_granularity = block_granularity,
@@ -241,12 +241,14 @@ NB_MODULE(tokenspeed_scheduler_ext, m) {
                     .transfer_policy = transfer_policy,
                     .shard_count = shard_count,
                     .checkpoint_granularity = checkpoint_granularity,
+                    .retained_window_stride = retained_window_stride,
                 };
             },
             nb::arg("group_id"), nb::arg("block_granularity"), nb::arg("total_pages"), nb::arg("attn_kind"),
             nb::arg("sliding_window_tokens") = std::nullopt, nb::arg("cache_blocks_per_lcm_block") = 1,
             nb::arg("transfer_policy") = tokenspeed::CacheTransferPolicy::Unspecified, nb::arg("shard_count") = 1,
-            nb::arg("replayable") = false, nb::arg("checkpoint_granularity") = 1, nb::arg("sink_tokens") = 0)
+            nb::arg("replayable") = false, nb::arg("checkpoint_granularity") = 1, nb::arg("sink_tokens") = 0,
+            nb::arg("retained_window_stride") = 0)
         .def_rw("group_id", &tokenspeed::CacheGroupConfig::group_id)
         .def_rw("block_granularity", &tokenspeed::CacheGroupConfig::block_granularity)
         .def_rw("total_pages", &tokenspeed::CacheGroupConfig::total_pages)
@@ -256,6 +258,7 @@ NB_MODULE(tokenspeed_scheduler_ext, m) {
         .def_rw("sliding_window_tokens", &tokenspeed::CacheGroupConfig::sliding_window_tokens)
         .def_rw("sink_tokens", &tokenspeed::CacheGroupConfig::sink_tokens)
         .def_rw("replayable", &tokenspeed::CacheGroupConfig::replayable)
+        .def_rw("retained_window_stride", &tokenspeed::CacheGroupConfig::retained_window_stride)
         .def_rw("checkpoint_granularity", &tokenspeed::CacheGroupConfig::checkpoint_granularity)
         .def_rw("deferred_decode_state", &tokenspeed::CacheGroupConfig::deferred_decode_state)
         .def_rw("transfer_policy", &tokenspeed::CacheGroupConfig::transfer_policy)

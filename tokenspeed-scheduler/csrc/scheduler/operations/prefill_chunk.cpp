@@ -123,7 +123,7 @@ std::int32_t PrefillChunkTokens(const CacheCoordinator& coordinator, std::int32_
     if (junction_tokens > first_pos) {
         prefill_tokens = std::min(prefill_tokens, junction_tokens - first_pos);
     }
-    const std::int32_t window = coordinator.ReplayWindowTokens();
+    const std::int32_t window = coordinator.FinalWindowTokens();
     const std::int32_t kept = ChunkKeepingFinalWindow(prefill_tokens, unscheduled, window);
     if (kept > 0 || prefill_tokens == plain) {
         return kept;
@@ -161,7 +161,7 @@ std::int32_t MinPrefillChunkTokens(const CacheCoordinator& coordinator) {
     // to carry the prompt's final window whole, or at least a prefix page of
     // new tokens when the window is smaller than a page.
     // At most max_scheduled_tokens (SchedulerConfig::ValidateCapacityInputs).
-    const std::int32_t window = coordinator.ReplayWindowTokens();
+    const std::int32_t window = coordinator.FinalWindowTokens();
     return std::max(
         coordinator.CheckpointGranularity() > 1 ? coordinator.CheckpointGranularity() : 0,
         window > 0 ? CheckedInt32(std::int64_t{window} + std::max(window, coordinator.PrefixGranularity())) : 0);

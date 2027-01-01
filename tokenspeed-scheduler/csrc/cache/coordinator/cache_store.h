@@ -188,6 +188,11 @@ public:
     std::int32_t CheckpointGranularity() const noexcept { return metadata_.checkpoint_granularity; }
     // The largest sliding window over the replayable groups; 0 when none is.
     std::int32_t ReplayWindowTokens() const noexcept { return metadata_.replay_window_tokens; }
+    // The last Prefill forward must produce this many fresh rows even
+    // when its prefix restores a saved window and needs no replay.
+    std::int32_t FinalWindowTokens() const noexcept {
+        return std::max(metadata_.replay_window_tokens, metadata_.retained_window_tokens);
+    }
     // Tokens re-fed ahead of a prefix hit so every replayable group resumes
     // there: the window before the hit, or the whole hit when shorter.
     std::int32_t ReplayTokens(std::int32_t hit_tokens) const {
@@ -354,6 +359,7 @@ private:
         std::vector<std::size_t> routing_history_groups;
         std::int32_t checkpoint_granularity{1};
         std::int32_t replay_window_tokens{0};
+        std::int32_t retained_window_tokens{0};
         std::int32_t num_state_groups{0};
     };
     static GroupMetadata buildGroupMetadata(std::span<const CacheGroup> groups, std::int32_t prefix_granularity);

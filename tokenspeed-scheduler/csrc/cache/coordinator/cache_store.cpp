@@ -87,6 +87,9 @@ CacheStore::GroupMetadata CacheStore::buildGroupMetadata(std::span<const CacheGr
                 "restricted State groups must use the same checkpoint grain");
             metadata.checkpoint_granularity = spec.checkpoint_granularity;
         }
+        if (spec.retained_window_stride > 0) {
+            metadata.retained_window_tokens = std::max(metadata.retained_window_tokens, spec.sliding_window);
+        }
         metadata.geometry.emplace_back(spec.block_granularity);
         if (spec.replayable) {
             _assert(spec.attn_kind == AttnKind::kSlidingWindow, "a replayable group must be a sliding window");
@@ -308,7 +311,19 @@ std::vector<CacheStore::PublishedRange> CacheStore::CompletedBlockRanges(std::si
         boundaries.push_back(hashed_prefix_pages * prefix_granularity_ + completed.tail->tail_tokens);
     }
     const std::int32_t state_checkpoint_tokens = completed.state_checkpoint_pages * prefix_granularity_;
+    // A sparse suffix stores the window at the actual compute frontier.
+    // A page rounded down behind it may only contain holes. Publish the
+    // last aligned frontier that leaves a full final window, at most once
+    // per prompt. Subtraction avoids adding a window to a large stride.
+    const auto stride = groups_[group_index].Spec().retained_window_stride;
     for (const std::int32_t boundary_tokens : boundaries) {
+        if (stride > 0 &&
+            (completed.boundary_kind != CacheBoundaryKind::kChunk ||
+             static_cast<std::size_t>(boundary_tokens) != completed.tokens.size() || boundary_tokens % stride != 0 ||
+             completed.remaining_prompt_tokens < metadata_.retained_window_tokens ||
+             completed.remaining_prompt_tokens - metadata_.retained_window_tokens >= stride)) {
+            continue;
+        }
         const BlockRange window = SlidingWindowBlocks(static_cast<std::int32_t>(group_index), boundary_tokens);
         const BlockRange sink_blocks = SinkBlocksBelow(static_cast<std::int32_t>(group_index), window);
         if (window.first >= window.past_end && sink_blocks.first >= sink_blocks.past_end) {
@@ -390,8 +405,8 @@ std::vector<GroupDemand> CacheStore::ReplayedDemands(const PrefixProbe& prefix,
     // absolute-slot tables require -- and the model regenerates the rows.
     // Closed groups keep their dense demand beyond the hit. A demand that
     // already names a sparse suffix is either a remote landing (the peer's
-    // retained tail) or a local replayable prefill demand already shaped to its
-    // trailing retention window by ShapeReplayablePrefillDemands (whose
+    // retained tail) or a local sparse prefill demand already shaped to its
+    // trailing retention window by ShapeSparsePrefillDemands (whose
     // interior chunk rows pass in activations/registers), and is left alone:
     // nothing is regenerated here.
     std::vector<GroupDemand> replayed;

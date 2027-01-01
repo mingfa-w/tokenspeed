@@ -131,6 +131,8 @@ struct CacheGroupSpec {
     // token count and must be produced by prefill. 1 preserves arbitrary
     // natural checkpoints, including decode endpoints. No row span.
     std::int32_t checkpoint_granularity{1};
+    // CacheGroupConfig::retained_window_stride, in prompt tokens.
+    std::int32_t retained_window_stride{0};
 };
 
 // How a group's table grows in one admission. The two shapes use different
@@ -296,6 +298,8 @@ struct CheckpointPublication {
     // Prefill streams newly published history and state to Host. Decode
     // leaves this false; only sliding windows keep streaming.
     bool stream_completed_to_host{false};
+    // Used only to identify the final aligned window before the prompt tail.
+    std::int32_t remaining_prompt_tokens{0};
 };
 
 // Existing runtime/cache adapter. The descriptor contains completed views;

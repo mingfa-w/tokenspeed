@@ -159,7 +159,7 @@ TEST(ReservePrefillDemandsTest, AWindowNearInt32MaxStillCountsTheHit) {
     EXPECT_EQ(demands[0].reserve_tokens, 20);
 }
 
-TEST(ShapeReplayablePrefillDemandsTest, ShapesOnlyReplayableGroupsPastExistingTable) {
+TEST(ShapeSparsePrefillDemandsTest, ShapesReplayableGroupsPastExistingTable) {
     CacheGroupConfig full = Group("full", AttnKind::kFull);
     CacheGroupConfig swa = Group("swa", AttnKind::kSlidingWindow);
     CacheGroupConfig replayable = Group("replayable", AttnKind::kSlidingWindow);
@@ -171,7 +171,7 @@ TEST(ShapeReplayablePrefillDemandsTest, ShapesOnlyReplayableGroupsPastExistingTa
     std::vector<BlockTable> tables(groups.size());
     std::vector<GroupDemand> demands =
         MakeGroupDemands(tables, groups, GroupDemand{.extent = DenseGrowth{20}}, StateStep{StateStep::Kind::kRotate});
-    ShapeReplayablePrefillDemands(demands, groups, 20);
+    ShapeSparsePrefillDemands(demands, groups, 20);
     EXPECT_EQ(demands[0].extent, (GroupExtent{DenseGrowth{20}}));
     EXPECT_EQ(demands[1].extent, (GroupExtent{DenseGrowth{20}}));
     EXPECT_EQ(demands[2].extent, (GroupExtent{SparseSuffix{.extent_tokens = 20, .first_block = 3, .head_blocks = 0}}));
@@ -181,8 +181,27 @@ TEST(ShapeReplayablePrefillDemandsTest, ShapesOnlyReplayableGroupsPastExistingTa
     // the demand stays dense so ReplayedDemands / dense placement handle it without overlap.
     demands =
         MakeGroupDemands(tables, groups, GroupDemand{.extent = DenseGrowth{10}}, StateStep{StateStep::Kind::kRotate});
-    ShapeReplayablePrefillDemands(demands, groups, 10);
+    ShapeSparsePrefillDemands(demands, groups, 10);
     EXPECT_EQ(demands[2].extent, (GroupExtent{DenseGrowth{10}}));
+}
+
+TEST(ShapeSparsePrefillDemandsTest, PlansAgainstRetainedHitBeforeTableIsInstalled) {
+    auto retained = Group("retained", AttnKind::kSlidingWindow);
+    retained.retained_window_stride = 16;
+    const std::vector<CacheGroupConfig> groups = {retained};
+    std::vector<BlockTable> tables(1);
+    const auto extend = [&](std::int32_t growth) {
+        auto demands = MakeGroupDemands(tables, groups, GroupDemand{.extent = DenseGrowth{growth}},
+                                        StateStep{StateStep::Kind::kRotate});
+        ShapeSparsePrefillDemands(demands, groups, 16 + growth);
+        return demands.front().extent;
+    };
+    // At admission the match will install four blocks. An 8-token
+    // window uses the seven positions before the next position.
+    EXPECT_EQ(extend(1), (GroupExtent{DenseGrowth{1}}));
+    EXPECT_EQ(extend(7), (GroupExtent{DenseGrowth{7}}));
+    EXPECT_EQ(extend(10), (GroupExtent{DenseGrowth{10}}));
+    EXPECT_EQ(extend(11), (GroupExtent{SparseSuffix{.extent_tokens = 27, .first_block = 5, .head_blocks = 0}}));
 }
 
 }  // namespace

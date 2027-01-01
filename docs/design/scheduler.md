@@ -1068,6 +1068,33 @@ decode role computes no prompt rows, so
 alone; the landed tail is what the first decode steps read, with no
 regeneration anywhere.
 
+**Sparse Prefill with a retained window.** An experimental native
+scheduler configuration can reuse an earlier window without regenerating
+its rows. It requires full-history groups and a local P prefix cache.
+All sliding groups must opt in with the same `retained_window_stride`,
+equal to one page-aligned `max_scheduled_tokens` budget. This configuration
+excludes replayable groups, sinks, State, snapshots and external caches.
+The worker must read each step's rows directly, consult only the preceding
+window in its table, and tolerate holes in earlier positions. No serving
+recipe enables this configuration.
+
+For stride `C`, largest window `W` and prompt length `N`, the only eligible
+save point is a positive `Q = floor((N - W) / C) * C`. Require the worker
+to reach exactly `Q` at a chunk exit. A mixed batch may step past it,
+in which case the worker publishes no window for that prompt. Matching
+intersects full history and the retained windows of every local group.
+At a hit the scheduler sets replay length to zero. It uses
+`prefix_replay_tokens = W` to bound the match and leaves at least `W`
+fresh rows in the final step of a chunked request for the PD handoff.
+
+A batch may have only one token left for the first step after a hit.
+Admission accounts for the matched pages before the allocator installs
+them. If the next window starts in or adjacent to that region, grow the
+table densely. Only a gap calls for a sparse suffix. The normal ownership
+and PD completion rules apply in either case. With small arenas, window
+pages can evict more useful history. Measure both the extra work on past
+hits and avoided work on new hits, and validate model outputs on device.
+
 <a id="14-what-bounds-a-single-request"></a>
 ### 1.4 What bounds a single request
 

@@ -57,6 +57,36 @@ void validateGroupCapacityInputs(const SchedulerConfig& config, const CacheGroup
     }
 }
 
+// Only the final carry window is retained. A prefix hit starts after
+// those blocks without any local replay. Require all local windows to
+// resume at the same boundary and the remaining prompt to rebuild the
+// entire final window handed to the remote worker.
+void validateRetainedWindows(const SchedulerConfig& config) {
+    std::int32_t window = 0;
+    bool has_history = false;
+    for (const auto& group : config.cache_groups) {
+        if (group.attn_kind == AttnKind::kFull) {
+            has_history = true;
+            continue;
+        }
+        if (group.attn_kind != AttnKind::kSlidingWindow ||
+            group.retained_window_stride != config.max_scheduled_tokens) {
+            throw std::invalid_argument("Scheduler: every sliding window must retain at the Prefill chunk stride");
+        }
+        window = std::max(window, *group.sliding_window_tokens);
+    }
+    if (!has_history || config.role != Role::kP || !config.disable_l2_cache || config.enable_l3_storage ||
+        config.peer_config || config.disable_prefix_cache || config.state_checkpoint_in_forward ||
+        config.HasSnapshotPool()) {
+        throw std::invalid_argument(
+            "Scheduler: retained windows require a local Prefill prefix cache with full history");
+    }
+    if (config.prefix_replay_tokens != window || config.max_scheduled_tokens % config.prefix_granularity != 0 ||
+        config.max_scheduled_tokens < std::int64_t{window} + std::max(window, config.prefix_granularity)) {
+        throw std::invalid_argument("Scheduler: retained windows need a page-aligned chunk and a full prompt tail");
+    }
+}
+
 }  // namespace
 
 CheckpointConfig SchedulerConfig::ResolveCheckpoints() const {
@@ -509,6 +539,9 @@ void SchedulerConfig::ValidateCapacityInputs() const {
     }
     if (replay_window_tokens > 0 && checkpoint_granularity > 1) {
         throw std::invalid_argument("aligned State checkpoints do not support bounded replay groups");
+    }
+    if (std::ranges::any_of(cache_groups, [](const auto& group) { return group.retained_window_stride > 0; })) {
+        validateRetainedWindows(*this);
     }
     if (replay_window_tokens > 0) {
         // A prefix hit re-feeds up to one replay window and must still carry

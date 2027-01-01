@@ -531,6 +531,15 @@ the scheduler re-feeds is the retention window itself rather than a second
 declared number. False means an ordinary cached window; the flag changes
 nothing else about the group's geometry.
 
+A local Prefill worker may also opt into sparse storage with one retained
+window per prompt. A positive `CacheGroupConfig.retained_window_stride`
+selects this policy for a sinkless sliding group with at least two rows.
+Zero leaves the existing group policy unchanged. The group participates
+in matching and keeps only the window at a complete chunk boundary. A hit
+resumes there without replay. The [scheduler contract](scheduler.md#13-bounded-replay)
+defines its publication and admission rules. A runtime must be able to
+read the current chunk directly and accept holes in the block table.
+
 A cached sliding group can declare nonnegative `sink_tokens`. Prefix reuse
 requires both the leading sink blocks and the trailing window; overlapping
 ranges count once. Sink retention is incompatible with bounded replay, which

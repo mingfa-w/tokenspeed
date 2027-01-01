@@ -99,6 +99,13 @@ struct CacheGroupConfig {
     // the device; a decoded endpoint a retraction publishes is withheld from
     // peers until the runtime acknowledges it (cache::StateCommitDone).
     bool deferred_decode_state{false};
+    // A positive token stride opts a local Prefill window into sparse
+    // materialization with a cached checkpoint at a full chunk boundary.
+    // The runtime reads current rows directly and only needs the preceding
+    // window from the table. A zero stride requests no such checkpoints.
+    std::int32_t retained_window_stride{0};
+
+    bool UsesSparsePrefill() const { return replayable || retained_window_stride > 0; }
 
     void Validate() const;
     // Validate() without the total_pages check: every field the capacity

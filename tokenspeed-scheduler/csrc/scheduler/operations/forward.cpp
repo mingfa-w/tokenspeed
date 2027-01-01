@@ -160,7 +160,7 @@ std::vector<GroupDemand> makeFirstChunkDemands(const CacheCoordinator& coordinat
     materialization.ApplyOutputDemand(demands);
     ReservePrefillDemands(demands, cache_groups, reserve);
     if (source == fsm::PrefillSource::kLocal) {
-        ShapeReplayablePrefillDemands(demands, cache_groups, CheckedInt32(std::int64_t{hit_tokens} + tokens));
+        ShapeSparsePrefillDemands(demands, cache_groups, CheckedInt32(std::int64_t{hit_tokens} + tokens));
     } else {
         // A full-history group's blocks up to the landing's end land whole and
         // are not zeroed (GroupDemand::landed_tokens). Cached windows already
@@ -376,6 +376,7 @@ RequestProgress AdvanceRequestProgress(const Request& request, fsm::CacheProgres
             .boundary_kind =
                 point == PublicationPoint::kChunk ? CacheBoundaryKind::kChunk : CacheBoundaryKind::kEndpoint,
             .stream_completed_to_host = stream_completed_to_host,
+            .remaining_prompt_tokens = std::max(0, request.PrefillSize() - num_computed_tokens),
         };
     }
     return progress;
@@ -713,8 +714,7 @@ std::optional<Scheduler::InPlacePrefillAdmission> Scheduler::tryAdmitPrefillWith
                               .completes_prefill = prefill_tokens == unscheduled,
                               .prompt_headroom_tokens = 0,
                           });
-    ShapeReplayablePrefillDemands(demands, config_.cache_groups,
-                                  CheckedInt32(std::int64_t{first_pos} + prefill_tokens));
+    ShapeSparsePrefillDemands(demands, config_.cache_groups, CheckedInt32(std::int64_t{first_pos} + prefill_tokens));
     const std::int32_t next_covered_pages =
         shared_l2_proxy_ && progress.completed_pages
             ? NextSharedL2CoveredPrefixPages(coordinator_.Store().Boundaries(), cache_progress,
@@ -1133,8 +1133,7 @@ std::optional<fsm::SchedulePrefillEvent> Scheduler::schedulePrefill(
                                       .completes_prefill = tokens == unscheduled,
                                       .prompt_headroom_tokens = 0,
                                   });
-            ShapeReplayablePrefillDemands(demands, config_.cache_groups,
-                                          CheckedInt32(std::int64_t{first_pos} + tokens));
+            ShapeSparsePrefillDemands(demands, config_.cache_groups, CheckedInt32(std::int64_t{first_pos} + tokens));
             return demands;
         };
         // As for a first chunk: without room for the in-forward checkpoint's
