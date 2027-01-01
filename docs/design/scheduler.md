@@ -20,6 +20,13 @@ enlarging model batches. `RemotePrefilling` and a `PrefillDone` waiting for its
 first decode hold a request row and KV pages but no execution permit. All
 these requests share one pool; extra rows are not a dedicated transfer pool.
 
+On a P role, a prompt waiting for its destination or a transfer acknowledgement
+still occupies a resident row. A new batch may use the remaining rows up to
+`max_batch_size`. For example, with four resident rows and a batch limit of
+two, two pairs of completed prompts can wait for transfer at the same time.
+A fifth prompt waits until a row becomes available. This holds for both early
+and deferred destination allocation.
+
 On a D role, the first local decode acquires a move-only permit and keeps it across rounds.
 The wait for that first permit is a time-to-first-token cost: the first-token
 boundary is the first local decode output, so `decode_ready_wait_seconds`

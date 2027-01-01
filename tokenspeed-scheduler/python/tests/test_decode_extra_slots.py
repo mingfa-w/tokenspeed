@@ -381,17 +381,61 @@ def test_zero_extra_capacity_preserves_the_request_pool_limit(batch_size):
     assert scheduler.next_execution_plan().remote_prefill is None
 
 
-@pytest.mark.parametrize(
-    "role", [ts.SchedulerConfig.Role.P, ts.SchedulerConfig.Role.Fused]
-)
-def test_non_decode_role_rejects_extra_residency(role):
+def test_fused_role_rejects_extra_residency():
     cfg = _config(2, 4)
-    cfg.role = role
-    if role == ts.SchedulerConfig.Role.P:
-        cfg.num_snapshot_pages = 1
-        cfg.max_retracted_requests = 0
-    with pytest.raises(ValueError, match="resident|residen|decode|role"):
+    cfg.role = ts.SchedulerConfig.Role.Fused
+    with pytest.raises(ValueError, match="extra resident requests"):
         ts.Scheduler(cfg)
+
+
+def _prefill_config(deferred):
+    cfg = _config(2, 4)
+    cfg.role = ts.SchedulerConfig.Role.P
+    cfg.num_snapshot_pages = 1
+    cfg.max_retracted_requests = 0
+    cfg.host_group_packing = []
+    cfg.overlap_schedule_depth = 0
+    cfg.decode_input_tokens = 0
+    policy = ts.SchedulerConfig.DecodeAllocationPolicy
+    cfg.decode_allocation_policy = policy.Deferred if deferred else policy.Early
+    return cfg
+
+
+def test_prefill_without_snapshot_or_l2_pool_rejects_host_packing():
+    cfg = _prefill_config(False)
+    cfg.host_group_packing = [1]
+    with pytest.raises(ValueError, match="Host packing requires"):
+        ts.Scheduler(cfg)
+
+
+@pytest.mark.parametrize("deferred", [False, True])
+def test_prefill_slots_cover_pending_transfers_beyond_the_batch(deferred):
+    scheduler = ts.Scheduler(_prefill_config(deferred))
+    _submit(scheduler, "a", "b", "c", "d", "e")
+
+    # Each pair can start while the preceding pair waits for a transfer ACK.
+    for expected, handing_off in [(["a", "b"], []), (["c", "d"], ["a", "b"])]:
+        plan = scheduler.next_execution_plan()
+        assert _forward_ids(plan) == expected
+        tx = plan.remote_decode
+        assert (list(tx.request_ids) if tx is not None else []) == handing_off
+        for rid in expected:
+            result = ts.ForwardEvent.ExtendResult()
+            result.request_id = rid
+            result.tokens = [47]
+            _send(scheduler, result)
+            if deferred:
+                _send(scheduler, ts.PD.DestinationReadyEvent(rid))
+
+    held = scheduler.next_execution_plan()
+    assert list(held.remote_decode.request_ids) == ["c", "d"]
+    assert not _forward_ids(held)
+    assert scheduler.allocated_request_slots() == 4
+    assert scheduler.waiting_size() == 1
+    _send(scheduler, ts.PD.SucceededEvent("a"))
+    assert scheduler.allocated_request_slots() == 3
+    assert _forward_ids(scheduler.next_execution_plan()) == ["e"]
+    assert scheduler.allocated_request_slots() == 4
 
 
 def test_resident_capacity_must_cover_the_execution_capacity():
