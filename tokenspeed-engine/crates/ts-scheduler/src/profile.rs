@@ -123,12 +123,30 @@ pub fn recording() -> bool {
     RECORDING.load(Ordering::Relaxed)
 }
 
+// The native scheduler reports wall timestamps, including for spans that
+// outlive a stop/start. Two stages can start on the same clock tick. Move
+// the boundary to a fresh tick before enabling the sink: comparing with
+// `>` in Spans::extend would also lose the new stage's first spans.
+fn recording_boundary(mut clock: impl FnMut() -> i64) -> i64 {
+    let previous = clock();
+    for _ in 0..256 {
+        let now = clock();
+        if now > previous {
+            return now;
+        }
+        std::hint::spin_loop();
+    }
+    // A stalled clock must not block the application. Discard ambiguous
+    // timestamps until it advances.
+    previous.saturating_add(1)
+}
+
 /// Start a recording, dropping what an earlier one left.
 pub fn start() {
     {
         let mut spans = lock(&SPANS);
         spans.spans.clear();
-        spans.since_ns = now_ns();
+        spans.since_ns = recording_boundary(now_ns);
     }
     RECORDING.store(true, Ordering::Relaxed);
     ffi::set_profile_span_sink(true);
@@ -400,6 +418,35 @@ mod tests {
 
     fn names(recording: &Recording) -> Vec<&str> {
         recording.spans.iter().map(|span| &*span.name).collect()
+    }
+
+    #[test]
+    fn restart_drops_the_previous_tick_and_keeps_the_first_new_tick() {
+        let mut clock = [1000, 1000, 1000, 2000].into_iter();
+        let mut spans = Spans {
+            since_ns: recording_boundary(|| clock.next().unwrap()),
+            spans: Vec::new(),
+        };
+        let sample = |begin_ns| Span {
+            category: SCHEDULER,
+            name: "native".into(),
+            tid: 1,
+            begin_ns,
+            end_ns: 2000,
+        };
+        spans.extend([sample(1000), sample(2000)]);
+        assert_eq!(spans.spans, [sample(2000)]);
+    }
+
+    #[test]
+    fn a_stalled_clock_cannot_keep_start_waiting() {
+        let mut calls = 0;
+        let since = recording_boundary(|| {
+            calls += 1;
+            assert!(calls < 1000);
+            1000
+        });
+        assert_eq!(since, 1001);
     }
 
     #[test]

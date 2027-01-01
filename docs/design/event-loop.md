@@ -754,7 +754,9 @@ category, the rest under `host`. Work that overlaps on one thread, as Disk
 operations in flight and peer landings do, records on lane rows instead
 (`profile::Lanes`): each piece holds the lowest free row of its family until
 it ends. The recording follows the torch profiler's window and
-costs one atomic load per span outside it; it keeps only the spans that began
+costs one atomic load per span outside it. A new recording starts on a fresh
+clock tick so even two stages separated by less than the clock resolution
+have distinct boundaries. The recorder keeps only the spans that began
 inside the window, so an operation open as a by-stage profile switches stages
 stays out of the next stage's trace. A trace the merge fails on is written
 without the host spans rather than failing the forward thread. A round that receives nothing,
