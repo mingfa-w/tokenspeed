@@ -1267,7 +1267,10 @@ fn prefill_pipeline_overlaps_plans_without_publishing_unfinished_pages() {
     assert_eq!(slots.len(), 3);
     assert_eq!(scheduler.sizes().free_request_slots, 0);
     let stalled = scheduler.next_execution_plan(true, false);
-    assert!(stalled.forward_batches().iter().all(|b| b.request_ids.is_empty()));
+    assert!(stalled
+        .forward_batches()
+        .iter()
+        .all(|b| b.request_ids.is_empty()));
     assert_eq!(scheduler.sizes().free_request_slots, 0);
     assert_eq!(scheduler.sizes().waiting, 1);
     scheduler

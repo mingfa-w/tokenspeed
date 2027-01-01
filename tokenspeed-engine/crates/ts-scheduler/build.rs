@@ -92,7 +92,12 @@ fn main() {
         println!("cargo:rustc-link-lib=static={lib}");
     }
     println!("cargo:rustc-link-lib=dylib=crypto");
-    println!("cargo:rustc-link-lib=dylib=stdc++");
+    // Match the native runtime used to build the embedded scheduler.
+    let cxx_runtime = match std::env::var("CARGO_CFG_TARGET_VENDOR").as_deref() {
+        Ok("apple") => "c++",
+        _ => "stdc++",
+    };
+    println!("cargo:rustc-link-lib=dylib={cxx_runtime}");
 
     // This package's tests start the interpreter: find libpython at run time,
     // and the standard library under the interpreter's base prefix.
