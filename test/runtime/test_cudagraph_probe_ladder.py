@@ -89,6 +89,7 @@ def _decode_runner(capture_bs, variants=None):
     runner.draft_overlap = None
     runner._reported_query_graphs = set()
     runner.graphs = {}
+    runner._idle_graphs = {}
     runner.output_buffers = {}
     runner._placeholder_tables = {}
     runner.sampling_backend = variants and SimpleNamespace(
@@ -435,6 +436,11 @@ def test_every_capture_opens_its_observer_after_the_warmups_and_before_the_pool(
         for node in ast.walk(ast.parse(path.read_text())):
             if isinstance(node, ast.With):
                 spelled = [ast.unparse(item.context_expr) for item in node.items]
+                # Split-round capture owns a separate memory series. The
+                # per-graph observer assertion applies to the graph bodies.
+                if spelled == ["observer.measure('decode:split-round')"]:
+                    assert path.name == "forward_step.py"
+                    continue
                 if any("observer" in text for text in spelled):
                     found[path.name] = found.get(path.name, 0) + 1
                     assert spelled[0] == "observer", (path.name, node.lineno)
