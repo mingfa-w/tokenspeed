@@ -724,24 +724,18 @@ class ForwardStepRunner:
             )
             self.graphs[(variant, bs)] = graph
             self.output_buffers[(variant, bs)] = output_buffers
-            if (
-                bs == 1
-                and self.device == "npu"
-                and self.dp_size > 1
-                and self.drafter is None
-                and not self._graph_debug
-            ):
-                factory = getattr(self.attn_backend, "idle_graph_capture", None)
-                scope = factory() if factory is not None else None
-                if scope is not None:
-                    # Same sampler, EP and metadata addresses on every rank.
-                    # Only rank-local computation may differ on this tape.
-                    with scope:
-                        self._idle_graphs[(variant, bs)] = self._capture_one(
-                            bs, variant=variant, observer=observer.measure(f"decode:{variant}")
-                        )
-                    if rank == 0:
-                        logger.info("Captured idle decode graph for %s bs=%d", variant, bs)
+
+        # Idle graphs are singletons, not another sample of the active ladder.
+        # Capture even when the memory probe omits the narrowest active size.
+        for variant in self.capture_plan:
+            series = f"idle:{variant}"
+            if series in ladders:
+                with self.attn_backend.idle_graph_capture():
+                    self._idle_graphs[(variant, 1)] = self._capture_one(
+                        1, variant=variant, observer=observer.measure(series)
+                    )
+                if rank == 0:
+                    logger.info("Captured idle decode graph for %s bs=1", variant)
 
     def _split_capture_variants(self) -> tuple[str, ...]:
         if self.sampling_backend is None:
@@ -856,6 +850,19 @@ class ForwardStepRunner:
         }
         if self.split_decode_graphs and ladders:
             ladders["decode:split-round"] = CapturedLadder((1,), (0,))
+        elif (
+            ladders
+            and not self.split_decode_graphs
+            and getattr(self, "device", None) == "npu"
+            and self.dp_size > 1
+            and self.drafter is None
+            and not self._graph_debug
+        ):
+            factory = getattr(self.attn_backend, "idle_graph_capture", None)
+            if factory is not None and factory() is not None:
+                for variant, widths in self.capture_plan.items():
+                    if 1 in widths:
+                        ladders[f"idle:{variant}"] = CapturedLadder((1,), (0,))
         return ladders
 
     def release_graphs(self) -> None:

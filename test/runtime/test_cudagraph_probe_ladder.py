@@ -636,3 +636,19 @@ def test_the_replacement_arena_reuses_the_backend_it_was_given(
 
 if __name__ == "__main__":
     raise SystemExit(pytest.main([__file__, "-v"]))
+
+
+def test_idle_npu_graph_has_independent_singleton_reserve():
+    runner = _decode_runner([1, 2, 3, 4])
+    runner.device = "npu"
+    runner.dp_size = 32
+    runner._graph_debug = False
+    runner._idle_graphs = {}
+    runner.attn_backend = SimpleNamespace(idle_graph_capture=contextlib.nullcontext)
+    observer = _CountingObserver()
+    runner.capture(entries=WIDTH, observer=observer)
+    ladders = runner.capture_ladders(WIDTH)
+    assert ladders["idle:default"] == CapturedLadder((1,), (0,))
+    assert observer.samples["idle:default"] == [0]
+    assert len(observer.samples["decode:default"]) == 4
+    cudagraph_memory.estimate_cudagraph_memory(observer.samples, ladders)
