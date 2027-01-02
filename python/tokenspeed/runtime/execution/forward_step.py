@@ -575,6 +575,7 @@ class ForwardStepRunner:
             }
 
         self.graphs: dict[tuple[str, int], object] = {}
+        self._idle_graphs = {}
         self.output_buffers: dict[tuple[str, int], tuple] = {}
         self.target_graphs: dict[tuple[str, int], object] = {}
         self.target_output_buffers: dict[tuple[str, int], tuple] = {}
@@ -723,6 +724,24 @@ class ForwardStepRunner:
             )
             self.graphs[(variant, bs)] = graph
             self.output_buffers[(variant, bs)] = output_buffers
+            if (
+                bs == 1
+                and self.device == "npu"
+                and self.dp_size > 1
+                and self.drafter is None
+                and not self._graph_debug
+            ):
+                factory = getattr(self.attn_backend, "idle_graph_capture", None)
+                scope = factory() if factory is not None else None
+                if scope is not None:
+                    # Same sampler, EP and metadata addresses on every rank.
+                    # Only rank-local computation may differ on this tape.
+                    with scope:
+                        self._idle_graphs[(variant, bs)] = self._capture_one(
+                            bs, variant=variant, observer=observer.measure(f"decode:{variant}")
+                        )
+                    if rank == 0:
+                        logger.info("Captured idle decode graph for %s bs=%d", variant, bs)
 
     def _split_capture_variants(self) -> tuple[str, ...]:
         if self.sampling_backend is None:
@@ -852,6 +871,7 @@ class ForwardStepRunner:
         if self.draft_overlap is not None:
             self.draft_overlap.release()
         self.graphs.clear()
+        self._idle_graphs.clear()
         self.output_buffers.clear()
         if self.split_decode_graphs:
             self.target_graphs.clear()
@@ -934,6 +954,11 @@ class ForwardStepRunner:
             )
         return (CUDA_GRAPH_VARIANT_DEFAULT, bs)
 
+    def _decode_graph_buffers(self, key, live_bs):
+        if live_bs == 0 and key in self._idle_graphs:
+            return self._idle_graphs[key]
+        return self.graphs[key], self.output_buffers[key]
+
     def _has_cuda_graph_for_bs(self, bs: int) -> bool:
         if self.split_decode_graphs:
             return bool(
@@ -989,6 +1014,7 @@ class ForwardStepRunner:
         seen: set[int] = set()
         for graph in (
             *self.graphs.values(),
+            *(graph for graph, _ in self._idle_graphs.values()),
             *self.target_graphs.values(),
             *self.draft_graphs.values(),
         ):
@@ -2102,7 +2128,7 @@ class ForwardStepRunner:
             self.deepep_adapter.replay()
 
             graph_key = self._cuda_graph_key(padded_bs)
-            graph = self.graphs[graph_key]
+            graph, graph_output = self._decode_graph_buffers(graph_key, bs)
             report_key = (*graph_key, self._decode_query_tokens)
             if (
                 self.drafter is not None
@@ -2194,7 +2220,7 @@ class ForwardStepRunner:
                     self._expert_load_rows.clear()
 
             result = live_graph_outputs(
-                self.output_buffers[graph_key], bs, self.max_tokens_per_req
+                graph_output, bs, self.max_tokens_per_req
             )
         else:
             result = self._forward_func(bs=bs, ctx=ctx, sampling_info=sampling_info)

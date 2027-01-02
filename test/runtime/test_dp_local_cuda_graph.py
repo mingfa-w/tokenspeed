@@ -162,3 +162,17 @@ def test_disable_padding_requires_every_nonzero_peer_graph_to_be_captured():
 
     for local_bs in global_bs:
         assert not runner.can_run(local_bs, _context(local_bs, global_bs))
+
+
+def test_idle_graph_keeps_sampler_variant_and_live_buffers():
+    runner = object.__new__(ForwardStepRunner)
+    k = ("default", 1)
+    other = ("other", 1)
+    runner.graphs = {k: "live", other: "other"}
+    runner.output_buffers = {k: "out", other: "other-out"}
+    runner._idle_graphs = {k: ("idle", "idle-out")}
+    for live in (1, 0, 1, 0):
+        assert runner._decode_graph_buffers(k, live) == (
+            ("live", "out") if live else ("idle", "idle-out")
+        )
+    assert runner._decode_graph_buffers(other, 0) == ("other", "other-out")
